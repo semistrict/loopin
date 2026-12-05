@@ -73,8 +73,19 @@
             <button id="primary-tab-btn" class="btn btn-primary full" type="button">
               Share this tab
             </button>
+
+            <div id="shared-copy-group" class="shared-copy-group hidden">
+              <div class="agent-header">
+                <label class="agent-label" for="agent-select">Agent</label>
+                <select id="agent-select" class="agent-select" aria-label="Target agent"></select>
+              </div>
+              <button id="copy-instructions-btn" class="btn btn-primary full" type="button">
+                Copy agent instructions
+              </button>
+            </div>
+
             <button id="stop-tab-btn" class="btn btn-danger-subtle full hidden" type="button">
-              Stop sharing this tab
+              Stop sharing
             </button>
           </div>
 
@@ -84,25 +95,19 @@
           </p>
         </div>
 
-        <!-- Shared Tabs List (shown when other tabs or multiple tabs are shared) -->
-        <section id="shared-tabs-section" class="shared-list-card hidden">
-          <div class="shared-list-header">
-            <span class="shared-list-title" id="shared-list-title">Shared tabs</span>
-            <button id="stop-all-btn" class="link-btn" type="button">Stop all</button>
+        <!-- Other Shared Tabs Disclosure (collapsed by default) -->
+        <details id="shared-tabs-section" class="shared-disclosure hidden">
+          <summary class="shared-disclosure-summary">
+            <span class="shared-disclosure-chevron" aria-hidden="true"></span>
+            <span class="shared-list-title" id="shared-list-title">Other shared tabs</span>
+          </summary>
+          <div class="shared-disclosure-body">
+            <ul id="shared-tabs-list" class="shared-list"></ul>
+            <div class="shared-disclosure-footer">
+              <button id="stop-all-btn" class="link-btn" type="button">Stop all</button>
+            </div>
           </div>
-          <ul id="shared-tabs-list" class="shared-list"></ul>
-        </section>
-
-        <!-- Agent Instructions Card -->
-        <div class="agent-card">
-          <div class="agent-header">
-            <label class="agent-label" for="agent-select">Agent</label>
-            <select id="agent-select" class="agent-select" aria-label="Target agent"></select>
-          </div>
-          <button id="copy-instructions-btn" class="btn btn-secondary btn-sm full" type="button">
-            Copy agent instructions
-          </button>
-        </div>
+        </details>
 
         <footer class="footer">
           <span class="conn-indicator" id="conn-label">Connecting…</span>

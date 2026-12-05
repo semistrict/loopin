@@ -45,10 +45,11 @@ const tabTitle = el<HTMLDivElement>("tab-title");
 const tabHost = el<HTMLDivElement>("tab-host");
 const restrictedNotice = el<HTMLDivElement>("restricted-notice");
 const primaryTabBtn = el<HTMLButtonElement>("primary-tab-btn");
+const sharedCopyGroup = el<HTMLDivElement>("shared-copy-group");
 const stopTabBtn = el<HTMLButtonElement>("stop-tab-btn");
 const tabFootnote = el<HTMLParagraphElement>("tab-footnote");
 
-const sharedTabsSection = el<HTMLElement>("shared-tabs-section");
+const sharedTabsSection = el<HTMLDetailsElement>("shared-tabs-section");
 const sharedListTitle = el<HTMLSpanElement>("shared-list-title");
 const sharedTabsList = el<HTMLUListElement>("shared-tabs-list");
 const stopAllBtn = el<HTMLButtonElement>("stop-all-btn");
@@ -129,21 +130,26 @@ function manageDevicePollTimer(active: boolean): void {
 
 function renderSharedTabsList(state: BackgroundStateSnapshot): void {
   const activeTabId = currentActiveTab?.id;
-  const tabs = state.attachedTabs;
-  const hasOtherTabs = tabs.some((t) => t.tabId !== activeTabId);
+  const otherTabs = state.attachedTabs.filter((t) => t.tabId !== activeTabId);
 
-  if (tabs.length === 0 || (tabs.length === 1 && !hasOtherTabs)) {
+  if (otherTabs.length === 0) {
     sharedTabsSection.classList.add("hidden");
+    sharedTabsSection.open = false;
     return;
   }
 
+  const currentIsShared = Boolean(
+    activeTabId && state.attachedTabs.some((t) => t.tabId === activeTabId),
+  );
   sharedTabsSection.classList.remove("hidden");
-  sharedListTitle.textContent = `Shared tabs (${tabs.length})`;
+  sharedListTitle.textContent = currentIsShared
+    ? `Other shared tabs (${otherTabs.length})`
+    : `Shared tabs (${otherTabs.length})`;
   sharedTabsList.innerHTML = "";
 
-  for (const tab of tabs) {
+  for (const tab of otherTabs) {
     const li = document.createElement("li");
-    li.className = `shared-item${tab.tabId === activeTabId ? " is-current" : ""}`;
+    li.className = "shared-item";
 
     const dot = document.createElement("span");
     dot.className = `shared-dot${tab.activeTabGranted ? "" : " paused"}`;
@@ -234,6 +240,7 @@ function renderState(state: BackgroundStateSnapshot): void {
   if (!canScriptCurrent) {
     restrictedNotice.classList.remove("hidden");
     primaryTabBtn.classList.add("hidden");
+    sharedCopyGroup.classList.add("hidden");
     stopTabBtn.classList.add("hidden");
     tabFootnote.classList.add("hidden");
 
@@ -257,6 +264,7 @@ function renderState(state: BackgroundStateSnapshot): void {
     liveLabel.textContent =
       attachedTabs.length > 1 ? `Sharing (${attachedTabs.length})` : "Sharing";
     primaryTabBtn.classList.add("hidden");
+    sharedCopyGroup.classList.remove("hidden");
     stopTabBtn.classList.remove("hidden");
     tabFootnote.textContent =
       "Your agent can view and interact with this tab. Navigating pauses access automatically.";
@@ -265,6 +273,7 @@ function renderState(state: BackgroundStateSnapshot): void {
     liveLabel.textContent = "Paused";
     primaryTabBtn.textContent = "Resume sharing";
     primaryTabBtn.classList.remove("hidden");
+    sharedCopyGroup.classList.add("hidden");
     stopTabBtn.classList.remove("hidden");
     tabFootnote.textContent = "This tab navigated, so access was paused for your safety.";
   } else {
@@ -278,6 +287,7 @@ function renderState(state: BackgroundStateSnapshot): void {
     }
     primaryTabBtn.textContent = "Share this tab";
     primaryTabBtn.classList.remove("hidden");
+    sharedCopyGroup.classList.add("hidden");
     stopTabBtn.classList.add("hidden");
     tabFootnote.textContent =
       "Share as many tabs as you like—even across browsers. Navigating pauses a tab until you click loopin again.";
