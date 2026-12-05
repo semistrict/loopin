@@ -20,6 +20,17 @@ class ContinueSignal {
   constructor(public readonly label?: string) {}
 }
 
+/**
+ * Non-thenable wrapper so async AST evaluation never implicitly assimilates
+ * Promises returned by expressions like `fetch(...)` or `sleep(10).then(...)`.
+ * Promises are only unwrapped at `AwaitExpression` or async function return.
+ */
+interface Box {
+  readonly v: unknown;
+}
+
+const box = (v: unknown): Box => ({ v });
+
 interface Binding {
   value: unknown;
   kind: "var" | "let" | "const";
@@ -42,14 +53,18 @@ class Env {
   }
 
   get(name: string): unknown {
+    return this.getWithOrigin(name).value;
+  }
+
+  getWithOrigin(name: string): { value: unknown; isGlobal: boolean } {
     let cur: Env | null = this;
     while (cur) {
       const b = cur.bindings.get(name);
-      if (b) return b.value;
+      if (b) return { value: b.value, isGlobal: false };
       cur = cur.parent;
     }
     if (name in this.globalObj) {
-      return this.globalObj[name];
+      return { value: this.globalObj[name], isGlobal: true };
     }
     throw new ReferenceError(`${name} is not defined`);
   }
@@ -106,16 +121,16 @@ class JsInterpreter {
     const rootEnv = new Env(null, this.globalObj);
     const body = program.body as AnyNode[];
     if (body.length === 1 && body[0]?.type === "ExpressionStatement") {
-      const val = await this.evalNode(body[0].expression as AnyNode, rootEnv, this.globalObj);
+      const val = (await this.evalNode(body[0].expression as AnyNode, rootEnv, this.globalObj)).v;
       if (typeof val === "function") {
         return await (val as (...a: unknown[]) => unknown).apply(this.globalObj, args);
       }
-      return val;
+      return await val;
     }
 
-    const result = await this.evalBlockStatements(body, rootEnv, this.globalObj);
-    if (result instanceof ReturnSignal) return result.value;
-    return result;
+    const result = (await this.evalBlockStatements(body, rootEnv, this.globalObj)).v;
+    if (result instanceof ReturnSignal) return await result.value;
+    return await result;
   }
 
   private createCallable(
@@ -167,10 +182,10 @@ class JsInterpreter {
         }
       }
       if (body.type === "BlockStatement") {
-        const res = await self.evalBlockStatements(body.body as AnyNode[], fnEnv, thisVal);
-        return res instanceof ReturnSignal ? res.value : undefined;
+        const res = (await self.evalBlockStatements(body.body as AnyNode[], fnEnv, thisVal)).v;
+        return res instanceof ReturnSignal ? await res.value : undefined;
       }
-      return await self.evalNode(body, fnEnv, thisVal);
+      return await (await self.evalNode(body, fnEnv, thisVal)).v;
     };
 
     const fn = isAsync ? execAsync : execSync;
@@ -225,7 +240,7 @@ class JsInterpreter {
     }
     if (pattern.type === "AssignmentPattern") {
       const resolved =
-        value === undefined ? await this.evalNode(pattern.right as AnyNode, env, thisVal) : value;
+        value === undefined ? (await this.evalNode(pattern.right as AnyNode, env, thisVal)).v : value;
       await this.bindPattern(pattern.left as AnyNode, resolved, env, kind, thisVal);
       return;
     }
@@ -255,7 +270,7 @@ class JsInterpreter {
           await this.bindPattern(prop.argument as AnyNode, rest, env, kind, thisVal);
         } else {
           const key = prop.computed
-            ? String(await this.evalNode(prop.key as AnyNode, env, thisVal))
+            ? String((await this.evalNode(prop.key as AnyNode, env, thisVal)).v)
             : prop.key.type === "Identifier"
               ? (prop.key.name as string)
               : String(prop.key.value);
@@ -270,40 +285,42 @@ class JsInterpreter {
     stmts: AnyNode[],
     env: Env,
     thisVal: unknown,
-  ): Promise<unknown> {
+  ): Promise<Box> {
     this.hoistDeclarations(stmts, env, thisVal);
     let lastValue: unknown = undefined;
     for (const stmt of stmts) {
-      const res = await this.evalNode(stmt, env, thisVal);
+      const res = (await this.evalNode(stmt, env, thisVal)).v;
       if (
         res instanceof ReturnSignal ||
         res instanceof BreakSignal ||
         res instanceof ContinueSignal
       ) {
-        return res;
+        return box(res);
       }
       lastValue = res;
     }
-    return lastValue;
+    return box(lastValue);
   }
 
-  private async evalNode(node: AnyNode, env: Env, thisVal: unknown): Promise<unknown> {
+  private async evalNode(node: AnyNode, env: Env, thisVal: unknown): Promise<Box> {
     this.tick();
 
     switch (node.type) {
       case "Literal":
-        return node.regex
-          ? new RegExp(node.regex.pattern as string, node.regex.flags as string)
-          : node.value;
+        return box(
+          node.regex
+            ? new RegExp(node.regex.pattern as string, node.regex.flags as string)
+            : node.value,
+        );
 
       case "Identifier":
-        return env.get(node.name as string);
+        return box(env.get(node.name as string));
 
       case "ThisExpression":
-        return thisVal;
+        return box(thisVal);
 
       case "EmptyStatement":
-        return undefined;
+        return box(undefined);
 
       case "ExpressionStatement":
         return await this.evalNode(node.expression as AnyNode, env, thisVal);
@@ -319,97 +336,97 @@ class JsInterpreter {
         const kind = node.kind as "var" | "let" | "const";
         for (const decl of node.declarations as AnyNode[]) {
           const initVal = decl.init
-            ? await this.evalNode(decl.init as AnyNode, env, thisVal)
+            ? (await this.evalNode(decl.init as AnyNode, env, thisVal)).v
             : undefined;
           await this.bindPattern(decl.id as AnyNode, initVal, env, kind, thisVal);
         }
-        return undefined;
+        return box(undefined);
       }
 
       case "FunctionDeclaration":
-        return undefined;
+        return box(undefined);
 
       case "FunctionExpression":
       case "ArrowFunctionExpression":
-        return this.createCallable(node, env, thisVal);
+        return box(this.createCallable(node, env, thisVal));
 
       case "ReturnStatement":
-        return new ReturnSignal(
-          node.argument ? await this.evalNode(node.argument as AnyNode, env, thisVal) : undefined,
+        return box(
+          new ReturnSignal(
+            node.argument ? (await this.evalNode(node.argument as AnyNode, env, thisVal)).v : undefined,
+          ),
         );
 
       case "BreakStatement":
-        return new BreakSignal(node.label?.name as string | undefined);
+        return box(new BreakSignal(node.label?.name as string | undefined));
 
       case "ContinueStatement":
-        return new ContinueSignal(node.label?.name as string | undefined);
+        return box(new ContinueSignal(node.label?.name as string | undefined));
 
       case "ThrowStatement":
-        throw await this.evalNode(node.argument as AnyNode, env, thisVal);
+        throw (await this.evalNode(node.argument as AnyNode, env, thisVal)).v;
 
       case "IfStatement": {
-        const test = await this.evalNode(node.test as AnyNode, env, thisVal);
+        const test = (await this.evalNode(node.test as AnyNode, env, thisVal)).v;
         if (test) return await this.evalNode(node.consequent as AnyNode, env, thisVal);
         if (node.alternate) return await this.evalNode(node.alternate as AnyNode, env, thisVal);
-        return undefined;
+        return box(undefined);
       }
 
       case "ConditionalExpression": {
-        const test = await this.evalNode(node.test as AnyNode, env, thisVal);
+        const test = (await this.evalNode(node.test as AnyNode, env, thisVal)).v;
         return test
           ? await this.evalNode(node.consequent as AnyNode, env, thisVal)
           : await this.evalNode(node.alternate as AnyNode, env, thisVal);
       }
 
       case "WhileStatement": {
-        while (await this.evalNode(node.test as AnyNode, env, thisVal)) {
-          const res = await this.evalNode(node.body as AnyNode, env, thisVal);
-          if (res instanceof ReturnSignal) return res;
+        while ((await this.evalNode(node.test as AnyNode, env, thisVal)).v) {
+          const res = (await this.evalNode(node.body as AnyNode, env, thisVal)).v;
+          if (res instanceof ReturnSignal) return box(res);
           if (res instanceof BreakSignal) break;
         }
-        return undefined;
+        return box(undefined);
       }
 
       case "DoWhileStatement": {
         do {
-          const res = await this.evalNode(node.body as AnyNode, env, thisVal);
-          if (res instanceof ReturnSignal) return res;
+          const res = (await this.evalNode(node.body as AnyNode, env, thisVal)).v;
+          if (res instanceof ReturnSignal) return box(res);
           if (res instanceof BreakSignal) break;
-        } while (await this.evalNode(node.test as AnyNode, env, thisVal));
-        return undefined;
+        } while ((await this.evalNode(node.test as AnyNode, env, thisVal)).v);
+        return box(undefined);
       }
 
       case "ForStatement": {
         const loopEnv = new Env(env, this.globalObj);
         if (node.init) await this.evalNode(node.init as AnyNode, loopEnv, thisVal);
-        while (!node.test || (await this.evalNode(node.test as AnyNode, loopEnv, thisVal))) {
-          const res = await this.evalNode(node.body as AnyNode, loopEnv, thisVal);
-          if (res instanceof ReturnSignal) return res;
+        while (!node.test || (await this.evalNode(node.test as AnyNode, loopEnv, thisVal)).v) {
+          const res = (await this.evalNode(node.body as AnyNode, loopEnv, thisVal)).v;
+          if (res instanceof ReturnSignal) return box(res);
           if (res instanceof BreakSignal) break;
           if (node.update) await this.evalNode(node.update as AnyNode, loopEnv, thisVal);
         }
-        return undefined;
+        return box(undefined);
       }
 
       case "ForOfStatement": {
-        const iterable = (await this.evalNode(node.right as AnyNode, env, thisVal)) as
+        const iterable = (await this.evalNode(node.right as AnyNode, env, thisVal)).v as
           | Iterable<unknown>
           | AsyncIterable<unknown>;
-        const iter = node.await
-          ? iterable
-          : (iterable as Iterable<unknown>);
+        const iter = node.await ? iterable : (iterable as Iterable<unknown>);
         for await (const item of iter) {
           const iterEnv = new Env(env, this.globalObj);
           await this.assignLoopLeft(node.left as AnyNode, item, iterEnv, thisVal);
-          const res = await this.evalNode(node.body as AnyNode, iterEnv, thisVal);
-          if (res instanceof ReturnSignal) return res;
+          const res = (await this.evalNode(node.body as AnyNode, iterEnv, thisVal)).v;
+          if (res instanceof ReturnSignal) return box(res);
           if (res instanceof BreakSignal) break;
         }
-        return undefined;
+        return box(undefined);
       }
 
       case "ForInStatement": {
-        const obj = (await this.evalNode(node.right as AnyNode, env, thisVal)) as Record<
+        const obj = (await this.evalNode(node.right as AnyNode, env, thisVal)).v as Record<
           string,
           unknown
         >;
@@ -417,16 +434,16 @@ class JsInterpreter {
           for (const key in obj) {
             const iterEnv = new Env(env, this.globalObj);
             await this.assignLoopLeft(node.left as AnyNode, key, iterEnv, thisVal);
-            const res = await this.evalNode(node.body as AnyNode, iterEnv, thisVal);
-            if (res instanceof ReturnSignal) return res;
+            const res = (await this.evalNode(node.body as AnyNode, iterEnv, thisVal)).v;
+            if (res instanceof ReturnSignal) return box(res);
             if (res instanceof BreakSignal) break;
           }
         }
-        return undefined;
+        return box(undefined);
       }
 
       case "SwitchStatement": {
-        const disc = await this.evalNode(node.discriminant as AnyNode, env, thisVal);
+        const disc = (await this.evalNode(node.discriminant as AnyNode, env, thisVal)).v;
         const switchEnv = new Env(env, this.globalObj);
         let matched = false;
         let defaultIdx = -1;
@@ -437,31 +454,29 @@ class JsInterpreter {
             defaultIdx = i;
             continue;
           }
-          if (!matched && (await this.evalNode(c.test as AnyNode, switchEnv, thisVal)) === disc) {
+          if (!matched && (await this.evalNode(c.test as AnyNode, switchEnv, thisVal)).v === disc) {
             matched = true;
           }
           if (matched) {
-            const res = await this.evalBlockStatements(c.consequent as AnyNode[], switchEnv, thisVal);
-            if (res instanceof ReturnSignal) return res;
-            if (res instanceof BreakSignal) return undefined;
+            const res = (await this.evalBlockStatements(c.consequent as AnyNode[], switchEnv, thisVal)).v;
+            if (res instanceof ReturnSignal) return box(res);
+            if (res instanceof BreakSignal) return box(undefined);
           }
         }
         if (!matched && defaultIdx >= 0) {
           for (let i = defaultIdx; i < cases.length; i++) {
-            const res = await this.evalBlockStatements(
-              cases[i]!.consequent as AnyNode[],
-              switchEnv,
-              thisVal,
-            );
-            if (res instanceof ReturnSignal) return res;
-            if (res instanceof BreakSignal) return undefined;
+            const res = (
+              await this.evalBlockStatements(cases[i]!.consequent as AnyNode[], switchEnv, thisVal)
+            ).v;
+            if (res instanceof ReturnSignal) return box(res);
+            if (res instanceof BreakSignal) return box(undefined);
           }
         }
-        return undefined;
+        return box(undefined);
       }
 
       case "TryStatement": {
-        let res: unknown;
+        let res: Box = box(undefined);
         try {
           res = await this.evalNode(node.block as AnyNode, env, thisVal);
         } catch (err) {
@@ -493,30 +508,30 @@ class JsInterpreter {
           if (!el) {
             out.push(undefined);
           } else if (el.type === "SpreadElement") {
-            const items = (await this.evalNode(el.argument as AnyNode, env, thisVal)) as Iterable<unknown>;
+            const items = (await this.evalNode(el.argument as AnyNode, env, thisVal)).v as Iterable<unknown>;
             out.push(...items);
           } else {
-            out.push(await this.evalNode(el, env, thisVal));
+            out.push((await this.evalNode(el, env, thisVal)).v);
           }
         }
-        return out;
+        return box(out);
       }
 
       case "ObjectExpression": {
         const obj: Record<string, unknown> = {};
         for (const prop of node.properties as AnyNode[]) {
           if (prop.type === "SpreadElement") {
-            Object.assign(obj, await this.evalNode(prop.argument as AnyNode, env, thisVal));
+            Object.assign(obj, (await this.evalNode(prop.argument as AnyNode, env, thisVal)).v);
           } else {
             const key = prop.computed
-              ? String(await this.evalNode(prop.key as AnyNode, env, thisVal))
+              ? String((await this.evalNode(prop.key as AnyNode, env, thisVal)).v)
               : prop.key.type === "Identifier"
                 ? (prop.key.name as string)
                 : String(prop.key.value);
-            obj[key] = await this.evalNode(prop.value as AnyNode, env, thisVal);
+            obj[key] = (await this.evalNode(prop.value as AnyNode, env, thisVal)).v;
           }
         }
-        return obj;
+        return box(obj);
       }
 
       case "TemplateLiteral": {
@@ -526,17 +541,17 @@ class JsInterpreter {
         for (let i = 0; i < quasis.length; i++) {
           out += quasis[i]!.value.cooked ?? quasis[i]!.value.raw;
           if (i < exprs.length) {
-            out += String(await this.evalNode(exprs[i]!, env, thisVal));
+            out += String((await this.evalNode(exprs[i]!, env, thisVal)).v);
           }
         }
-        return out;
+        return box(out);
       }
 
       case "AwaitExpression":
-        return await this.evalNode(node.argument as AnyNode, env, thisVal);
+        return box(await (await this.evalNode(node.argument as AnyNode, env, thisVal)).v);
 
       case "SequenceExpression": {
-        let val: unknown;
+        let val: Box = box(undefined);
         for (const expr of node.expressions as AnyNode[]) {
           val = await this.evalNode(expr, env, thisVal);
         }
@@ -547,35 +562,35 @@ class JsInterpreter {
         const op = node.operator as string;
         if (op === "typeof") {
           if (node.argument.type === "Identifier") {
-            return typeof env.getOptional(node.argument.name as string);
+            return box(typeof env.getOptional(node.argument.name as string));
           }
-          return typeof (await this.evalNode(node.argument as AnyNode, env, thisVal));
+          return box(typeof (await this.evalNode(node.argument as AnyNode, env, thisVal)).v);
         }
         if (op === "delete") {
           if (node.argument.type === "MemberExpression") {
-            const target = (await this.evalNode(node.argument.object as AnyNode, env, thisVal)) as Record<
+            const target = (await this.evalNode(node.argument.object as AnyNode, env, thisVal)).v as Record<
               string,
               unknown
             >;
             const key = node.argument.computed
-              ? (await this.evalNode(node.argument.property as AnyNode, env, thisVal)) as string
+              ? ((await this.evalNode(node.argument.property as AnyNode, env, thisVal)).v as string)
               : (node.argument.property.name as string);
-            return delete target[key];
+            return box(delete target[key]);
           }
-          return true;
+          return box(true);
         }
-        const val = await this.evalNode(node.argument as AnyNode, env, thisVal);
+        const val = (await this.evalNode(node.argument as AnyNode, env, thisVal)).v;
         switch (op) {
           case "!":
-            return !val;
+            return box(!val);
           case "+":
-            return +(val as number);
+            return box(+(val as number));
           case "-":
-            return -(val as number);
+            return box(-(val as number));
           case "~":
-            return ~(val as number);
+            return box(~(val as number));
           case "void":
-            return undefined;
+            return box(undefined);
           default:
             throw new Error(`Unsupported unary operator: ${op}`);
         }
@@ -583,37 +598,61 @@ class JsInterpreter {
 
       case "UpdateExpression": {
         const delta = node.operator === "++" ? 1 : -1;
-        const oldVal = Number(await this.evalNode(node.argument as AnyNode, env, thisVal));
+        const oldVal = Number((await this.evalNode(node.argument as AnyNode, env, thisVal)).v);
         const newVal = oldVal + delta;
         await this.writeTarget(node.argument as AnyNode, newVal, env, thisVal);
-        return node.prefix ? newVal : oldVal;
+        return box(node.prefix ? newVal : oldVal);
       }
 
       case "BinaryExpression": {
-        const left = await this.evalNode(node.left as AnyNode, env, thisVal);
-        const right = await this.evalNode(node.right as AnyNode, env, thisVal);
-        return applyBinaryOp(node.operator as string, left, right);
+        const left = (await this.evalNode(node.left as AnyNode, env, thisVal)).v;
+        const right = (await this.evalNode(node.right as AnyNode, env, thisVal)).v;
+        return box(applyBinaryOp(node.operator as string, left, right));
       }
 
       case "LogicalExpression": {
-        const left = await this.evalNode(node.left as AnyNode, env, thisVal);
-        if (node.operator === "&&") return left ? await this.evalNode(node.right as AnyNode, env, thisVal) : left;
-        if (node.operator === "||") return left ? left : await this.evalNode(node.right as AnyNode, env, thisVal);
-        if (node.operator === "??") return left != null ? left : await this.evalNode(node.right as AnyNode, env, thisVal);
+        const left = (await this.evalNode(node.left as AnyNode, env, thisVal)).v;
+        if (node.operator === "&&") return left ? await this.evalNode(node.right as AnyNode, env, thisVal) : box(left);
+        if (node.operator === "||") return left ? box(left) : await this.evalNode(node.right as AnyNode, env, thisVal);
+        if (node.operator === "??") return left != null ? box(left) : await this.evalNode(node.right as AnyNode, env, thisVal);
         throw new Error(`Unsupported logical operator: ${String(node.operator)}`);
       }
 
       case "AssignmentExpression": {
         const op = node.operator as string;
         if (op === "=") {
-          const right = await this.evalNode(node.right as AnyNode, env, thisVal);
+          const right = (await this.evalNode(node.right as AnyNode, env, thisVal)).v;
           return await this.writeTarget(node.left as AnyNode, right, env, thisVal);
         }
-        const cur = await this.evalNode(node.left as AnyNode, env, thisVal);
-        if (op === "&&=") return cur ? await this.writeTarget(node.left as AnyNode, await this.evalNode(node.right as AnyNode, env, thisVal), env, thisVal) : cur;
-        if (op === "||=") return cur ? cur : await this.writeTarget(node.left as AnyNode, await this.evalNode(node.right as AnyNode, env, thisVal), env, thisVal);
-        if (op === "??=") return cur != null ? cur : await this.writeTarget(node.left as AnyNode, await this.evalNode(node.right as AnyNode, env, thisVal), env, thisVal);
-        const right = await this.evalNode(node.right as AnyNode, env, thisVal);
+        const cur = (await this.evalNode(node.left as AnyNode, env, thisVal)).v;
+        if (op === "&&=")
+          return cur
+            ? await this.writeTarget(
+                node.left as AnyNode,
+                (await this.evalNode(node.right as AnyNode, env, thisVal)).v,
+                env,
+                thisVal,
+              )
+            : box(cur);
+        if (op === "||=")
+          return cur
+            ? box(cur)
+            : await this.writeTarget(
+                node.left as AnyNode,
+                (await this.evalNode(node.right as AnyNode, env, thisVal)).v,
+                env,
+                thisVal,
+              );
+        if (op === "??=")
+          return cur != null
+            ? box(cur)
+            : await this.writeTarget(
+                node.left as AnyNode,
+                (await this.evalNode(node.right as AnyNode, env, thisVal)).v,
+                env,
+                thisVal,
+              );
+        const right = (await this.evalNode(node.right as AnyNode, env, thisVal)).v;
         const next = applyBinaryOp(op.slice(0, -1), cur, right);
         return await this.writeTarget(node.left as AnyNode, next, env, thisVal);
       }
@@ -622,26 +661,26 @@ class JsInterpreter {
         return await this.evalChain(node.expression as AnyNode, env, thisVal);
 
       case "MemberExpression": {
-        const obj = (await this.evalNode(node.object as AnyNode, env, thisVal)) as Record<
+        const obj = (await this.evalNode(node.object as AnyNode, env, thisVal)).v as Record<
           string,
           unknown
         >;
-        if (node.optional && obj == null) return undefined;
+        if (node.optional && obj == null) return box(undefined);
         const prop = node.computed
-          ? (await this.evalNode(node.property as AnyNode, env, thisVal)) as string
+          ? ((await this.evalNode(node.property as AnyNode, env, thisVal)).v as string)
           : (node.property.name as string);
-        return obj[prop];
+        return box(obj[prop]);
       }
 
       case "CallExpression":
         return await this.evalCall(node, env, thisVal);
 
       case "NewExpression": {
-        const ctor = (await this.evalNode(node.callee as AnyNode, env, thisVal)) as new (
+        const ctor = (await this.evalNode(node.callee as AnyNode, env, thisVal)).v as new (
           ...args: unknown[]
         ) => unknown;
         const args = await this.evalArgs(node.arguments as AnyNode[], env, thisVal);
-        return new ctor(...args);
+        return box(new ctor(...args));
       }
 
       default:
@@ -649,20 +688,19 @@ class JsInterpreter {
     }
   }
 
-  private async evalChain(node: AnyNode, env: Env, thisVal: unknown): Promise<unknown> {
+  private async evalChain(node: AnyNode, env: Env, thisVal: unknown): Promise<Box> {
     if (node.type === "MemberExpression") {
-      const obj = (await this.evalChain(node.object as AnyNode, env, thisVal)) as
+      const obj = (await this.evalChain(node.object as AnyNode, env, thisVal)).v as
         | Record<string, unknown>
         | null
         | undefined;
       if (obj == null) {
-        if (node.optional) return undefined;
-        return undefined;
+        return box(undefined);
       }
       const prop = node.computed
-        ? (await this.evalNode(node.property as AnyNode, env, thisVal)) as string
+        ? ((await this.evalNode(node.property as AnyNode, env, thisVal)).v as string)
         : (node.property.name as string);
-      return obj[prop];
+      return box(obj[prop]);
     }
     if (node.type === "CallExpression") {
       return await this.evalCall(node, env, thisVal, true);
@@ -675,47 +713,53 @@ class JsInterpreter {
     env: Env,
     thisVal: unknown,
     inChain = false,
-  ): Promise<unknown> {
+  ): Promise<Box> {
     const callee = node.callee as AnyNode;
     let fn: unknown;
     let receiver: unknown = undefined;
 
     if (callee.type === "MemberExpression") {
       const obj = inChain
-        ? await this.evalChain(callee.object as AnyNode, env, thisVal)
-        : await this.evalNode(callee.object as AnyNode, env, thisVal);
+        ? (await this.evalChain(callee.object as AnyNode, env, thisVal)).v
+        : (await this.evalNode(callee.object as AnyNode, env, thisVal)).v;
       if (obj == null && (callee.optional || node.optional || inChain)) {
-        return undefined;
+        return box(undefined);
       }
       const prop = callee.computed
-        ? (await this.evalNode(callee.property as AnyNode, env, thisVal)) as string
+        ? ((await this.evalNode(callee.property as AnyNode, env, thisVal)).v as string)
         : (callee.property.name as string);
       receiver = obj;
       fn = (obj as Record<string, unknown>)[prop];
+    } else if (callee.type === "Identifier") {
+      const resolved = env.getWithOrigin(callee.name as string);
+      fn = resolved.value;
+      if (resolved.isGlobal) {
+        receiver = this.globalObj;
+      }
     } else {
       fn = inChain
-        ? await this.evalChain(callee, env, thisVal)
-        : await this.evalNode(callee, env, thisVal);
+        ? (await this.evalChain(callee, env, thisVal)).v
+        : (await this.evalNode(callee, env, thisVal)).v;
     }
 
     if (fn == null && node.optional) {
-      return undefined;
+      return box(undefined);
     }
     if (typeof fn !== "function") {
       throw new TypeError(`${callee.type === "Identifier" ? callee.name : "callee"} is not a function`);
     }
     const args = await this.evalArgs(node.arguments as AnyNode[], env, thisVal);
-    return (fn as (...a: unknown[]) => unknown).apply(receiver, args);
+    return box((fn as (...a: unknown[]) => unknown).apply(receiver, args));
   }
 
   private async evalArgs(argNodes: AnyNode[], env: Env, thisVal: unknown): Promise<unknown[]> {
     const args: unknown[] = [];
     for (const arg of argNodes) {
       if (arg.type === "SpreadElement") {
-        const items = (await this.evalNode(arg.argument as AnyNode, env, thisVal)) as Iterable<unknown>;
+        const items = (await this.evalNode(arg.argument as AnyNode, env, thisVal)).v as Iterable<unknown>;
         args.push(...items);
       } else {
-        args.push(await this.evalNode(arg, env, thisVal));
+        args.push((await this.evalNode(arg, env, thisVal)).v);
       }
     }
     return args;
@@ -740,20 +784,20 @@ class JsInterpreter {
     value: unknown,
     env: Env,
     thisVal: unknown,
-  ): Promise<unknown> {
+  ): Promise<Box> {
     if (target.type === "Identifier") {
-      return env.set(target.name as string, value);
+      return box(env.set(target.name as string, value));
     }
     if (target.type === "MemberExpression") {
-      const obj = (await this.evalNode(target.object as AnyNode, env, thisVal)) as Record<
+      const obj = (await this.evalNode(target.object as AnyNode, env, thisVal)).v as Record<
         string,
         unknown
       >;
       const prop = target.computed
-        ? (await this.evalNode(target.property as AnyNode, env, thisVal)) as string
+        ? ((await this.evalNode(target.property as AnyNode, env, thisVal)).v as string)
         : (target.property.name as string);
       obj[prop] = value;
-      return value;
+      return box(value);
     }
     throw new Error(`Invalid assignment target: ${target.type}`);
   }
@@ -1137,6 +1181,12 @@ class JsInterpreter {
         : (callee.property.name as string);
       receiver = obj;
       fn = (obj as Record<string, unknown>)[prop];
+    } else if (callee.type === "Identifier") {
+      const resolved = env.getWithOrigin(callee.name as string);
+      fn = resolved.value;
+      if (resolved.isGlobal) {
+        receiver = this.globalObj;
+      }
     } else {
       fn = inChain
         ? this.evalChainSync(callee, env, thisVal)

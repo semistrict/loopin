@@ -57,6 +57,52 @@ describe("JS-in-JS AST interpreter (CSP-safe browser_evaluate)", () => {
     });
   });
 
+  it("preserves unawaited Promises for .then(), Promise.all, try/catch, loops, and global this binding", async () => {
+    const fakeGlobal: Record<string, unknown> = {
+      Promise,
+      Error,
+      setTimeout,
+      fakeFetch(this: unknown, path: string) {
+        if (this !== fakeGlobal) {
+          throw new TypeError("Illegal invocation");
+        }
+        return Promise.resolve({ status: 200, path });
+      },
+    };
+
+    const result = await evaluateJsInJs(
+      `async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const pending = sleep(5).then(() => "first");
+        const [a, b] = await Promise.all([
+          pending,
+          fakeFetch("/ok").then((r) => r.status),
+        ]);
+        const steps = [];
+        for (const label of ["one", "two"]) {
+          await sleep(5);
+          steps.push(label);
+        }
+        let caught = null;
+        try {
+          await Promise.reject(new Error("boom"));
+        } catch (err) {
+          caught = err.message;
+        }
+        return { a, status: b, steps, caught };
+      }`,
+      [],
+      fakeGlobal,
+    );
+
+    expect(result).toEqual({
+      a: "first",
+      status: 200,
+      steps: ["one", "two"],
+      caught: "boom",
+    });
+  });
+
   it("stops infinite loops via the step budget guard", async () => {
     await expect(
       evaluateJsInJs(`() => { let i = 0; while (true) { i++; } return i; }`, [], {}),
