@@ -203,7 +203,7 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
 
       try {
         // ---------------------------------------------------------------------
-        // Streamable HTTP MCP Endpoint (Bouncer OAuth 2.1 ES256 at+jwt Auth)
+        // Streamable HTTP MCP Endpoint (Bouncer OAuth 2.1 ML-DSA-65 at+jwt Auth)
         // ---------------------------------------------------------------------
         if (pathname === "/mcp") {
           const auth = await authenticateMcpRequest(request, env, deps.fetchImpl);

@@ -30,6 +30,9 @@ importers:
       '@cloudflare/vitest-plugin':
         specifier: ^1.10.3
         version: 1.10.3(@types/node@22.20.7)(vitest@4.1.12(@types/node@22.20.7)(vite@8.4.1(@types/node@22.20.7)(esbuild@0.28.2)))
+      '@noble/post-quantum':
+        specifier: ^0.7.1
+        version: 0.7.1
       '@types/node':
         specifier: ^22.15.0
         version: 22.20.7

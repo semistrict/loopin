@@ -1,5 +1,6 @@
-import { base64UrlEncode, type JwksDocument, type PublicJwk } from "@bouncer/client";
+import { base64UrlEncode, type JwksDocument } from "@bouncer/client";
 import { generateTabShareId } from "@loopin/protocol";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { createAppHandler } from "../src/index";
@@ -7,16 +8,19 @@ import { createAppHandler } from "../src/index";
 const encoder = new TextEncoder();
 
 async function createTestBouncerIdentity() {
-  const keyPair = (await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
-    true,
-    ["sign", "verify"],
-  )) as CryptoKeyPair;
-
-  const publicJwk = (await crypto.subtle.exportKey("jwk", keyPair.publicKey)) as PublicJwk;
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  const keyPair = ml_dsa65.keygen(seed);
   const kid = `test-kid-${crypto.randomUUID().slice(0, 8)}`;
   const jwks: JwksDocument = {
-    keys: [{ ...publicJwk, kid, alg: "ES256", use: "sig" }],
+    keys: [
+      {
+        kty: "AKP",
+        alg: "ML-DSA-65",
+        use: "sig",
+        kid,
+        pub: base64UrlEncode(keyPair.publicKey),
+      },
+    ],
   };
 
   async function signJwt(
@@ -25,18 +29,17 @@ async function createTestBouncerIdentity() {
   ): Promise<string> {
     const headerB64 = base64UrlEncode(encoder.encode(JSON.stringify(header)));
     const payloadB64 = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
-    const signature = await crypto.subtle.sign(
-      { name: "ECDSA", hash: "SHA-256" },
-      keyPair.privateKey,
+    const signature = ml_dsa65.sign(
       encoder.encode(`${headerB64}.${payloadB64}`),
+      keyPair.secretKey,
     );
-    return `${headerB64}.${payloadB64}.${base64UrlEncode(new Uint8Array(signature))}`;
+    return `${headerB64}.${payloadB64}.${base64UrlEncode(signature)}`;
   }
 
   async function signIdToken(sub: string): Promise<string> {
     const nowSec = Math.floor(Date.now() / 1000);
     return signJwt(
-      { alg: "ES256", kid },
+      { alg: "ML-DSA-65", kid },
       {
         iss: env.BOUNCER_ISSUER,
         aud: env.BOUNCER_ORIGIN,
@@ -53,7 +56,7 @@ async function createTestBouncerIdentity() {
   async function signAccessToken(sub: string, actorType: "user" | "agent" = "user"): Promise<string> {
     const nowSec = Math.floor(Date.now() / 1000);
     return signJwt(
-      { alg: "ES256", typ: "at+jwt", kid },
+      { alg: "ML-DSA-65", typ: "at+jwt", kid },
       {
         iss: env.BOUNCER_ISSUER,
         aud: `${env.BOUNCER_ORIGIN}/mcp`,

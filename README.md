@@ -6,7 +6,7 @@ Modern TypeScript pnpm monorepo for a Playwright-MCP-compatible AI agent browser
 - **Cloudflare Workers + Per-User Durable Object MCP Server (`apps/backend`)**: Streamable HTTP MCP server (`POST /mcp`) + RFC 9728 Protected Resource metadata (`/.well-known/oauth-protected-resource`) backed by a per-user SQLite `UserDO` with WebSocket Hibernation.
 - **Bouncer OAuth 2.1 Authentication (`https://bouncer.semistrict.com`)**:
   - Extension signs in via RFC 8628 Device Flow (`@bouncer/client`).
-  - MCP clients (Claude Code, Cursor, Codex, etc.) authenticate via Bouncer OAuth 2.1 (DCR / CIMD / static `client_credentials`) and send ES256 `at+jwt` access tokens verified via `verifyAccessToken()` from `@bouncer/client`.
+  - MCP clients (Claude Code, Cursor, Codex, etc.) authenticate via Bouncer OAuth 2.1 (DCR / CIMD / static `client_credentials`) and send ML-DSA-65 `at+jwt` access tokens verified via `verifyAccessToken()` from `@bouncer/client`.
 - **Shared Protocol (`packages/protocol`)**: Zod schemas & discriminated TypeScript types shared between the extension and backend.
 
 ## Monorepo Layout
