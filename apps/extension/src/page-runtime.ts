@@ -1,11 +1,13 @@
 import type { CommandError, TabCommandResult } from "@loopin/protocol";
 import { InjectedScript, type PlaywrightInjectedScriptInstance } from "virtual:playwright-injected-script";
 import { evaluateJsInJs } from "./js-interpreter";
+import { PAGE_RUNTIME_VERSION } from "./runtime-version";
 import { filterPlaywrightSnapshot } from "./snapshot-filter";
 
 export type RuntimeActionResult<T = { ok: true }> = T | { ok: false; error: CommandError };
 
 export interface LoopinPageRuntime {
+  version: number;
   snapshot(
     onlyInteractive: boolean,
     includePatterns: string[] | null,
@@ -63,6 +65,7 @@ function createRuntime(): LoopinPageRuntime {
   });
 
   return {
+    version: PAGE_RUNTIME_VERSION,
     snapshot(onlyInteractive, includePatterns) {
       const { ariaSnapshot, refs } = getInjected().ariaSnapshotForRecorder();
       lastRefs = refs;
@@ -313,6 +316,6 @@ function createRuntime(): LoopinPageRuntime {
   };
 }
 
-if (typeof window !== "undefined" && !window.__loopin) {
+if (typeof window !== "undefined" && window.__loopin?.version !== PAGE_RUNTIME_VERSION) {
   window.__loopin = createRuntime();
 }

@@ -18,10 +18,10 @@ describe("agent instructions", () => {
 
   it("produces a single npx mcporter snapshot command for the current tab", () => {
     expect(buildAgentInstructions("cli", mcpUrl, 42)).toBe(
-      "npx mcporter call 'https://loopin.semistrict.com/mcp.browser_snapshot' tab=42",
+      "npx -y mcporter call 'https://loopin.semistrict.com/mcp.browser_snapshot' tab=42",
     );
     expect(buildAgentInstructions("cli", mcpUrl)).toBe(
-      "npx mcporter call 'https://loopin.semistrict.com/mcp.browser_snapshot'",
+      "npx -y mcporter call 'https://loopin.semistrict.com/mcp.browser_snapshot'",
     );
   });
 

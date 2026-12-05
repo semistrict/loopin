@@ -31,7 +31,7 @@ export function buildAgentInstructions(
 
   switch (target) {
     case "cli":
-      return `npx mcporter call '${url}.browser_snapshot'${tabArg}`;
+      return `npx -y mcporter call '${url}.browser_snapshot'${tabArg}`;
     case "claude-code":
       return `claude -p "Call ${tabCall} on the loopin MCP server (${url})"`;
     case "codex":

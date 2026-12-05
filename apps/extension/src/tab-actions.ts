@@ -1,5 +1,6 @@
 import type { CommandError, TabCommand, TabCommandResult } from "@loopin/protocol";
 import type { LoopinPageRuntime, RuntimeActionResult } from "./page-runtime";
+import { PAGE_RUNTIME_VERSION } from "./runtime-version";
 
 export type TabActionOutcome =
   | { ok: true; result: TabCommandResult }
@@ -53,7 +54,9 @@ async function ensurePageRuntime(tabId: number): Promise<void> {
   const [check] = await chrome.scripting.executeScript({
     target: { tabId },
     world: "MAIN",
-    func: () => Boolean((window as Window & { __loopin?: LoopinPageRuntime }).__loopin),
+    func: (expectedVersion: number) =>
+      (window as Window & { __loopin?: LoopinPageRuntime }).__loopin?.version === expectedVersion,
+    args: [PAGE_RUNTIME_VERSION],
   });
   if (check?.result) return;
 
@@ -85,7 +88,17 @@ async function callRuntime<T extends { ok: true } = { ok: true }>(
           },
         };
       }
-      return await rt[m](...callArgs);
+      try {
+        return await rt[m](...callArgs);
+      } catch (err) {
+        return {
+          ok: false,
+          error: {
+            code: "EXECUTION_FAILED",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
     },
     args: [method, args],
   });

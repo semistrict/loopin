@@ -46,7 +46,11 @@ const __pwModule = { exports: {} };
 (function(module, exports) {
 ${source}
 })(__pwModule, __pwModule.exports);
-export const InjectedScript = __pwModule.exports.InjectedScript;
+const __rawInjectedScript = __pwModule.exports.InjectedScript;
+export const InjectedScript =
+  typeof __rawInjectedScript === "function" && !__rawInjectedScript.prototype
+    ? __rawInjectedScript()
+    : __rawInjectedScript;
 `;
       }
       return cachedModuleCode;
