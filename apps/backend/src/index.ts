@@ -1,18 +1,13 @@
-import { BouncerError } from "@bouncer/client";
-import {
-  formatTabShareId,
-  parseTabShareId,
-  type AuthSessionPayload,
-  type DeviceLoginStartResponse,
-} from "@loopin/protocol";
+import { BouncerError, type BouncerClient } from "@bouncer/client";
+import { formatTabShareId, parseTabShareId, type DeviceLoginStartResponse } from "@loopin/protocol";
 import { z } from "zod";
 import {
   authenticateExtensionRequest,
   authenticateMcpRequest,
-  claimsToAuthUser,
+  authResultToSession,
   createBouncerClient,
   mcpResourceUri,
-  pollDeviceTokenOnce,
+  pollDeviceLogin,
   protectedResourceMetadataUrl,
 } from "./auth";
 import { renderLandingHtml, renderPrivacyHtml } from "./landing";
@@ -117,6 +112,17 @@ async function parseJsonBody<T extends z.ZodType>(
 }
 
 export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): ExportedHandler<Env> {
+  // One client per isolate (per config), so the ML-DSA-65 origin key is derived once and the
+  // sealed bouncer.json is reused instead of being rebuilt on every request.
+  let cached: { key: string; client: BouncerClient } | null = null;
+  function bouncerFor(env: Env): BouncerClient {
+    const key = [env.BOUNCER_ISSUER, env.BOUNCER_ORIGIN, env.BOUNCER_ORIGIN_SEED].join("\n");
+    if (cached?.key !== key) {
+      cached = { key, client: createBouncerClient(env, deps.fetchImpl) };
+    }
+    return cached.client;
+  }
+
   return {
     async fetch(request: Request, env: Env): Promise<Response> {
       const url = new URL(request.url);
@@ -126,110 +132,99 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         return new Response(null, { status: 204, headers: corsHeaders(request) });
       }
 
-      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/") {
-        const html = renderLandingHtml(env.BOUNCER_ORIGIN);
-        return new Response(request.method === "HEAD" ? null : html, {
-          status: 200,
-          headers: {
-            "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "public, max-age=60",
-          },
-        });
-      }
-
-      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/privacy") {
-        const html = renderPrivacyHtml(env.BOUNCER_ORIGIN);
-        return new Response(request.method === "HEAD" ? null : html, {
-          status: 200,
-          headers: {
-            "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "public, max-age=300",
-          },
-        });
-      }
-
-      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/support") {
-        const html = renderLandingHtml(env.BOUNCER_ORIGIN);
-        return new Response(request.method === "HEAD" ? null : html, {
-          status: 200,
-          headers: {
-            "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "public, max-age=60",
-          },
-        });
-      }
-
-      if ((request.method === "GET" || request.method === "HEAD") && pathname.startsWith("/tab/")) {
-        const rawId = pathname.slice("/tab/".length).replace(/\/+$/, "");
-        const ref = parseTabShareId(rawId);
-        if (!ref) {
-          return new Response("Invalid loopin tab ID.\n", {
-            status: 404,
-            headers: { "Content-Type": "text/plain; charset=utf-8" },
-          });
-        }
-        const shareId = formatTabShareId(ref.browserPrefix, ref.tabId);
-        const body = renderTabInstructionsMarkdown(env.BOUNCER_ORIGIN, shareId);
-        return new Response(request.method === "HEAD" ? null : body, {
-          status: 200,
-          headers: {
-            "Content-Type": "text/markdown; charset=utf-8",
-            "Cache-Control": "public, max-age=60",
-          },
-        });
-      }
-
-      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/health") {
-        return jsonResponse(request, {
-          ok: true,
-          service: "loopin-backend",
-          mcp: mcpResourceUri(env),
-          bouncerIssuer: env.BOUNCER_ISSUER,
-        });
-      }
-
-      // -----------------------------------------------------------------------
-      // RFC 9728 OAuth Protected Resource Metadata for MCP Discovery
-      // -----------------------------------------------------------------------
-      if (
-        request.method === "GET" &&
-        (pathname === "/.well-known/oauth-protected-resource" ||
-          pathname === "/.well-known/oauth-protected-resource/mcp")
-      ) {
-        return jsonResponse(request, {
-          resource: mcpResourceUri(env),
-          authorization_servers: [env.BOUNCER_ISSUER.replace(/\/+$/, "")],
-          bearer_methods_supported: ["header"],
-          scopes_supported: ["openid"],
-          // Bouncer mints opaque access tokens by default, which this SDK version cannot verify;
-          // ask it for at+jwt until loopin moves to an SDK that introspects opaque tokens.
-          bouncer: { access_token_format: "jwt" },
-        });
-      }
-
-      const bouncer = createBouncerClient(env, deps.fetchImpl);
+      const bouncer = bouncerFor(env);
 
       try {
-        // ---------------------------------------------------------------------
-        // Bouncer origin document: this origin's ML-DSA-65 public key(s) + policy
-        // ---------------------------------------------------------------------
-        if (
-          (request.method === "GET" || request.method === "HEAD") &&
-          pathname === "/.well-known/bouncer.json"
-        ) {
-          if (!env.BOUNCER_ORIGIN_SEED) {
-            throw new Error("BOUNCER_ORIGIN_SEED secret is not set");
+        // Bouncer origin document: this origin's ML-DSA-65 public key + its sealed policy. The SDK
+        // throws on every request when the origin key is unusable, so a misconfigured deploy fails
+        // loudly instead of publishing a document Bouncer would reject.
+        const wellKnown = await bouncer.handleWellKnownRequest(request);
+        if (wellKnown) return wellKnown;
+
+        if ((request.method === "GET" || request.method === "HEAD") && pathname === "/") {
+          const html = renderLandingHtml(env.BOUNCER_ORIGIN);
+          return new Response(request.method === "HEAD" ? null : html, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "public, max-age=60",
+            },
+          });
+        }
+
+        if ((request.method === "GET" || request.method === "HEAD") && pathname === "/privacy") {
+          const html = renderPrivacyHtml(env.BOUNCER_ORIGIN);
+          return new Response(request.method === "HEAD" ? null : html, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "public, max-age=300",
+            },
+          });
+        }
+
+        if ((request.method === "GET" || request.method === "HEAD") && pathname === "/support") {
+          const html = renderLandingHtml(env.BOUNCER_ORIGIN);
+          return new Response(request.method === "HEAD" ? null : html, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "public, max-age=60",
+            },
+          });
+        }
+
+        if ((request.method === "GET" || request.method === "HEAD") && pathname.startsWith("/tab/")) {
+          const rawId = pathname.slice("/tab/".length).replace(/\/+$/, "");
+          const ref = parseTabShareId(rawId);
+          if (!ref) {
+            return new Response("Invalid loopin tab ID.\n", {
+              status: 404,
+              headers: { "Content-Type": "text/plain; charset=utf-8" },
+            });
           }
-          const doc = await bouncer.getWellKnownBouncerJson();
-          const res = jsonResponse(request, doc, 200, { "Cache-Control": "public, max-age=300" });
-          return request.method === "HEAD" ? new Response(null, res) : res;
+          const shareId = formatTabShareId(ref.browserPrefix, ref.tabId);
+          const body = renderTabInstructionsMarkdown(env.BOUNCER_ORIGIN, shareId);
+          return new Response(request.method === "HEAD" ? null : body, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/markdown; charset=utf-8",
+              "Cache-Control": "public, max-age=60",
+            },
+          });
+        }
+
+        if ((request.method === "GET" || request.method === "HEAD") && pathname === "/health") {
+          return jsonResponse(request, {
+            ok: true,
+            service: "loopin-backend",
+            mcp: mcpResourceUri(env),
+            bouncerIssuer: env.BOUNCER_ISSUER,
+          });
+        }
+
+        // -----------------------------------------------------------------------
+        // RFC 9728 OAuth Protected Resource Metadata for MCP Discovery
+        // -----------------------------------------------------------------------
+        if (
+          request.method === "GET" &&
+          (pathname === "/.well-known/oauth-protected-resource" ||
+            pathname === "/.well-known/oauth-protected-resource/mcp")
+        ) {
+          return jsonResponse(
+            request,
+            bouncer.getProtectedResourceMetadata({
+              resource: mcpResourceUri(env),
+              scopesSupported: ["openid"],
+            }),
+          );
         }
 
         // ---------------------------------------------------------------------
         // Streamable HTTP MCP Endpoint (Bouncer OAuth 2.1 ML-DSA-65 at+jwt Auth)
         // ---------------------------------------------------------------------
         if (pathname === "/mcp") {
-          const auth = await authenticateMcpRequest(request, env, deps.fetchImpl);
+          const auth = await authenticateMcpRequest(request, env, bouncer);
           if (!auth.ok) {
             const metadataUrl = protectedResourceMetadataUrl(env);
             const wwwAuth =
@@ -253,7 +248,7 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         // Extension WebSocket Endpoint (Bouncer ID Token -> Per-User UserDO)
         // ---------------------------------------------------------------------
         if (request.method === "GET" && pathname === "/ws") {
-          const auth = await authenticateExtensionRequest(request, env, bouncer);
+          const auth = await authenticateExtensionRequest(request, bouncer);
           if (!auth.ok) {
             return jsonResponse(request, { error: auth.error, message: auth.message }, auth.status);
           }
@@ -295,25 +290,14 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         if (request.method === "POST" && pathname === "/auth/device/poll") {
           const body = await parseJsonBody(request, DevicePollBodySchema);
           if (!body.ok) return body.response;
-          const result = await pollDeviceTokenOnce(
-            bouncer,
-            body.data.deviceCode,
-            deps.fetchImpl ?? fetch,
-          );
-          return jsonResponse(request, result);
+          return jsonResponse(request, await pollDeviceLogin(bouncer, body.data.deviceCode));
         }
 
         if (request.method === "POST" && pathname === "/auth/refresh") {
           const body = await parseJsonBody(request, RefreshBodySchema);
           if (!body.ok) return body.response;
           const refreshed = await bouncer.refresh({ refreshToken: body.data.refreshToken });
-          const session: AuthSessionPayload = {
-            idToken: refreshed.idToken,
-            refreshToken: refreshed.refreshToken,
-            expiresAt: refreshed.claims.exp * 1000,
-            user: claimsToAuthUser(refreshed.claims),
-          };
-          return jsonResponse(request, { session });
+          return jsonResponse(request, { session: authResultToSession(refreshed) });
         }
 
         if (request.method === "POST" && pathname === "/auth/logout") {
@@ -328,7 +312,8 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
 
         return jsonResponse(request, { error: "not_found", message: "Route not found" }, 404);
       } catch (err) {
-        if (err instanceof BouncerError) {
+        // `invalid_config` is loopin's own misconfiguration (e.g. a bad origin seed), not Bouncer's.
+        if (err instanceof BouncerError && err.code !== "invalid_config") {
           console.error(
             JSON.stringify({
               message: "bouncer error",

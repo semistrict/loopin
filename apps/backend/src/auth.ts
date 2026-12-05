@@ -1,35 +1,41 @@
 import {
   BouncerClient,
   BouncerError,
-  verifyAccessToken,
+  claimsToUser,
   type BouncerAccessTokenClaims,
-  type BouncerIdTokenClaims,
+  type BouncerAuthResult,
+  type BouncerUser,
 } from "@bouncer/client";
 import type { AuthSessionPayload, AuthUser, DeviceLoginPollResponse } from "@loopin/protocol";
 
+/**
+ * The web app client: it holds loopin's origin key, so it serves `/.well-known/bouncer.json`
+ * with loopin's policy sealed to Bouncer and signs a client assertion on every token request.
+ * `nativeClients` allows the extension's device login under loopin's origin as `client_id`.
+ */
 export function createBouncerClient(env: Env, fetchImpl?: typeof fetch): BouncerClient {
   return new BouncerClient({
     issuer: env.BOUNCER_ISSUER,
     origin: env.BOUNCER_ORIGIN,
-    offlineAccess: true,
     originKey: { seed: env.BOUNCER_ORIGIN_SEED },
+    name: "loopin",
+    nativeClients: true,
+    offlineAccess: true,
     fetch: fetchImpl,
   });
 }
 
-export function claimsToAuthUser(claims: BouncerIdTokenClaims): AuthUser {
-  const roles =
-    Array.isArray(claims.roles) && claims.roles.length > 0
-      ? claims.roles.map(String)
-      : [claims.role || "member"];
-  const permissions = Array.isArray(claims.permissions) ? claims.permissions.map(String) : [];
-  const role = claims.role || roles[0] || "member";
+export function toAuthUser(user: BouncerUser): AuthUser {
+  const { sub, role, roles, permissions, isAdmin } = user;
+  return { sub, role, roles, permissions, isAdmin };
+}
+
+export function authResultToSession(result: BouncerAuthResult): AuthSessionPayload {
   return {
-    sub: claims.sub,
-    role,
-    roles,
-    permissions,
-    isAdmin: role === "admin" || roles.includes("admin"),
+    idToken: result.idToken,
+    refreshToken: result.refreshToken,
+    expiresAt: result.claims.exp * 1000,
+    user: toAuthUser(result.user),
   };
 }
 
@@ -57,8 +63,7 @@ export type ExtensionAuthOutcome =
 
 export async function authenticateExtensionRequest(
   request: Request,
-  env: Env,
-  bouncer?: BouncerClient,
+  bouncer: BouncerClient,
 ): Promise<ExtensionAuthOutcome> {
   const token = extractBearerToken(request, true);
   if (!token) {
@@ -70,13 +75,12 @@ export async function authenticateExtensionRequest(
     };
   }
 
-  const client = bouncer ?? createBouncerClient(env);
   try {
-    const claims = await client.verifyIdToken(token);
+    const claims = await bouncer.verifyIdToken(token);
     return {
       ok: true,
       userSub: claims.sub,
-      user: claimsToAuthUser(claims),
+      user: toAuthUser(claimsToUser(claims)),
     };
   } catch (err) {
     return {
@@ -105,7 +109,7 @@ export function protectedResourceMetadataUrl(env: Env): string {
 export async function authenticateMcpRequest(
   request: Request,
   env: Env,
-  fetchImpl?: typeof fetch,
+  bouncer: BouncerClient,
 ): Promise<McpAuthOutcome> {
   const token = extractBearerToken(request, false);
   if (!token) {
@@ -117,14 +121,9 @@ export async function authenticateMcpRequest(
     };
   }
 
-  const origin = env.BOUNCER_ORIGIN.replace(/\/+$/, "");
-  const resource = mcpResourceUri(env);
-
   try {
-    const claims = await verifyAccessToken(token, {
-      issuer: env.BOUNCER_ISSUER,
-      resource: [resource, origin],
-      fetch: fetchImpl,
+    const claims = await bouncer.verifyAccessToken(token, {
+      resource: [mcpResourceUri(env), bouncer.origin],
     });
     return {
       ok: true,
@@ -150,63 +149,25 @@ export async function authenticateMcpRequest(
   }
 }
 
-export async function pollDeviceTokenOnce(
+/** The poll interval we hand the SDK; it answers Bouncer's `slow_down` with a longer one. */
+const DEVICE_POLL_INTERVAL_SEC = 5;
+
+/**
+ * Polls Bouncer once for the extension's device login. The device grant belongs to a native
+ * client of loopin's origin, so the SDK sends no client assertion; it verifies the ID token.
+ */
+export async function pollDeviceLogin(
   bouncer: BouncerClient,
   deviceCode: string,
-  fetchImpl: typeof fetch = fetch,
 ): Promise<DeviceLoginPollResponse> {
-  const body = new URLSearchParams();
-  body.set("grant_type", "urn:ietf:params:oauth:grant-type:device_code");
-  body.set("device_code", deviceCode);
-  body.set("client_id", bouncer.clientId);
-
-  const res = await fetchImpl(`${bouncer.issuer}/oauth/token`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      Accept: "application/json",
-    },
-    body: body.toString(),
+  const poll = await bouncer.pollDeviceLoginOnce({
+    deviceCode,
+    intervalSec: DEVICE_POLL_INTERVAL_SEC,
   });
-
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-
-  if (!res.ok) {
-    const errorCode = typeof data.error === "string" ? data.error : "token_exchange_failed";
-    if (errorCode === "authorization_pending") {
-      return { status: "pending" };
-    }
-    if (errorCode === "slow_down") {
-      return { status: "slow_down" };
-    }
-    throw new BouncerError(
-      errorCode,
-      typeof data.error_description === "string"
-        ? data.error_description
-        : `Device login poll failed (${res.status})`,
-      res.status,
-      data,
-    );
+  if (poll.status === "approved") {
+    return { status: "complete", session: authResultToSession(poll.result) };
   }
-
-  if (typeof data.id_token !== "string" || !data.id_token) {
-    throw new BouncerError("invalid_token", "Bouncer token response did not include an id_token");
-  }
-
-  const configId = await bouncer.getConfigId();
-  const claims = await bouncer.verifyIdToken(data.id_token, {
-    expectedConfigId: configId,
-  });
-
-  const session: AuthSessionPayload = {
-    idToken: data.id_token,
-    refreshToken: typeof data.refresh_token === "string" ? data.refresh_token : undefined,
-    expiresAt: claims.exp * 1000,
-    user: claimsToAuthUser(claims),
-  };
-
-  return {
-    status: "complete",
-    session,
-  };
+  return poll.intervalSec > DEVICE_POLL_INTERVAL_SEC
+    ? { status: "slow_down", interval: poll.intervalSec }
+    : { status: "pending", interval: poll.intervalSec };
 }

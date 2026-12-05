@@ -164,7 +164,9 @@ async function getValidSession(): Promise<AuthSessionPayload | null> {
     });
     if (!res.ok) {
       if (res.status === 400 || res.status === 401) {
+        // Bouncer rejected the refresh token (invalid_grant), e.g. after it revoked old sessions.
         await saveSession(null);
+        lastError = "Your loopin session has ended. Please sign in again.";
       }
       return null;
     }

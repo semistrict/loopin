@@ -1,88 +1,8 @@
-import { base64UrlEncode, type JwksDocument } from "@bouncer/client";
 import { formatTabShareId } from "@loopin/protocol";
-import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { createAppHandler } from "../src/index";
-
-const encoder = new TextEncoder();
-
-async function createTestBouncerIdentity() {
-  const seed = crypto.getRandomValues(new Uint8Array(32));
-  const keyPair = ml_dsa65.keygen(seed);
-  const kid = `test-kid-${crypto.randomUUID().slice(0, 8)}`;
-  const jwks: JwksDocument = {
-    keys: [
-      {
-        kty: "AKP",
-        alg: "ML-DSA-65",
-        use: "sig",
-        kid,
-        pub: base64UrlEncode(keyPair.publicKey),
-      },
-    ],
-  };
-
-  async function signJwt(
-    header: Record<string, unknown>,
-    payload: Record<string, unknown>,
-  ): Promise<string> {
-    const headerB64 = base64UrlEncode(encoder.encode(JSON.stringify(header)));
-    const payloadB64 = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
-    const signature = ml_dsa65.sign(
-      encoder.encode(`${headerB64}.${payloadB64}`),
-      keyPair.secretKey,
-    );
-    return `${headerB64}.${payloadB64}.${base64UrlEncode(signature)}`;
-  }
-
-  async function signIdToken(sub: string): Promise<string> {
-    const nowSec = Math.floor(Date.now() / 1000);
-    return signJwt(
-      { alg: "ML-DSA-65", kid },
-      {
-        iss: env.BOUNCER_ISSUER,
-        aud: env.BOUNCER_ORIGIN,
-        sub,
-        role: "member",
-        roles: ["member"],
-        permissions: [],
-        iat: nowSec,
-        exp: nowSec + 3600,
-      },
-    );
-  }
-
-  async function signAccessToken(sub: string, actorType: "user" | "agent" = "user"): Promise<string> {
-    const nowSec = Math.floor(Date.now() / 1000);
-    return signJwt(
-      { alg: "ML-DSA-65", typ: "at+jwt", kid },
-      {
-        iss: env.BOUNCER_ISSUER,
-        aud: `${env.BOUNCER_ORIGIN}/mcp`,
-        sub,
-        client_id: "dcr_test_client",
-        scope: "openid",
-        actor_type: actorType,
-        role: "member",
-        roles: ["member"],
-        permissions: [],
-        iat: nowSec,
-        exp: nowSec + 3600,
-      },
-    );
-  }
-
-  const mockFetch: typeof fetch = async (input) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (url.endsWith("/.well-known/jwks.json")) {
-      return Response.json(jwks);
-    }
-    return new Response("Not found", { status: 404 });
-  };
-
-  return { signIdToken, signAccessToken, mockFetch };
-}
+import { createTestBouncerIdentity } from "./bouncer-identity";
 
 function mcpPost(token: string | null, body: unknown): Request<unknown, IncomingRequestCfProperties> {
   const headers: Record<string, string> = {
@@ -121,18 +41,6 @@ describe("loopin MCP server & per-user UserDO", () => {
     const meta = (await metaRes.json()) as { resource: string; authorization_servers: string[] };
     expect(meta.resource).toBe(`${env.BOUNCER_ORIGIN}/mcp`);
     expect(meta.authorization_servers).toEqual(["https://bouncer.semistrict.com"]);
-
-    // Both RFC 9728 paths ask Bouncer for at+jwt access tokens, the only kind this SDK verifies.
-    for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
-      const res = await handler.fetch!(new Request(`${env.BOUNCER_ORIGIN}${path}`), env, ctx);
-      expect(await res.json()).toEqual({
-        resource: `${env.BOUNCER_ORIGIN}/mcp`,
-        authorization_servers: ["https://bouncer.semistrict.com"],
-        bearer_methods_supported: ["header"],
-        scopes_supported: ["openid"],
-        bouncer: { access_token_format: "jwt" },
-      });
-    }
 
     // Unauthenticated /mcp returns 401 + RFC 9728 WWW-Authenticate
     const unauthRes = await handler.fetch!(
