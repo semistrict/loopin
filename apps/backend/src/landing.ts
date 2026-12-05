@@ -170,10 +170,11 @@ export function renderLandingHtml(origin: string): string {
     <main class="wrap">
       <header>
         <div class="brand">
-          <svg width="26" height="26" viewBox="0 0 28 28" fill="none" aria-hidden="true">
-            <rect width="28" height="28" rx="8" fill="#18181b" />
-            <circle cx="14" cy="14" r="7.25" stroke="#3b82f6" stroke-width="2.5" />
-            <circle cx="14" cy="14" r="2.75" fill="#22c55e" />
+          <svg width="28" height="28" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+            <rect x="8" y="8" width="112" height="112" rx="28" fill="#181b23" stroke="rgba(255,255,255,0.14)" stroke-width="3" />
+            <path d="M 64 34 A 30 30 0 1 0 94 64" stroke="#3b82f6" stroke-width="11.5" stroke-linecap="round" />
+            <circle cx="64" cy="64" r="5" fill="#e4e4e7" />
+            <circle cx="87" cy="41" r="9.5" fill="#22c55e" />
           </svg>
           <span class="brand-name">loopin</span>
         </div>
