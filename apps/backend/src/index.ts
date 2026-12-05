@@ -1,6 +1,7 @@
 import { BouncerError } from "@bouncer/client";
 import {
-  normalizeTabShareId,
+  formatTabShareId,
+  parseTabShareId,
   type AuthSessionPayload,
   type DeviceLoginStartResponse,
 } from "@loopin/protocol";
@@ -19,6 +20,9 @@ import { handleMcpRequest } from "./mcp";
 import { renderTabInstructionsMarkdown } from "./tab-instructions";
 
 export { UserDO } from "./user-do";
+
+/** Random per-install ID the extension sends as `?browser=` on /ws. */
+const BROWSER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const DevicePollBodySchema = z.object({
   deviceCode: z.string().min(1),
@@ -157,13 +161,14 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
 
       if ((request.method === "GET" || request.method === "HEAD") && pathname.startsWith("/tab/")) {
         const rawId = pathname.slice("/tab/".length).replace(/\/+$/, "");
-        const shareId = normalizeTabShareId(rawId);
-        if (!shareId) {
+        const ref = parseTabShareId(rawId);
+        if (!ref) {
           return new Response("Invalid loopin tab ID.\n", {
             status: 404,
             headers: { "Content-Type": "text/plain; charset=utf-8" },
           });
         }
+        const shareId = formatTabShareId(ref.browserPrefix, ref.tabId);
         const body = renderTabInstructionsMarkdown(env.BOUNCER_ORIGIN, shareId);
         return new Response(request.method === "HEAD" ? null : body, {
           status: 200,
@@ -238,6 +243,12 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
           const stub = env.USER_DO.getByName(auth.userSub);
           const forwardHeaders = new Headers(request.headers);
           forwardHeaders.set("x-loopin-user-sub", auth.userSub);
+          const browserId = url.searchParams.get("browser");
+          if (browserId && BROWSER_ID_PATTERN.test(browserId)) {
+            forwardHeaders.set("x-loopin-browser-id", browserId);
+          } else {
+            forwardHeaders.delete("x-loopin-browser-id");
+          }
 
           return stub.fetch(
             new Request("https://user-do/ws", {

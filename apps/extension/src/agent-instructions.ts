@@ -1,4 +1,7 @@
+export function buildTabShareUrl(backendUrl: string, shareId: string): string {
+  return `${backendUrl.replace(/\/+$/, "")}/tab/${shareId}`;
+}
+
 export function buildTabShareMessage(backendUrl: string, shareId: string): string {
-  const base = backendUrl.replace(/\/+$/, "");
-  return `User has shared tab ${base}/tab/${shareId}`;
+  return `User has shared tab ${buildTabShareUrl(backendUrl, shareId)}`;
 }

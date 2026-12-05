@@ -22,7 +22,7 @@ function formatTabsListMarkdown(status: UserStatus): string {
     const browser = tab.browserName ? ` [${tab.browserName}]` : "";
     const grant = tab.activeTabGranted ? "" : " — paused, user click needed";
     lines.push(
-      `- ${i}:${current}${browser} [${tab.title ?? "Untitled"}] (${tab.url ?? "unknown"})${grant}`,
+      `- ${i}:${current}${browser} [${tab.title ?? "Untitled"}] (${tab.url ?? "unknown"}) tab=${tab.shareId}${grant}`,
     );
   }
   return lines.join("\n");
@@ -113,7 +113,7 @@ function createLoopinMcpServer(
         tab: z
           .union([z.string(), z.number()])
           .optional()
-          .describe("Optional target tab share ID, numeric tab ID, tabKey, or URL to snapshot and select"),
+          .describe("Optional target tab share ID (as in tab=… or a /tab/<id> link), tabKey, or URL to snapshot and select"),
         onlyInteractive: z
           .boolean()
           .optional()

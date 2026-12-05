@@ -2,18 +2,21 @@ import {
   DeviceLoginPollResponseSchema,
   DeviceLoginStartResponseSchema,
   ServerToExtensionMessageSchema,
-  generateTabShareId,
   type AuthSessionPayload,
   type ExtensionToServerMessage,
 } from "@loopin/protocol";
 import {
   BACKEND_URL,
   detectBrowserName,
+  getOrCreateBrowserId,
   readStorageState,
   saveAttachedTabs,
+  saveBrowserPrefix,
   savePendingDeviceLogin,
   saveSession,
+  type ExtensionStorageState,
   type LocalAttachedTab,
+  type TabDescriptor,
   type PendingDeviceLogin,
 } from "./storage";
 import { executeTabCommand } from "./tab-actions";
@@ -25,20 +28,14 @@ export type PopupToBackgroundRequest =
   | { type: "auth_start_device" }
   | { type: "auth_cancel_device" }
   | { type: "auth_logout" }
-  | {
-      type: "tab_attach";
-      tab: { tabId: number; windowId?: number; url?: string; title?: string };
-    }
+  | { type: "tab_attach"; tab: TabDescriptor }
   | { type: "tab_detach"; tabId: number }
   | { type: "tab_detach_all" };
 
-export interface BackgroundStateSnapshot {
+export interface BackgroundStateSnapshot extends ExtensionStorageState {
   backendUrl: string;
   mcpUrl: string;
   browserName: string;
-  session: AuthSessionPayload | null;
-  pendingDeviceLogin: PendingDeviceLogin | null;
-  attachedTabs: LocalAttachedTab[];
   wsStatus: WsConnectionStatus;
   lastError: string | null;
 }
@@ -59,10 +56,11 @@ let reconnectAttempt = 0;
 let devicePollTimer: ReturnType<typeof setTimeout> | null = null;
 let devicePollingActive = false;
 
-function toWsUrl(token: string): string {
+function toWsUrl(token: string, browserId: string): string {
   const url = new URL(`${BACKEND_URL}/ws`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("token", token);
+  url.searchParams.set("browser", browserId);
   return url.toString();
 }
 
@@ -89,6 +87,20 @@ async function clearTabBadge(tabId: number): Promise<void> {
   } catch {
     // Tab may already be closed
   }
+}
+
+function tabAttachedMessage(tab: LocalAttachedTab): ExtensionToServerMessage {
+  return {
+    type: "tab:attached",
+    tab: {
+      tabId: tab.tabId,
+      browserName: BROWSER_NAME,
+      windowId: tab.windowId,
+      url: tab.url,
+      title: tab.title,
+      activeTabGranted: tab.activeTabGranted,
+    },
+  };
 }
 
 async function updateBadges(): Promise<void> {
@@ -209,11 +221,13 @@ async function ensureWebSocketConnected(): Promise<void> {
     return;
   }
 
+  const browserId = await getOrCreateBrowserId();
+
   wsStatus = "connecting";
   lastError = null;
   void updateBadges();
 
-  const socket = new WebSocket(toWsUrl(validSession.idToken));
+  const socket = new WebSocket(toWsUrl(validSession.idToken, browserId));
   ws = socket;
 
   socket.addEventListener("open", () => {
@@ -232,10 +246,7 @@ async function ensureWebSocketConnected(): Promise<void> {
     void (async () => {
       const current = await readStorageState();
       for (const tab of current.attachedTabs) {
-        sendWsMessage({
-          type: "tab:attached",
-          tab: { ...tab, browserName: BROWSER_NAME },
-        });
+        sendWsMessage(tabAttachedMessage(tab));
       }
       await updateBadges();
     })();
@@ -257,7 +268,9 @@ async function ensureWebSocketConnected(): Promise<void> {
     if (!parsed.success) return;
 
     const msg = parsed.data;
-    if (msg.type === "command:dispatch") {
+    if (msg.type === "connected") {
+      void saveBrowserPrefix(msg.browserPrefix);
+    } else if (msg.type === "command:dispatch") {
       void handleIncomingCommand(msg.commandId, msg.tabId, msg.command);
     }
   });
@@ -538,6 +551,7 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
       }
       disconnectWebSocket();
       await saveSession(null);
+      await saveBrowserPrefix(null);
       await savePendingDeviceLogin(null);
       await saveAttachedTabs([]);
       lastError = null;
@@ -552,15 +566,7 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
       }
 
       const existingIdx = storage.attachedTabs.findIndex((t) => t.tabId === request.tab.tabId);
-      const existing = existingIdx >= 0 ? storage.attachedTabs[existingIdx] : undefined;
-      const attached: LocalAttachedTab = {
-        tabId: request.tab.tabId,
-        shareId: existing?.shareId ?? generateTabShareId(),
-        windowId: request.tab.windowId,
-        url: request.tab.url,
-        title: request.tab.title,
-        activeTabGranted: true,
-      };
+      const attached: LocalAttachedTab = { ...request.tab, activeTabGranted: true };
       const next =
         existingIdx >= 0
           ? storage.attachedTabs.map((t, i) => (i === existingIdx ? attached : t))
@@ -568,10 +574,7 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
 
       await saveAttachedTabs(next);
       await ensureWebSocketConnected();
-      sendWsMessage({
-        type: "tab:attached",
-        tab: { ...attached, browserName: BROWSER_NAME },
-      });
+      sendWsMessage(tabAttachedMessage(attached));
       await updateBadges();
       return buildStateSnapshot();
     }

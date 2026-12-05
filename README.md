@@ -44,8 +44,8 @@ pnpm test
    ```
 
 3. Load `apps/extension/dist` as an unpacked extension at `chrome://extensions`.
-4. Open the loopin popup on any webpage, click **Sign in**, then click **Share this tab**.
-5. Pick your target agent (defaults to CLI / `npx mcporter`) and click **Copy agent instructions**.
+4. Open the loopin popup on any webpage, click **Sign in**, then switch on **This tab**.
+5. Click **Copy** and paste the short share link (e.g. `https://loopin.semistrict.com/tab/k3v`) into your agent. The link serves agent instructions; its ID is this browser's one-character prefix plus the Chrome tab ID in base32.
 
 ### Deploying Everything
 

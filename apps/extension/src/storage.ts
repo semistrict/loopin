@@ -1,16 +1,16 @@
-import {
-  generateTabShareId,
-  isValidTabShareId,
-  type AuthSessionPayload,
-  type DeviceLoginStartResponse,
-} from "@loopin/protocol";
+import type { AuthSessionPayload, DeviceLoginStartResponse } from "@loopin/protocol";
 
-export interface LocalAttachedTab {
+/** What the popup knows about a tab when the user shares it. */
+export interface TabDescriptor {
   tabId: number;
-  shareId: string;
   windowId?: number;
   url?: string;
   title?: string;
+  /** Local-only; captured while activeTab is granted, never sent to the server. */
+  favIconUrl?: string;
+}
+
+export interface LocalAttachedTab extends TabDescriptor {
   activeTabGranted: boolean;
 }
 
@@ -22,6 +22,8 @@ export interface ExtensionStorageState {
   session: AuthSessionPayload | null;
   pendingDeviceLogin: PendingDeviceLogin | null;
   attachedTabs: LocalAttachedTab[];
+  /** Share ID prefix the server assigned this browser for the signed-in user. */
+  browserPrefix: string | null;
 }
 
 export const BACKEND_URL = (
@@ -34,6 +36,8 @@ const STORAGE_KEYS = {
   pendingDeviceLogin: "loopin_pending_device_login",
   attachedTabs: "loopin_attached_tabs",
   legacyAttachedTab: "loopin_attached_tab",
+  browserId: "loopin_browser_id",
+  browserPrefix: "loopin_browser_prefix",
 } as const;
 
 export function detectBrowserName(): string {
@@ -63,28 +67,16 @@ export async function readStorageState(): Promise<ExtensionStorageState> {
     STORAGE_KEYS.pendingDeviceLogin,
     STORAGE_KEYS.attachedTabs,
     STORAGE_KEYS.legacyAttachedTab,
+    STORAGE_KEYS.browserPrefix,
   ]);
 
   let attachedTabs: LocalAttachedTab[] = [];
-  let needsSave = false;
   if (Array.isArray(raw[STORAGE_KEYS.attachedTabs])) {
     attachedTabs = raw[STORAGE_KEYS.attachedTabs] as LocalAttachedTab[];
   } else if (raw[STORAGE_KEYS.legacyAttachedTab]) {
     attachedTabs = [raw[STORAGE_KEYS.legacyAttachedTab] as LocalAttachedTab];
-    needsSave = true;
-    await chrome.storage.local.remove(STORAGE_KEYS.legacyAttachedTab);
-  }
-
-  attachedTabs = attachedTabs.map((tab) => {
-    if (typeof tab.shareId === "string" && isValidTabShareId(tab.shareId)) {
-      return tab;
-    }
-    needsSave = true;
-    return { ...tab, shareId: generateTabShareId() };
-  });
-
-  if (needsSave) {
     await chrome.storage.local.set({ [STORAGE_KEYS.attachedTabs]: attachedTabs });
+    await chrome.storage.local.remove(STORAGE_KEYS.legacyAttachedTab);
   }
 
   return {
@@ -92,7 +84,26 @@ export async function readStorageState(): Promise<ExtensionStorageState> {
     pendingDeviceLogin:
       (raw[STORAGE_KEYS.pendingDeviceLogin] as PendingDeviceLogin | undefined) ?? null,
     attachedTabs,
+    browserPrefix: (raw[STORAGE_KEYS.browserPrefix] as string | undefined) ?? null,
   };
+}
+
+/** Random per-install ID; the server maps it to this browser's share ID prefix. */
+export async function getOrCreateBrowserId(): Promise<string> {
+  const raw = await chrome.storage.local.get(STORAGE_KEYS.browserId);
+  const existing = raw[STORAGE_KEYS.browserId];
+  if (typeof existing === "string") return existing;
+  const created = crypto.randomUUID();
+  await chrome.storage.local.set({ [STORAGE_KEYS.browserId]: created });
+  return created;
+}
+
+export async function saveBrowserPrefix(prefix: string | null): Promise<void> {
+  if (!prefix) {
+    await chrome.storage.local.remove(STORAGE_KEYS.browserPrefix);
+    return;
+  }
+  await chrome.storage.local.set({ [STORAGE_KEYS.browserPrefix]: prefix });
 }
 
 export async function saveSession(session: AuthSessionPayload | null): Promise<void> {

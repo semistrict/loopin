@@ -1,0 +1,272 @@
+/**
+ * Renders the built popup in headless Chromium against a stubbed `chrome.*` API,
+ * so layout, theming, and wiring are exercised exactly as shipped.
+ *
+ * Set POPUP_SCREENSHOT_DIR to also save a PNG of every scenario.
+ */
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { extname, join, resolve } from "node:path";
+import { chromium, type Browser, type Page } from "playwright-core";
+import { build } from "vite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { BackgroundStateSnapshot } from "../src/background";
+
+const ORIGIN = "http://popup.test";
+const BACKEND = "https://loopin.example.com";
+const BROWSER_PREFIX = "k";
+/** BROWSER_PREFIX + base32(ACTIVE_TAB.id = 11). */
+const SHARE_ID = "kb";
+
+const svgIcon = (fill: string) =>
+  `data:image/svg+xml,${encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="3" fill="${fill}"/></svg>`,
+  )}`;
+
+const ACTIVE_TAB = {
+  id: 11,
+  windowId: 1,
+  url: "https://app.acme.dev/dashboard",
+  title: "Dashboard · Acme Analytics",
+  favIconUrl: svgIcon("#6366f1"),
+};
+
+const STRIPE = {
+  tabId: 12,
+  windowId: 1,
+  url: "https://dashboard.stripe.com/payments",
+  title: "Payments – Stripe Dashboard",
+  favIconUrl: svgIcon("#635bff"),
+  activeTabGranted: true,
+};
+
+const FIGMA_BROKEN_ICON = {
+  tabId: 13,
+  windowId: 2,
+  url: "https://www.figma.com/file/abc",
+  title: "Onboarding flow – Figma",
+  favIconUrl: "https://static.figma.com/missing.ico",
+  activeTabGranted: false,
+};
+
+function snapshot(overrides: Partial<BackgroundStateSnapshot>): BackgroundStateSnapshot {
+  return {
+    backendUrl: BACKEND,
+    mcpUrl: `${BACKEND}/mcp`,
+    browserName: "Chrome",
+    session: {
+      idToken: "id",
+      refreshToken: "refresh",
+      expiresAt: Date.now() + 3_600_000,
+      user: { sub: "u1" },
+    } as unknown as BackgroundStateSnapshot["session"],
+    pendingDeviceLogin: null,
+    attachedTabs: [],
+    browserPrefix: BROWSER_PREFIX,
+    wsStatus: "connected",
+    lastError: null,
+    ...overrides,
+  };
+}
+
+interface Scenario {
+  state: BackgroundStateSnapshot;
+  activeTab: typeof ACTIVE_TAB | (Omit<typeof ACTIVE_TAB, "favIconUrl"> & { favIconUrl?: string });
+}
+
+/** Installed before popup.ts runs; records every background request in `window.__requests`. */
+function installChromeStub(scenario: Scenario): void {
+  const w = window as unknown as {
+    __requests: unknown[];
+    __clipboard: string[];
+    chrome: unknown;
+  };
+  w.__requests = [];
+  w.__clipboard = [];
+  w.chrome = {
+    runtime: {
+      sendMessage: async (request: { type: string }) => {
+        w.__requests.push(request);
+        return { ok: true, data: scenario.state };
+      },
+    },
+    tabs: {
+      query: async () => [scenario.activeTab],
+      update: async () => undefined,
+    },
+    windows: { update: async () => undefined },
+    storage: { local: { onChanged: { addListener: () => undefined } } },
+  };
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: async (text: string) => void w.__clipboard.push(text) },
+  });
+}
+
+let outDir: string;
+let browser: Browser;
+
+beforeAll(async () => {
+  const root = resolve(import.meta.dirname, "..");
+  outDir = mkdtempSync(join(tmpdir(), "loopin-popup-"));
+  await build({
+    root,
+    configFile: join(root, "vite.config.ts"),
+    logLevel: "silent",
+    build: { outDir, emptyOutDir: true, sourcemap: false },
+  });
+  browser = await chromium.launch();
+}, 60_000);
+
+afterAll(async () => {
+  await browser?.close();
+  rmSync(outDir, { recursive: true, force: true });
+});
+
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html",
+  ".js": "text/javascript",
+  ".css": "text/css",
+  ".png": "image/png",
+};
+
+async function openPopup(scenario: Scenario, colorScheme: "light" | "dark", name: string): Promise<Page> {
+  const page = await browser.newPage({ viewport: { width: 320, height: 200 }, colorScheme });
+  await page.route(`${ORIGIN}/**`, (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const file = join(outDir, path === "/" ? "popup.html" : path);
+    return route.fulfill({
+      body: readFileSync(file),
+      contentType: CONTENT_TYPES[extname(file)] ?? "application/octet-stream",
+    });
+  });
+  await page.route("https://static.figma.com/**", (route) => route.abort());
+  await page.addInitScript(installChromeStub, scenario);
+  await page.goto(`${ORIGIN}/popup.html`);
+  await page.locator("#view-signed-in:not(.hidden), #view-signed-out:not(.hidden)").waitFor();
+
+  const dir = process.env.POPUP_SCREENSHOT_DIR;
+  if (dir) await page.screenshot({ path: join(dir, `${name}-${colorScheme}.png`), fullPage: true });
+  return page;
+}
+
+const sharingWithOthers: Scenario = {
+  activeTab: ACTIVE_TAB,
+  state: snapshot({
+    attachedTabs: [
+      { tabId: 11, windowId: 1, url: ACTIVE_TAB.url, title: ACTIVE_TAB.title, activeTabGranted: true },
+      STRIPE,
+      FIGMA_BROKEN_ICON,
+    ],
+  }),
+};
+
+describe("popup", () => {
+  it.each(["light", "dark"] as const)("follows the %s color scheme", async (scheme) => {
+    const page = await openPopup(sharingWithOthers, scheme, "sharing");
+    const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    expect(bg).toBe(scheme === "light" ? "rgb(242, 242, 245)" : "rgb(27, 27, 29)");
+    await page.close();
+  });
+
+  it("shows the shared current tab with its favicon, share link, and other shared tabs", async () => {
+    const page = await openPopup(sharingWithOthers, "light", "sharing-detail");
+
+    expect(await page.locator("#current-title").textContent()).toBe("Dashboard · Acme Analytics");
+    expect(await page.locator("#current-sub").textContent()).toBe("Live · app.acme.dev");
+    expect(await page.locator("#current-icon img").getAttribute("src")).toBe(ACTIVE_TAB.favIconUrl);
+    expect(await page.locator("#current-switch").getAttribute("aria-checked")).toBe("true");
+    expect(await page.locator("#share-url").textContent()).toBe(`loopin.example.com/tab/${SHARE_ID}`);
+    expect(await page.locator("#conn-label").textContent()).toBe("Connected");
+
+    expect(await page.locator("#others-label").textContent()).toBe("Other shared tabs · 2");
+    const rows = page.locator("#others-list .row");
+    expect(await rows.locator(".row-title").allTextContents()).toEqual([
+      "Payments – Stripe Dashboard",
+      "Onboarding flow – Figma",
+    ]);
+    expect(await rows.locator(".row-sub").allTextContents()).toEqual([
+      "Live · dashboard.stripe.com",
+      "Paused · www.figma.com",
+    ]);
+    expect(await rows.nth(0).locator(".tab-icon img").getAttribute("src")).toBe(STRIPE.favIconUrl);
+    await expect.poll(() => rows.nth(1).locator(".tab-icon.monogram").textContent()).toBe("F");
+    expect(await rows.nth(1).locator(".switch").getAttribute("data-paused")).toBe("");
+
+    await page.locator("#copy-btn").click();
+    await expect.poll(() => page.locator("#copy-btn").textContent()).toBe("Copied");
+    expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
+      `User has shared tab ${BACKEND}/tab/${SHARE_ID}`,
+    ]);
+
+    await rows.nth(1).locator(".switch").click();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __requests: unknown[] }).__requests.at(-1)))
+      .toEqual({ type: "tab_detach", tabId: 13 });
+    await page.close();
+  });
+
+  it("waits for the server-assigned browser prefix before offering the link", async () => {
+    const page = await openPopup(
+      { ...sharingWithOthers, state: { ...sharingWithOthers.state, browserPrefix: null } },
+      "light",
+      "awaiting-prefix",
+    );
+
+    expect(await page.locator("#share-url").textContent()).toBe("Connecting…");
+    expect(await page.locator("#copy-btn").isDisabled()).toBe(true);
+    await page.close();
+  });
+
+  it.each(["light", "dark"] as const)("offers to share an unshared tab (%s)", async (scheme) => {
+    const page = await openPopup({ activeTab: ACTIVE_TAB, state: snapshot({}) }, scheme, "idle");
+
+    expect(await page.locator("#current-sub").textContent()).toBe("app.acme.dev");
+    expect(await page.locator("#current-switch").getAttribute("aria-checked")).toBe("false");
+    expect(await page.locator("#share-row").isHidden()).toBe(true);
+    expect(await page.locator("#others").isHidden()).toBe(true);
+
+    await page.locator("#current-switch").click();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __requests: unknown[] }).__requests.at(-1)))
+      .toEqual({
+        type: "tab_attach",
+        tab: {
+          tabId: 11,
+          windowId: 1,
+          url: ACTIVE_TAB.url,
+          title: ACTIVE_TAB.title,
+          favIconUrl: ACTIVE_TAB.favIconUrl,
+        },
+      });
+    await page.close();
+  });
+
+  it("disables sharing on browser pages and falls back to a monogram", async () => {
+    const page = await openPopup(
+      {
+        activeTab: { id: 14, windowId: 1, url: "chrome://extensions/", title: "Extensions", favIconUrl: "chrome://favicon/x" },
+        state: snapshot({ attachedTabs: [STRIPE] }),
+      },
+      "dark",
+      "restricted",
+    );
+
+    expect(await page.locator("#current-switch").isDisabled()).toBe(true);
+    expect(await page.locator("#current-sub").textContent()).toBe("chrome");
+    expect(await page.locator("#current-icon").textContent()).toBe("C");
+    expect(await page.locator("#others-label").textContent()).toBe("Shared tabs · 1");
+    await page.close();
+  });
+
+  it.each(["light", "dark"] as const)("shows the sign-in prompt when signed out (%s)", async (scheme) => {
+    const page = await openPopup(
+      { activeTab: ACTIVE_TAB, state: snapshot({ session: null, wsStatus: "disconnected" }) },
+      scheme,
+      "signed-out",
+    );
+
+    expect(await page.locator("#welcome-state h1").textContent()).toBe("Share tabs with your AI agent");
+    expect(await page.locator("#conn").isHidden()).toBe(true);
+    await page.close();
+  });
+});

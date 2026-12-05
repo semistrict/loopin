@@ -1,5 +1,8 @@
-import { buildTabShareMessage } from "./agent-instructions";
+import { formatTabShareId } from "@loopin/protocol";
+import { buildTabShareMessage, buildTabShareUrl } from "./agent-instructions";
 import type { BackgroundStateSnapshot, PopupToBackgroundRequest } from "./background";
+import type { LocalAttachedTab, TabDescriptor } from "./storage";
+import { formatHost, isScriptableUrl, monogramFor } from "./tab-display";
 
 interface BgResponse<T> {
   ok: boolean;
@@ -22,6 +25,9 @@ function el<T extends HTMLElement>(id: string): T {
 }
 
 const errorBanner = el<HTMLDivElement>("error-banner");
+const conn = el<HTMLDivElement>("conn");
+const connLabel = el<HTMLSpanElement>("conn-label");
+
 const viewSignedOut = el<HTMLElement>("view-signed-out");
 const welcomeState = el<HTMLDivElement>("welcome-state");
 const deviceState = el<HTMLDivElement>("device-state");
@@ -31,62 +37,60 @@ const deviceLink = el<HTMLAnchorElement>("device-link");
 const cancelDeviceBtn = el<HTMLButtonElement>("cancel-device-btn");
 
 const viewSignedIn = el<HTMLElement>("view-signed-in");
-const liveStatus = el<HTMLDivElement>("live-status");
-const liveLabel = el<HTMLSpanElement>("live-label");
-const tabCard = el<HTMLDivElement>("tab-card");
-const tabTitle = el<HTMLDivElement>("tab-title");
-const tabHost = el<HTMLDivElement>("tab-host");
-const restrictedNotice = el<HTMLDivElement>("restricted-notice");
-const primaryTabBtn = el<HTMLButtonElement>("primary-tab-btn");
-const copyInstructionsBtn = el<HTMLButtonElement>("copy-instructions-btn");
-const stopTabBtn = el<HTMLButtonElement>("stop-tab-btn");
-const tabFootnote = el<HTMLParagraphElement>("tab-footnote");
+const currentIcon = el<HTMLSpanElement>("current-icon");
+const currentTitle = el<HTMLDivElement>("current-title");
+const currentSub = el<HTMLDivElement>("current-sub");
+const currentSwitch = el<HTMLButtonElement>("current-switch");
+const shareRow = el<HTMLDivElement>("share-row");
+const shareUrl = el<HTMLElement>("share-url");
+const copyBtn = el<HTMLButtonElement>("copy-btn");
+const currentHint = el<HTMLParagraphElement>("current-hint");
 
-const sharedTabsSection = el<HTMLDetailsElement>("shared-tabs-section");
-const sharedListTitle = el<HTMLSpanElement>("shared-list-title");
-const sharedTabsList = el<HTMLUListElement>("shared-tabs-list");
+const others = el<HTMLDivElement>("others");
+const othersLabel = el<HTMLSpanElement>("others-label");
+const othersList = el<HTMLUListElement>("others-list");
 const stopAllBtn = el<HTMLButtonElement>("stop-all-btn");
 
-const connLabel = el<HTMLSpanElement>("conn-label");
+const browserLabel = el<HTMLSpanElement>("browser-label");
 const logoutBtn = el<HTMLButtonElement>("logout-btn");
+
+const COPY_LABEL = "Copy";
+const CONN_LABELS: Record<BackgroundStateSnapshot["wsStatus"], string> = {
+  connected: "Connected",
+  connecting: "Connecting…",
+  disconnected: "Offline",
+};
 
 let currentState: BackgroundStateSnapshot | null = null;
 let currentActiveTab: chrome.tabs.Tab | null = null;
-let pollRefreshTimer: ReturnType<typeof setInterval> | null = null;
+let devicePollTimer: ReturnType<typeof setInterval> | null = null;
 let autoRegrantAttempted = false;
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
+// -----------------------------------------------------------------------------
+// Background actions
+// -----------------------------------------------------------------------------
+
 function showError(message: string | null): void {
-  if (!message) {
-    errorBanner.classList.add("hidden");
-    errorBanner.textContent = "";
-    return;
-  }
-  errorBanner.textContent = message;
-  errorBanner.classList.remove("hidden");
+  errorBanner.textContent = message ?? "";
+  errorBanner.classList.toggle("hidden", !message);
 }
 
-function isScriptableUrl(url?: string): boolean {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
+/** Runs a background request, renders the resulting state, and surfaces failures. */
+function act(request: () => Promise<BackgroundStateSnapshot>): void {
+  void request()
+    .then(renderState)
+    .catch((err: unknown) => showError(err instanceof Error ? err.message : String(err)));
 }
 
-function formatHost(url?: string): string {
-  if (!url) return "";
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return parsed.host;
-    }
-    return parsed.protocol.replace(/:$/, "");
-  } catch {
-    return "";
-  }
+function describeTab(tab: chrome.tabs.Tab & { id: number }): TabDescriptor {
+  return {
+    tabId: tab.id,
+    windowId: tab.windowId,
+    url: tab.url,
+    title: tab.title,
+    favIconUrl: tab.favIconUrl,
+  };
 }
 
 async function queryActiveTab(): Promise<chrome.tabs.Tab | null> {
@@ -94,183 +98,204 @@ async function queryActiveTab(): Promise<chrome.tabs.Tab | null> {
   return tab ?? null;
 }
 
-function manageDevicePollTimer(active: boolean): void {
-  if (active && !pollRefreshTimer) {
-    pollRefreshTimer = setInterval(() => {
-      void refreshAll();
-    }, 1_500);
-  } else if (!active && pollRefreshTimer) {
-    clearInterval(pollRefreshTimer);
-    pollRefreshTimer = null;
+async function attachActiveTab(): Promise<BackgroundStateSnapshot> {
+  const tab = await queryActiveTab();
+  if (tab?.id === undefined) throw new Error("No active tab available.");
+  currentActiveTab = tab;
+  return sendBg({ type: "tab_attach", tab: describeTab({ ...tab, id: tab.id }) });
+}
+
+/** Null until the background has learned this browser's prefix from the server. */
+function shareIdFor(state: BackgroundStateSnapshot, tab: LocalAttachedTab): string | null {
+  return state.browserPrefix ? formatTabShareId(state.browserPrefix, tab.tabId) : null;
+}
+
+function detachTab(tabId: number): Promise<BackgroundStateSnapshot> {
+  return sendBg({ type: "tab_detach", tabId });
+}
+
+// -----------------------------------------------------------------------------
+// Rendering
+// -----------------------------------------------------------------------------
+
+function renderTabIcon(slot: HTMLElement, url?: string, favIconUrl?: string): void {
+  const showMonogram = () => {
+    const { letter, hue } = monogramFor(url);
+    slot.replaceChildren(letter);
+    slot.classList.add("monogram");
+    slot.style.setProperty("--hue", String(hue));
+  };
+
+  slot.classList.remove("monogram");
+  slot.style.removeProperty("--hue");
+  if (!favIconUrl || !isLoadableIconUrl(favIconUrl)) {
+    showMonogram();
+    return;
+  }
+  const img = document.createElement("img");
+  img.alt = "";
+  img.src = favIconUrl;
+  img.addEventListener("error", showMonogram, { once: true });
+  slot.replaceChildren(img);
+}
+
+/** Extension pages cannot load chrome:// or other internal-scheme icons. */
+function isLoadableIconUrl(url: string): boolean {
+  return /^(https?|data):/.test(url);
+}
+
+function setSwitch(button: HTMLButtonElement, entry: LocalAttachedTab | undefined): void {
+  button.setAttribute("aria-checked", String(Boolean(entry)));
+  button.toggleAttribute("data-paused", Boolean(entry && !entry.activeTabGranted));
+}
+
+function statusSub(target: HTMLElement, host: string, entry: LocalAttachedTab | undefined): void {
+  if (!entry) {
+    target.replaceChildren(host);
+    return;
+  }
+  const status = document.createElement("span");
+  status.className = entry.activeTabGranted ? "status-live" : "status-paused";
+  status.textContent = entry.activeTabGranted ? "Live" : "Paused";
+  target.replaceChildren(status, ` · ${host}`);
+}
+
+function renderConnection(state: BackgroundStateSnapshot): void {
+  conn.classList.toggle("hidden", !state.session);
+  conn.dataset.status = state.wsStatus;
+  connLabel.textContent = CONN_LABELS[state.wsStatus];
+}
+
+function renderSignedOut(state: BackgroundStateSnapshot): void {
+  const pending = state.pendingDeviceLogin;
+  welcomeState.classList.toggle("hidden", Boolean(pending));
+  deviceState.classList.toggle("hidden", !pending);
+  if (pending) {
+    deviceCode.textContent = pending.userCode;
+    deviceLink.href = pending.verificationUriComplete;
   }
 }
 
-function renderSharedTabsList(state: BackgroundStateSnapshot): void {
-  const activeTabId = currentActiveTab?.id;
-  const otherTabs = state.attachedTabs.filter((t) => t.tabId !== activeTabId);
+function renderCurrentTab(state: BackgroundStateSnapshot): void {
+  const tab = currentActiveTab;
+  const entry = state.attachedTabs.find((t) => t.tabId === tab?.id);
+  const shareable = tab?.id !== undefined && isScriptableUrl(tab.url);
+  const host = formatHost(tab?.url) || "Browser page";
 
-  if (otherTabs.length === 0) {
-    sharedTabsSection.classList.add("hidden");
-    sharedTabsSection.open = false;
+  renderTabIcon(currentIcon, tab?.url, tab?.favIconUrl ?? entry?.favIconUrl);
+  currentTitle.textContent = tab?.title || "Current tab";
+  setSwitch(currentSwitch, entry);
+  currentSwitch.disabled = !shareable;
+  shareRow.classList.toggle("hidden", !entry?.activeTabGranted);
+
+  if (!shareable) {
+    currentSub.textContent = host;
+    currentHint.textContent =
+      "Chrome doesn’t allow extensions on browser pages. Open any website to share it.";
     return;
   }
 
-  const currentIsShared = Boolean(
-    activeTabId && state.attachedTabs.some((t) => t.tabId === activeTabId),
-  );
-  sharedTabsSection.classList.remove("hidden");
-  sharedListTitle.textContent = currentIsShared
-    ? `Other shared tabs (${otherTabs.length})`
-    : `Shared tabs (${otherTabs.length})`;
-  sharedTabsList.innerHTML = "";
+  statusSub(currentSub, host, entry);
 
-  for (const tab of otherTabs) {
-    const li = document.createElement("li");
-    li.className = "shared-item";
-
-    const dot = document.createElement("span");
-    dot.className = `shared-dot${tab.activeTabGranted ? "" : " paused"}`;
-
-    const focusBtn = document.createElement("button");
-    focusBtn.type = "button";
-    focusBtn.className = "shared-item-btn";
-    focusBtn.addEventListener("click", () => {
-      void chrome.tabs.update(tab.tabId, { active: true });
-    });
-
-    const titleEl = document.createElement("span");
-    titleEl.className = "shared-item-title";
-    titleEl.textContent = tab.title || "Untitled tab";
-
-    const hostEl = document.createElement("span");
-    hostEl.className = "shared-item-host";
-    hostEl.textContent = `${formatHost(tab.url) || "Tab"}${tab.activeTabGranted ? "" : " · paused"}`;
-
-    focusBtn.append(titleEl, hostEl);
-
-    const removeBtn = document.createElement("button");
-    removeBtn.type = "button";
-    removeBtn.className = "shared-remove-btn";
-    removeBtn.title = "Stop sharing";
-    removeBtn.textContent = "×";
-    removeBtn.addEventListener("click", () => {
-      void (async () => {
-        const next = await sendBg<BackgroundStateSnapshot>({
-          type: "tab_detach",
-          tabId: tab.tabId,
-        });
-        renderState(next);
-      })();
-    });
-
-    li.append(dot, focusBtn, removeBtn);
-    sharedTabsList.append(li);
+  if (!entry) {
+    currentHint.textContent =
+      "Switch on to let your agent see and use this tab. Navigating away pauses access.";
+  } else if (entry.activeTabGranted) {
+    const shareId = shareIdFor(state, entry);
+    shareUrl.textContent = shareId
+      ? buildTabShareUrl(state.backendUrl, shareId).replace(/^https?:\/\//, "")
+      : "Connecting…";
+    copyBtn.disabled = !shareId;
+    currentHint.textContent = "Paste the link into your agent. Navigating away pauses access.";
+  } else {
+    const resume = document.createElement("button");
+    resume.type = "button";
+    resume.className = "inline-action";
+    resume.textContent = "Resume";
+    resume.addEventListener("click", () => act(attachActiveTab));
+    currentSub.append(" · ", resume);
+    currentHint.textContent = "This tab navigated, so access was paused.";
   }
+}
+
+function renderOtherTab(tab: LocalAttachedTab): HTMLLIElement {
+  const li = document.createElement("li");
+  li.className = "row";
+
+  const icon = document.createElement("span");
+  icon.className = "tab-icon";
+  renderTabIcon(icon, tab.url, tab.favIconUrl);
+
+  const text = document.createElement("button");
+  text.type = "button";
+  text.className = "row-text";
+  text.title = "Switch to this tab";
+  text.addEventListener("click", () => {
+    void chrome.tabs.update(tab.tabId, { active: true });
+    if (tab.windowId !== undefined) void chrome.windows.update(tab.windowId, { focused: true });
+  });
+
+  const title = document.createElement("span");
+  title.className = "row-title";
+  title.textContent = tab.title || "Untitled tab";
+  const sub = document.createElement("span");
+  sub.className = "row-sub";
+  statusSub(sub, formatHost(tab.url) || "Tab", tab);
+  text.append(title, sub);
+
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "switch small";
+  toggle.setAttribute("role", "switch");
+  toggle.setAttribute("aria-label", `Stop sharing ${tab.title || "tab"}`);
+  setSwitch(toggle, tab);
+  toggle.addEventListener("click", () => act(() => detachTab(tab.tabId)));
+
+  li.append(icon, text, toggle);
+  return li;
+}
+
+function renderOtherTabs(state: BackgroundStateSnapshot): void {
+  const activeId = currentActiveTab?.id;
+  const otherTabs = state.attachedTabs.filter((t) => t.tabId !== activeId);
+  others.classList.toggle("hidden", otherTabs.length === 0);
+  if (otherTabs.length === 0) return;
+
+  const currentShared = otherTabs.length < state.attachedTabs.length;
+  othersLabel.textContent = `${currentShared ? "Other shared tabs" : "Shared tabs"} · ${otherTabs.length}`;
+  othersList.replaceChildren(...otherTabs.map(renderOtherTab));
 }
 
 function renderState(state: BackgroundStateSnapshot): void {
   currentState = state;
   showError(state.lastError);
+  renderConnection(state);
+  manageDevicePollTimer(!state.session && Boolean(state.pendingDeviceLogin));
+
+  viewSignedOut.classList.toggle("hidden", Boolean(state.session));
+  viewSignedIn.classList.toggle("hidden", !state.session);
 
   if (!state.session) {
-    viewSignedOut.classList.remove("hidden");
-    viewSignedIn.classList.add("hidden");
-
-    if (state.pendingDeviceLogin) {
-      welcomeState.classList.add("hidden");
-      deviceState.classList.remove("hidden");
-      deviceCode.textContent = state.pendingDeviceLogin.userCode;
-      deviceLink.href = state.pendingDeviceLogin.verificationUriComplete;
-    } else {
-      welcomeState.classList.remove("hidden");
-      deviceState.classList.add("hidden");
-    }
-
-    manageDevicePollTimer(Boolean(state.pendingDeviceLogin));
+    renderSignedOut(state);
     return;
   }
 
-  manageDevicePollTimer(false);
-  viewSignedOut.classList.add("hidden");
-  viewSignedIn.classList.remove("hidden");
+  browserLabel.textContent = state.browserName;
+  renderCurrentTab(state);
+  renderOtherTabs(state);
+}
 
-  connLabel.textContent =
-    state.wsStatus === "connected"
-      ? `Connected · ${state.browserName}`
-      : state.wsStatus === "connecting"
-        ? "Connecting…"
-        : "Offline";
+// -----------------------------------------------------------------------------
+// Refresh loop
+// -----------------------------------------------------------------------------
 
-  const active = currentActiveTab;
-  const attachedTabs = state.attachedTabs;
-  const currentEntry = active?.id
-    ? attachedTabs.find((t) => t.tabId === active.id) ?? null
-    : null;
-  const canScriptCurrent = Boolean(active?.id && isScriptableUrl(active.url));
-
-  tabTitle.textContent = active?.title || "Current tab";
-  tabHost.textContent = formatHost(active?.url) || "Browser page";
-
-  restrictedNotice.classList.add("hidden");
-  tabCard.classList.remove("is-shared");
-
-  if (!canScriptCurrent) {
-    restrictedNotice.classList.remove("hidden");
-    primaryTabBtn.classList.add("hidden");
-    copyInstructionsBtn.classList.add("hidden");
-    stopTabBtn.classList.add("hidden");
-    tabFootnote.classList.add("hidden");
-
-    if (attachedTabs.length > 0) {
-      const anyPaused = attachedTabs.some((t) => !t.activeTabGranted);
-      liveStatus.className = anyPaused ? "status-chip paused" : "status-chip active";
-      liveLabel.textContent = `${attachedTabs.length} shared`;
-    } else {
-      liveStatus.className = "status-chip";
-      liveLabel.textContent = "Not sharing";
-    }
-    renderSharedTabsList(state);
-    return;
+function manageDevicePollTimer(active: boolean): void {
+  if (active && !devicePollTimer) {
+    devicePollTimer = setInterval(() => void refreshAll(), 1_500);
+  } else if (!active && devicePollTimer) {
+    clearInterval(devicePollTimer);
+    devicePollTimer = null;
   }
-
-  tabFootnote.classList.remove("hidden");
-
-  if (currentEntry && currentEntry.activeTabGranted) {
-    tabCard.classList.add("is-shared");
-    liveStatus.className = "status-chip active";
-    liveLabel.textContent =
-      attachedTabs.length > 1 ? `Sharing (${attachedTabs.length})` : "Sharing";
-    primaryTabBtn.classList.add("hidden");
-    copyInstructionsBtn.classList.remove("hidden");
-    stopTabBtn.classList.remove("hidden");
-    tabFootnote.textContent =
-      "Your agent can view and interact with this tab. Navigating pauses access automatically.";
-  } else if (currentEntry && !currentEntry.activeTabGranted) {
-    liveStatus.className = "status-chip paused";
-    liveLabel.textContent = "Paused";
-    primaryTabBtn.textContent = "Resume sharing";
-    primaryTabBtn.classList.remove("hidden");
-    copyInstructionsBtn.classList.add("hidden");
-    stopTabBtn.classList.remove("hidden");
-    tabFootnote.textContent = "This tab navigated, so access was paused for your safety.";
-  } else {
-    if (attachedTabs.length > 0) {
-      const anyPaused = attachedTabs.some((t) => !t.activeTabGranted);
-      liveStatus.className = anyPaused ? "status-chip paused" : "status-chip active";
-      liveLabel.textContent = `${attachedTabs.length} shared`;
-    } else {
-      liveStatus.className = "status-chip";
-      liveLabel.textContent = "Not sharing";
-    }
-    primaryTabBtn.textContent = "Share this tab";
-    primaryTabBtn.classList.remove("hidden");
-    copyInstructionsBtn.classList.add("hidden");
-    stopTabBtn.classList.add("hidden");
-    tabFootnote.textContent =
-      "Share as many tabs as you like—even across browsers. Navigating pauses a tab until you click loopin again.";
-  }
-
-  renderSharedTabsList(state);
 }
 
 async function refreshAll(): Promise<void> {
@@ -281,26 +306,17 @@ async function refreshAll(): Promise<void> {
     ]);
     currentActiveTab = tab;
 
-    const currentEntry = tab?.id ? state.attachedTabs.find((t) => t.tabId === tab.id) : undefined;
+    // Opening the popup re-grants activeTab, so a paused current tab can resume silently.
+    const entry = state.attachedTabs.find((t) => t.tabId === tab?.id);
     if (
       !autoRegrantAttempted &&
       state.session &&
-      tab?.id &&
-      isScriptableUrl(tab.url) &&
-      currentEntry &&
-      !currentEntry.activeTabGranted
+      entry &&
+      !entry.activeTabGranted &&
+      isScriptableUrl(tab?.url)
     ) {
       autoRegrantAttempted = true;
-      const resumed = await sendBg<BackgroundStateSnapshot>({
-        type: "tab_attach",
-        tab: {
-          tabId: tab.id,
-          windowId: tab.windowId,
-          url: tab.url,
-          title: tab.title,
-        },
-      });
-      renderState(resumed);
+      renderState(await attachActiveTab());
       return;
     }
 
@@ -310,84 +326,45 @@ async function refreshAll(): Promise<void> {
   }
 }
 
+// -----------------------------------------------------------------------------
+// Event wiring
+// -----------------------------------------------------------------------------
+
 loginBtn.addEventListener("click", () => {
-  void (async () => {
-    try {
-      showError(null);
-      const state = await sendBg<BackgroundStateSnapshot>({ type: "auth_start_device" });
-      renderState(state);
-    } catch (err) {
-      showError(err instanceof Error ? err.message : String(err));
-    }
-  })();
+  showError(null);
+  act(() => sendBg({ type: "auth_start_device" }));
 });
 
-cancelDeviceBtn.addEventListener("click", () => {
-  void (async () => {
-    const state = await sendBg<BackgroundStateSnapshot>({ type: "auth_cancel_device" });
-    renderState(state);
-  })();
+cancelDeviceBtn.addEventListener("click", () => act(() => sendBg({ type: "auth_cancel_device" })));
+logoutBtn.addEventListener("click", () => act(() => sendBg({ type: "auth_logout" })));
+stopAllBtn.addEventListener("click", () => act(() => sendBg({ type: "tab_detach_all" })));
+
+currentSwitch.addEventListener("click", () => {
+  const tabId = currentActiveTab?.id;
+  const shared = currentState?.attachedTabs.some((t) => t.tabId === tabId);
+  act(() => (shared && tabId !== undefined ? detachTab(tabId) : attachActiveTab()));
 });
 
-logoutBtn.addEventListener("click", () => {
-  void (async () => {
-    const state = await sendBg<BackgroundStateSnapshot>({ type: "auth_logout" });
-    renderState(state);
-  })();
+copyBtn.addEventListener("click", () => {
+  const entry = currentState?.attachedTabs.find((t) => t.tabId === currentActiveTab?.id);
+  const shareId = currentState && entry ? shareIdFor(currentState, entry) : null;
+  if (!currentState || !shareId) return;
+  void navigator.clipboard
+    .writeText(buildTabShareMessage(currentState.backendUrl, shareId))
+    .then(() => {
+      copyBtn.textContent = "Copied";
+      copyBtn.toggleAttribute("data-copied", true);
+      if (copyResetTimer) clearTimeout(copyResetTimer);
+      copyResetTimer = setTimeout(() => {
+        copyBtn.textContent = COPY_LABEL;
+        copyBtn.toggleAttribute("data-copied", false);
+        copyResetTimer = null;
+      }, 1_500);
+    })
+    .catch((err: unknown) => showError(err instanceof Error ? err.message : String(err)));
 });
 
-primaryTabBtn.addEventListener("click", () => {
-  void (async () => {
-    try {
-      const tab = await queryActiveTab();
-      if (!tab?.id) throw new Error("No active tab available.");
-      currentActiveTab = tab;
-      const state = await sendBg<BackgroundStateSnapshot>({
-        type: "tab_attach",
-        tab: {
-          tabId: tab.id,
-          windowId: tab.windowId,
-          url: tab.url,
-          title: tab.title,
-        },
-      });
-      renderState(state);
-    } catch (err) {
-      showError(err instanceof Error ? err.message : String(err));
-    }
-  })();
-});
-
-stopTabBtn.addEventListener("click", () => {
-  void (async () => {
-    if (!currentActiveTab?.id) return;
-    const state = await sendBg<BackgroundStateSnapshot>({
-      type: "tab_detach",
-      tabId: currentActiveTab.id,
-    });
-    renderState(state);
-  })();
-});
-
-stopAllBtn.addEventListener("click", () => {
-  void (async () => {
-    const state = await sendBg<BackgroundStateSnapshot>({ type: "tab_detach_all" });
-    renderState(state);
-  })();
-});
-
-copyInstructionsBtn.addEventListener("click", () => {
-  if (!currentState?.backendUrl || !currentActiveTab?.id) return;
-  const entry = currentState.attachedTabs.find((t) => t.tabId === currentActiveTab?.id);
-  if (!entry?.shareId) return;
-  const message = buildTabShareMessage(currentState.backendUrl, entry.shareId);
-  void navigator.clipboard.writeText(message);
-  copyInstructionsBtn.textContent = "Copied";
-  if (copyResetTimer) clearTimeout(copyResetTimer);
-  copyResetTimer = setTimeout(() => {
-    copyInstructionsBtn.textContent = "Copy agent instructions";
-    copyResetTimer = null;
-  }, 1_500);
-});
+// The background persists every state change (tabs, connection prefix, session).
+chrome.storage.local.onChanged.addListener(() => void refreshAll());
 
 void refreshAll();

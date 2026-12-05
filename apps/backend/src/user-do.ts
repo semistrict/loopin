@@ -1,7 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  BASE32_ALPHABET,
   ExtensionToServerMessageSchema,
   TabCommandResultSchema,
+  formatTabShareId,
+  parseTabShareId,
   TabCommandSchema,
   type AttachedTab,
   type CommandError,
@@ -16,6 +19,7 @@ import {
 interface SocketAttachment {
   connectionId: string;
   userSub: string;
+  browserPrefix: string;
   connectedAt: number;
 }
 
@@ -28,7 +32,7 @@ interface PendingWaiter {
 interface AttachedTabRow {
   tab_key: string;
   tab_id: number;
-  share_id: string | null;
+  browser_prefix: string;
   connection_id: string;
   browser_name: string | null;
   window_id: number | null;
@@ -53,6 +57,9 @@ interface CommandRow {
   completed_at: number | null;
   [key: string]: SqlStorageValue;
 }
+
+const TAB_COLUMNS =
+  "tab_key, tab_id, browser_prefix, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at";
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 20_000;
 const MAX_COMMAND_HISTORY = 100;
@@ -94,19 +101,26 @@ export class UserDO extends DurableObject<Env> {
           ON commands (created_at DESC);
       `);
 
-      // Migrate older single-browser attached_tabs (tab_id PK) to multi-browser tab_key PK.
+      // attached_tabs is a cache of live connections that extensions re-send on reconnect,
+      // so older layouts are dropped rather than migrated.
       const tabCols = this.ctx.storage.sql
         .exec<{ name: string }>(`PRAGMA table_info(attached_tabs)`)
         .toArray();
-      if (tabCols.length > 0 && !tabCols.some((c) => c.name === "tab_key")) {
+      if (tabCols.length > 0 && !tabCols.some((c) => c.name === "browser_prefix")) {
         this.ctx.storage.sql.exec(`DROP TABLE attached_tabs`);
       }
 
       this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS browsers (
+          browser_id TEXT PRIMARY KEY,
+          prefix TEXT NOT NULL UNIQUE,
+          last_seen_at INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS attached_tabs (
           tab_key TEXT PRIMARY KEY,
           tab_id INTEGER NOT NULL,
-          share_id TEXT,
+          browser_prefix TEXT NOT NULL,
           connection_id TEXT NOT NULL,
           browser_name TEXT,
           window_id INTEGER,
@@ -117,13 +131,6 @@ export class UserDO extends DurableObject<Env> {
           updated_at INTEGER NOT NULL
         );
       `);
-
-      const currentTabCols = this.ctx.storage.sql
-        .exec<{ name: string }>(`PRAGMA table_info(attached_tabs)`)
-        .toArray();
-      if (!currentTabCols.some((c) => c.name === "share_id")) {
-        this.ctx.storage.sql.exec(`ALTER TABLE attached_tabs ADD COLUMN share_id TEXT`);
-      }
 
       // Migrate older commands table if tab_key column is missing.
       const cmdCols = this.ctx.storage.sql
@@ -161,10 +168,14 @@ export class UserDO extends DurableObject<Env> {
     const client = pair[0];
     const server = pair[1];
     const connectionId = crypto.randomUUID();
+    const now = Date.now();
+    // Extensions predating browser IDs get a prefix per connection.
+    const browserId = request.headers.get("x-loopin-browser-id") ?? `conn:${connectionId}`;
     const attachment: SocketAttachment = {
       connectionId,
       userSub,
-      connectedAt: Date.now(),
+      browserPrefix: this.assignBrowserPrefix(browserId, now),
+      connectedAt: now,
     };
 
     this.ctx.acceptWebSocket(server, ["extension", `conn:${connectionId}`]);
@@ -174,6 +185,7 @@ export class UserDO extends DurableObject<Env> {
       type: "connected",
       connectionId,
       userSub,
+      browserPrefix: attachment.browserPrefix,
     } satisfies ServerToExtensionMessage);
 
     return new Response(null, { status: 101, webSocket: client });
@@ -442,12 +454,10 @@ export class UserDO extends DurableObject<Env> {
     switch (msg.type) {
       case "tab:attached": {
         const tabKey = makeTabKey(attachment.connectionId, msg.tab.tabId);
-        const shareId = msg.tab.shareId ? msg.tab.shareId.toLowerCase() : null;
         this.ctx.storage.sql.exec(
-          `INSERT INTO attached_tabs (tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at)
+          `INSERT INTO attached_tabs (${TAB_COLUMNS})
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(tab_key) DO UPDATE SET
-             share_id = COALESCE(excluded.share_id, attached_tabs.share_id),
              browser_name = COALESCE(excluded.browser_name, attached_tabs.browser_name),
              window_id = excluded.window_id,
              url = excluded.url,
@@ -456,7 +466,7 @@ export class UserDO extends DurableObject<Env> {
              updated_at = excluded.updated_at`,
           tabKey,
           msg.tab.tabId,
-          shareId,
+          attachment.browserPrefix,
           attachment.connectionId,
           msg.tab.browserName ?? null,
           msg.tab.windowId ?? null,
@@ -672,61 +682,39 @@ export class UserDO extends DurableObject<Env> {
     };
   }
 
-  private selectTargetTab(tabKey?: string): AttachedTabRow | null {
-    if (tabKey) {
-      const normalized = tabKey.trim();
-      let matched =
-        this.ctx.storage.sql
-          .exec<AttachedTabRow>(
-            `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
-             FROM attached_tabs
-             WHERE share_id = ?
-             ORDER BY active_tab_granted DESC, updated_at DESC
-             LIMIT 1`,
-            normalized.toLowerCase(),
-          )
-          .toArray()[0] ?? null;
+  private queryTab(where: string, ...params: SqlStorageValue[]): AttachedTabRow | null {
+    return (
+      this.ctx.storage.sql
+        .exec<AttachedTabRow>(`SELECT ${TAB_COLUMNS} FROM attached_tabs ${where} LIMIT 1`, ...params)
+        .toArray()[0] ?? null
+    );
+  }
 
-      if (!matched) {
-        matched =
-          this.ctx.storage.sql
-            .exec<AttachedTabRow>(
-              `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
-               FROM attached_tabs
-               WHERE tab_key = ?`,
-              normalized,
-            )
-            .toArray()[0] ?? null;
-      }
+  /** Resolves a tab by tabKey, share ID, or URL. */
+  private findTab(target: string): AttachedTabRow | null {
+    const key = target.trim();
+    const byKey = this.queryTab(`WHERE tab_key = ?`, key);
+    if (byKey) return byKey;
 
-      if (!matched && /^\d+$/.test(normalized)) {
-        matched =
-          this.ctx.storage.sql
-            .exec<AttachedTabRow>(
-              `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
-               FROM attached_tabs
-               WHERE tab_id = ?
-               ORDER BY active_tab_granted DESC, updated_at DESC
-               LIMIT 1`,
-              Number(normalized),
-            )
-            .toArray()[0] ?? null;
-      }
+    const ref = parseTabShareId(key);
+    if (ref) {
+      const byShareId = this.queryTab(
+        `WHERE browser_prefix = ? AND tab_id = ?`,
+        ref.browserPrefix,
+        ref.tabId,
+      );
+      if (byShareId) return byShareId;
+    }
 
-      if (!matched) {
-        matched =
-          this.ctx.storage.sql
-            .exec<AttachedTabRow>(
-              `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
-               FROM attached_tabs
-               WHERE url = ?
-               ORDER BY active_tab_granted DESC, updated_at DESC
-               LIMIT 1`,
-              normalized,
-            )
-            .toArray()[0] ?? null;
-      }
+    return this.queryTab(
+      `WHERE url = ? ORDER BY active_tab_granted DESC, updated_at DESC`,
+      key,
+    );
+  }
 
+  private selectTargetTab(target?: string): AttachedTabRow | null {
+    if (target) {
+      const matched = this.findTab(target);
       if (matched) {
         this.setCurrentTabKey(matched.tab_key);
       }
@@ -735,31 +723,59 @@ export class UserDO extends DurableObject<Env> {
 
     const currentKey = this.getCurrentTabKey();
     if (currentKey) {
-      const current = this.ctx.storage.sql
-        .exec<AttachedTabRow>(
-          `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
-           FROM attached_tabs
-           WHERE tab_key = ?`,
-          currentKey,
-        )
-        .toArray()[0];
+      const current = this.queryTab(`WHERE tab_key = ?`, currentKey);
       if (current) return current;
     }
 
-    const fallback =
-      this.ctx.storage.sql
-        .exec<AttachedTabRow>(
-          `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
-           FROM attached_tabs
-           ORDER BY active_tab_granted DESC, attached_at ASC
-           LIMIT 1`,
-        )
-        .toArray()[0] ?? null;
-
+    const fallback = this.queryTab(`ORDER BY active_tab_granted DESC, attached_at ASC`);
     if (fallback) {
       this.setCurrentTabKey(fallback.tab_key);
     }
     return fallback;
+  }
+
+  /**
+   * Returns the browser's share ID prefix, assigning one on first sight. With all 32
+   * prefixes taken, reclaims the one from the least recently seen offline browser.
+   */
+  private assignBrowserPrefix(browserId: string, now: number): string {
+    const sql = this.ctx.storage.sql;
+    const known = sql
+      .exec<{ prefix: string }>(`SELECT prefix FROM browsers WHERE browser_id = ?`, browserId)
+      .toArray()[0];
+    if (known) {
+      sql.exec(`UPDATE browsers SET last_seen_at = ? WHERE browser_id = ?`, now, browserId);
+      return known.prefix;
+    }
+
+    const taken = sql
+      .exec<{ browser_id: string; prefix: string }>(
+        `SELECT browser_id, prefix FROM browsers ORDER BY last_seen_at ASC`,
+      )
+      .toArray();
+    const takenPrefixes = new Set(taken.map((b) => b.prefix));
+    const free = [...BASE32_ALPHABET].filter((p) => !takenPrefixes.has(p));
+
+    let prefix = free[Math.floor(Math.random() * free.length)];
+    if (prefix === undefined) {
+      const online = new Set(
+        this.ctx
+          .getWebSockets("extension")
+          .map((ws) => (ws.deserializeAttachment() as SocketAttachment | null)?.browserPrefix),
+      );
+      const reclaimed = taken.find((b) => !online.has(b.prefix));
+      if (!reclaimed) throw new Error("All browser prefixes are in use by connected browsers");
+      sql.exec(`DELETE FROM browsers WHERE browser_id = ?`, reclaimed.browser_id);
+      prefix = reclaimed.prefix;
+    }
+
+    sql.exec(
+      `INSERT INTO browsers (browser_id, prefix, last_seen_at) VALUES (?, ?, ?)`,
+      browserId,
+      prefix,
+      now,
+    );
+    return prefix;
   }
 
   private pruneStaleTabs(): void {
@@ -786,17 +802,13 @@ export class UserDO extends DurableObject<Env> {
 
   private readAttachedTabs(): AttachedTab[] {
     const rows = this.ctx.storage.sql
-      .exec<AttachedTabRow>(
-        `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
-         FROM attached_tabs
-         ORDER BY attached_at ASC`,
-      )
+      .exec<AttachedTabRow>(`SELECT ${TAB_COLUMNS} FROM attached_tabs ORDER BY attached_at ASC`)
       .toArray();
 
     return rows.map((row) => ({
       tabKey: row.tab_key,
       tabId: row.tab_id,
-      shareId: row.share_id ?? undefined,
+      shareId: formatTabShareId(row.browser_prefix, row.tab_id),
       browserName: row.browser_name ?? undefined,
       windowId: row.window_id ?? undefined,
       url: row.url ?? undefined,

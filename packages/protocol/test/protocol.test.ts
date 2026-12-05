@@ -2,10 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   ExtensionToServerMessageSchema,
   TabCommandSchema,
-  decodeCrockfordBase32,
-  generateTabShareId,
-  isValidTabShareId,
-  normalizeTabShareId,
+  decodeBase32Int,
+  encodeBase32Int,
+  formatTabShareId,
+  parseTabShareId,
 } from "../src/index";
 
 describe("@loopin/protocol", () => {
@@ -58,24 +58,30 @@ describe("@loopin/protocol", () => {
     expect(parsed.type).toBe("tab:attached");
   });
 
-  it("generates and validates 26-char Crockford base32 UUIDv7 share IDs", () => {
-    const older = generateTabShareId(1_700_000_000_000);
-    const newer = generateTabShareId(1_700_000_001_000);
+  it("round-trips integers through lowercase Crockford base32", () => {
+    expect(encodeBase32Int(0)).toBe("0");
+    expect(encodeBase32Int(31)).toBe("z");
+    expect(encodeBase32Int(32)).toBe("10");
+    expect(encodeBase32Int(1_234_567)).toBe("15nm7");
+    expect(decodeBase32Int("15nm7")).toBe(1_234_567);
+    expect(decodeBase32Int(encodeBase32Int(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
+    expect(decodeBase32Int("01")).toBeNull();
+    expect(decodeBase32Int("u")).toBeNull();
+    expect(decodeBase32Int("")).toBeNull();
+    expect(() => encodeBase32Int(-1)).toThrow();
+  });
 
-    expect(older).toMatch(/^[0-7][0-9a-hjkmnp-tv-z]{25}$/);
-    expect(newer).toMatch(/^[0-7][0-9a-hjkmnp-tv-z]{25}$/);
-    expect(older < newer).toBe(true);
+  it("formats and parses short tab share IDs as <browser prefix><tab ID>", () => {
+    expect(formatTabShareId("k", 123)).toBe("k3v");
+    expect(formatTabShareId("0", 1_234_567)).toBe("015nm7");
+    expect(parseTabShareId("k3v")).toEqual({ browserPrefix: "k", tabId: 123 });
+    expect(parseTabShareId(" K3V ")).toEqual({ browserPrefix: "k", tabId: 123 });
+    expect(() => formatTabShareId("kk", 1)).toThrow();
 
-    expect(isValidTabShareId(older)).toBe(true);
-    expect(normalizeTabShareId(older.toUpperCase())).toBe(older);
-
-    const bytes = decodeCrockfordBase32(older);
-    expect(bytes).not.toBeNull();
-    expect(bytes!.length).toBe(16);
-    expect(bytes![6]! >> 4).toBe(7);
-    expect(bytes![8]! & 0xc0).toBe(0x80);
-
-    expect(isValidTabShareId("not-valid")).toBe(false);
-    expect(isValidTabShareId("00000000000000000000000000")).toBe(false);
+    expect(parseTabShareId("k")).toBeNull();
+    expect(parseTabShareId("k0")).toBeNull();
+    expect(parseTabShareId("k03v")).toBeNull();
+    expect(parseTabShareId("u3v")).toBeNull();
+    expect(parseTabShareId("01m93gnm95f0ervcmmmmpcmnh4")).toBeNull();
   });
 });

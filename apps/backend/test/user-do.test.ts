@@ -1,5 +1,5 @@
 import { base64UrlEncode, type JwksDocument } from "@bouncer/client";
-import { generateTabShareId } from "@loopin/protocol";
+import { formatTabShareId } from "@loopin/protocol";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
@@ -363,25 +363,34 @@ describe("loopin MCP server & per-user UserDO", () => {
       browserName: string,
       title: string,
       url: string,
-      shareId: string,
-    ) => {
+      browserId: string,
+    ): Promise<{ sock: WebSocket; browserPrefix: string }> => {
       const wsRes = await handler.fetch!(
-        new Request(`http://127.0.0.1:8787/ws?token=${encodeURIComponent(idToken)}`, {
-          headers: { Upgrade: "websocket" },
-        }),
+        new Request(
+          `http://127.0.0.1:8787/ws?token=${encodeURIComponent(idToken)}&browser=${browserId}`,
+          { headers: { Upgrade: "websocket" } },
+        ),
         env,
         ctx,
       );
       expect(wsRes.status).toBe(101);
       const sock = wsRes.webSocket!;
+      let resolvePrefix!: (prefix: string) => void;
+      const prefixPromise = new Promise<string>((resolve) => {
+        resolvePrefix = resolve;
+      });
       sock.accept();
       sock.addEventListener("message", (event) => {
         if (typeof event.data !== "string" || event.data === "pong") return;
         const msg = JSON.parse(event.data) as {
           type: string;
+          browserPrefix?: string;
           commandId?: string;
           command?: { type: string };
         };
+        if (msg.type === "connected" && msg.browserPrefix) {
+          resolvePrefix(msg.browserPrefix);
+        }
         if (msg.type === "command:dispatch" && msg.commandId && msg.command?.type === "browser_snapshot") {
           sock.send(
             JSON.stringify({
@@ -404,7 +413,6 @@ describe("loopin MCP server & per-user UserDO", () => {
           type: "tab:attached",
           tab: {
             tabId: 101,
-            shareId,
             browserName,
             windowId: 1,
             url,
@@ -413,27 +421,33 @@ describe("loopin MCP server & per-user UserDO", () => {
           },
         }),
       );
-      return sock;
+      return { sock, browserPrefix: await prefixPromise };
     };
 
-    const chromeShareId = generateTabShareId();
-    const braveShareId = generateTabShareId();
-    const chromeSock = await connectBrowser(
+    const chromeBrowserId = crypto.randomUUID();
+    const chrome = await connectBrowser(
       "Chrome",
       "Flamingo",
       "https://flamingo.semistrict.com/",
-      chromeShareId,
+      chromeBrowserId,
     );
     await new Promise((r) => setTimeout(r, 20));
-    const braveSock = await connectBrowser(
+    const brave = await connectBrowser(
       "Brave",
       "Hacker News",
       "https://news.ycombinator.com/",
-      braveShareId,
+      crypto.randomUUID(),
     );
     await new Promise((r) => setTimeout(r, 20));
 
-    // List tabs shows both browsers' tabs without colliding on tabId 101
+    // Each browser gets its own one-symbol prefix, so tab 101 ("35") yields distinct short IDs.
+    expect(chrome.browserPrefix).toMatch(/^[0-9a-hjkmnp-tv-z]$/);
+    expect(brave.browserPrefix).not.toBe(chrome.browserPrefix);
+    const chromeShareId = formatTabShareId(chrome.browserPrefix, 101);
+    const braveShareId = formatTabShareId(brave.browserPrefix, 101);
+    expect(chromeShareId).toBe(`${chrome.browserPrefix}35`);
+
+    // List tabs shows both browsers' tabs with their share IDs
     const listRes = await handler.fetch!(
       mcpPost(accessToken, {
         jsonrpc: "2.0",
@@ -449,8 +463,8 @@ describe("loopin MCP server & per-user UserDO", () => {
     };
     const listText = listJson.result.content[0]?.text ?? "";
     expect(listText).toContain("Connected browsers: 2");
-    expect(listText).toContain("[Chrome] [Flamingo]");
-    expect(listText).toContain("[Brave] [Hacker News]");
+    expect(listText).toContain(`[Chrome] [Flamingo] (https://flamingo.semistrict.com/) tab=${chromeShareId}`);
+    expect(listText).toContain(`[Brave] [Hacker News] (https://news.ycombinator.com/) tab=${braveShareId}`);
 
     // Select tab index 1 (Brave's tab 101) and verify snapshot routes to Brave
     const selectRes = await handler.fetch!(
@@ -486,9 +500,9 @@ describe("loopin MCP server & per-user UserDO", () => {
     };
     expect(snapJson.result.content[0]?.text).toContain("- Page Title: Hacker News");
 
-    // GET /tab/<shareId> returns curl-friendly markdown agent instructions
+    // GET /tab/<shareId> returns curl-friendly markdown agent instructions, case-insensitively
     const tabDocRes = await handler.fetch!(
-      new Request(`http://127.0.0.1:8787/tab/${chromeShareId}`),
+      new Request(`http://127.0.0.1:8787/tab/${chromeShareId.toUpperCase()}`),
       env,
       ctx,
     );
@@ -498,33 +512,49 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect(tabDocText).toContain(`tab=${chromeShareId}`);
     expect(tabDocText).toContain("npx -y mcporter call");
 
-    const invalidTabDocRes = await handler.fetch!(
-      new Request(`http://127.0.0.1:8787/tab/not-a-valid-id`),
-      env,
-      ctx,
-    );
-    expect(invalidTabDocRes.status).toBe(404);
+    for (const invalid of ["not-a-valid-id", "01m93gnm95f0ervcmmmmpcmnh4"]) {
+      const invalidTabDocRes = await handler.fetch!(
+        new Request(`http://127.0.0.1:8787/tab/${invalid}`),
+        env,
+        ctx,
+      );
+      expect(invalidTabDocRes.status).toBe(404);
+    }
 
-    // Passing base32 UUIDv7 shareId directly to browser_snapshot targets and selects that exact page
-    const targetedRes = await handler.fetch!(
-      mcpPost(accessToken, {
-        jsonrpc: "2.0",
-        id: 4,
-        method: "tools/call",
-        params: {
-          name: "browser_snapshot",
-          arguments: { tab: chromeShareId },
-        },
-      }),
-      env,
-      ctx,
-    );
-    const targetedJson = (await targetedRes.json()) as {
-      result: { content: Array<{ type: string; text: string }> };
+    // Passing a share ID to browser_snapshot targets and selects that exact browser's tab
+    const snapshotTitleFor = async (tab: string, id: number) => {
+      const res = await handler.fetch!(
+        mcpPost(accessToken, {
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name: "browser_snapshot", arguments: { tab } },
+        }),
+        env,
+        ctx,
+      );
+      const json = (await res.json()) as {
+        result: { content: Array<{ type: string; text: string }> };
+      };
+      return json.result.content[0]?.text ?? "";
     };
-    expect(targetedJson.result.content[0]?.text).toContain("- Page Title: Flamingo");
+    expect(await snapshotTitleFor(chromeShareId, 4)).toContain("- Page Title: Flamingo");
+    expect(await snapshotTitleFor(braveShareId, 5)).toContain("- Page Title: Hacker News");
 
-    chromeSock.close(1000, "done");
-    braveSock.close(1000, "done");
+    // Reconnecting with the same browser ID keeps the same prefix, so links survive reconnects
+    chrome.sock.close(1000, "reconnect");
+    await new Promise((r) => setTimeout(r, 20));
+    const chromeAgain = await connectBrowser(
+      "Chrome",
+      "Flamingo",
+      "https://flamingo.semistrict.com/",
+      chromeBrowserId,
+    );
+    expect(chromeAgain.browserPrefix).toBe(chrome.browserPrefix);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await snapshotTitleFor(chromeShareId, 6)).toContain("- Page Title: Flamingo");
+
+    chromeAgain.sock.close(1000, "done");
+    brave.sock.close(1000, "done");
   });
 });
