@@ -117,9 +117,9 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         return new Response(null, { status: 204, headers: corsHeaders(request) });
       }
 
-      if (request.method === "GET" && pathname === "/") {
+      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/") {
         const html = renderLandingHtml(env.BOUNCER_ORIGIN);
-        return new Response(html, {
+        return new Response(request.method === "HEAD" ? null : html, {
           status: 200,
           headers: {
             "Content-Type": "text/html; charset=utf-8",
@@ -128,9 +128,9 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         });
       }
 
-      if (request.method === "GET" && pathname === "/privacy") {
+      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/privacy") {
         const html = renderPrivacyHtml(env.BOUNCER_ORIGIN);
-        return new Response(html, {
+        return new Response(request.method === "HEAD" ? null : html, {
           status: 200,
           headers: {
             "Content-Type": "text/html; charset=utf-8",
@@ -139,7 +139,18 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         });
       }
 
-      if (request.method === "GET" && pathname === "/health") {
+      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/support") {
+        const html = renderLandingHtml(env.BOUNCER_ORIGIN);
+        return new Response(request.method === "HEAD" ? null : html, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "public, max-age=60",
+          },
+        });
+      }
+
+      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/health") {
         return jsonResponse(request, {
           ok: true,
           service: "loopin-backend",
