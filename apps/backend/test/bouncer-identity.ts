@@ -31,7 +31,7 @@ export async function createTestBouncerIdentity(
     return `${headerB64}.${payloadB64}.${base64UrlEncode(signature)}`;
   }
 
-  function signIdToken(sub: string): string {
+  function signIdToken(sub: string, extraClaims: Record<string, unknown> = {}): string {
     const nowSec = Math.floor(Date.now() / 1000);
     return signJwt(
       { alg: "ML-DSA-65", typ: "JWT" },
@@ -44,6 +44,7 @@ export async function createTestBouncerIdentity(
         permissions: [],
         iat: nowSec,
         exp: nowSec + 3600,
+        ...extraClaims,
       },
     );
   }

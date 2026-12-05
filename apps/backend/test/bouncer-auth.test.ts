@@ -162,6 +162,37 @@ describe("extension auth against Bouncer's token endpoint", () => {
     ).toBe(true);
   });
 
+  it("takes isAdmin from app_role, never from an org-scoped role", async () => {
+    // An app admin acting as an org member, then an org admin who is only an app member.
+    const roleClaims: Record<string, unknown>[] = [
+      { role: "member", roles: ["member"], app_role: "admin" },
+      { role: "admin", roles: ["admin"], app_role: "member", org_id: "org_test" },
+    ];
+    const bouncer = await createTestBouncerIdentity({
+      onTokenRequest: () => tokenResponse(bouncer.signIdToken("usr_roles", roleClaims.shift()!), "rt_next"),
+    });
+    const handler = createAppHandler({ fetchImpl: bouncer.mockFetch });
+    const refreshUser = async () => {
+      const res = await handler.fetch!(postJson("/auth/refresh", { refreshToken: "rt_roles" }), env, ctx);
+      return ((await res.json()) as { session: { user: unknown } }).session.user;
+    };
+
+    expect(await refreshUser()).toEqual({
+      sub: "usr_roles",
+      role: "member",
+      roles: ["member"],
+      permissions: [],
+      isAdmin: true,
+    });
+    expect(await refreshUser()).toEqual({
+      sub: "usr_roles",
+      role: "admin",
+      roles: ["admin"],
+      permissions: [],
+      isAdmin: false,
+    });
+  });
+
   it("passes Bouncer's invalid_grant through as a 400 so the extension signs in again", async () => {
     const bouncer = await createTestBouncerIdentity({
       onTokenRequest: () => oauthError("invalid_grant"),

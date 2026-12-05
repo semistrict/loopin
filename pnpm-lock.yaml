@@ -15,8 +15,8 @@ importers:
   apps/backend:
     dependencies:
       '@bouncer/client':
-        specifier: file:/Users/ramon/src/bouncer/apps/bouncer/public/npm/@bouncer/client/-/client-0.5.0.tgz
-        version: file:../../../../src/bouncer/apps/bouncer/public/npm/@bouncer/client/-/client-0.5.0.tgz
+        specifier: file:/tmp/loopin-bouncer-client/bouncer-client-0.5.0.tgz
+        version: file:../../../../../../tmp/loopin-bouncer-client/bouncer-client-0.5.0.tgz
       '@loopin/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -92,8 +92,8 @@ importers:
 
 packages:
 
-  '@bouncer/client@file:../../../../src/bouncer/apps/bouncer/public/npm/@bouncer/client/-/client-0.5.0.tgz':
-    resolution: {integrity: sha512-zpNq+AlZUns/nCBDbX7ekgHJb2axeqWxYUixu8dQc1P2PzLDKT0K+H7EzRb+H3OtmFhzGr3oNiboseX9kC/xrA==, tarball: file:../../../../src/bouncer/apps/bouncer/public/npm/@bouncer/client/-/client-0.5.0.tgz}
+  '@bouncer/client@file:../../../../../../tmp/loopin-bouncer-client/bouncer-client-0.5.0.tgz':
+    resolution: {integrity: sha512-QuaO2cTFAXGatMMknAbBXoma75B35Y05BwxYKTJP2wu9axZfthyEdCyWbv9Vyl3xDxELkeUWv+cyD8cTO4Cj7g==, tarball: file:../../../../../../tmp/loopin-bouncer-client/bouncer-client-0.5.0.tgz}
     version: 0.5.0
 
   '@cloudflare/kv-asset-handler@0.5.1':
@@ -1569,7 +1569,7 @@ packages:
 
 snapshots:
 
-  '@bouncer/client@file:../../../../src/bouncer/apps/bouncer/public/npm/@bouncer/client/-/client-0.5.0.tgz':
+  '@bouncer/client@file:../../../../../../tmp/loopin-bouncer-client/bouncer-client-0.5.0.tgz':
     dependencies:
       '@noble/post-quantum': 0.7.1
 
