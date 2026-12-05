@@ -1,5 +1,9 @@
 import { BouncerError } from "@bouncer/client";
-import type { AuthSessionPayload, DeviceLoginStartResponse } from "@loopin/protocol";
+import {
+  normalizeTabShareId,
+  type AuthSessionPayload,
+  type DeviceLoginStartResponse,
+} from "@loopin/protocol";
 import { z } from "zod";
 import {
   authenticateExtensionRequest,
@@ -12,6 +16,7 @@ import {
 } from "./auth";
 import { renderLandingHtml, renderPrivacyHtml } from "./landing";
 import { handleMcpRequest } from "./mcp";
+import { renderTabInstructionsMarkdown } from "./tab-instructions";
 
 export { UserDO } from "./user-do";
 
@@ -145,6 +150,25 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
           status: 200,
           headers: {
             "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "public, max-age=60",
+          },
+        });
+      }
+
+      if ((request.method === "GET" || request.method === "HEAD") && pathname.startsWith("/tab/")) {
+        const rawId = pathname.slice("/tab/".length).replace(/\/+$/, "");
+        const shareId = normalizeTabShareId(rawId);
+        if (!shareId) {
+          return new Response("Invalid loopin tab ID.\n", {
+            status: 404,
+            headers: { "Content-Type": "text/plain; charset=utf-8" },
+          });
+        }
+        const body = renderTabInstructionsMarkdown(env.BOUNCER_ORIGIN, shareId);
+        return new Response(request.method === "HEAD" ? null : body, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/markdown; charset=utf-8",
             "Cache-Control": "public, max-age=60",
           },
         });

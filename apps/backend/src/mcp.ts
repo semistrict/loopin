@@ -113,7 +113,7 @@ function createLoopinMcpServer(
         tab: z
           .union([z.string(), z.number()])
           .optional()
-          .describe("Optional target tab ID, tabKey, or URL to snapshot and select"),
+          .describe("Optional target tab share ID, numeric tab ID, tabKey, or URL to snapshot and select"),
         onlyInteractive: z
           .boolean()
           .optional()

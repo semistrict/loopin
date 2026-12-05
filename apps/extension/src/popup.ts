@@ -1,12 +1,5 @@
-import {
-  AGENT_OPTIONS,
-  DEFAULT_AGENT_TARGET,
-  buildAgentInstructions,
-  isAgentTarget,
-  type AgentTarget,
-} from "./agent-instructions";
+import { buildTabShareMessage } from "./agent-instructions";
 import type { BackgroundStateSnapshot, PopupToBackgroundRequest } from "./background";
-import { readPreferredAgent, savePreferredAgent } from "./storage";
 
 interface BgResponse<T> {
   ok: boolean;
@@ -45,7 +38,7 @@ const tabTitle = el<HTMLDivElement>("tab-title");
 const tabHost = el<HTMLDivElement>("tab-host");
 const restrictedNotice = el<HTMLDivElement>("restricted-notice");
 const primaryTabBtn = el<HTMLButtonElement>("primary-tab-btn");
-const sharedCopyGroup = el<HTMLDivElement>("shared-copy-group");
+const copyInstructionsBtn = el<HTMLButtonElement>("copy-instructions-btn");
 const stopTabBtn = el<HTMLButtonElement>("stop-tab-btn");
 const tabFootnote = el<HTMLParagraphElement>("tab-footnote");
 
@@ -54,8 +47,6 @@ const sharedListTitle = el<HTMLSpanElement>("shared-list-title");
 const sharedTabsList = el<HTMLUListElement>("shared-tabs-list");
 const stopAllBtn = el<HTMLButtonElement>("stop-all-btn");
 
-const agentSelect = el<HTMLSelectElement>("agent-select");
-const copyInstructionsBtn = el<HTMLButtonElement>("copy-instructions-btn");
 const connLabel = el<HTMLSpanElement>("conn-label");
 const logoutBtn = el<HTMLButtonElement>("logout-btn");
 
@@ -64,20 +55,6 @@ let currentActiveTab: chrome.tabs.Tab | null = null;
 let pollRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let autoRegrantAttempted = false;
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
-
-for (const option of AGENT_OPTIONS) {
-  const optEl = document.createElement("option");
-  optEl.value = option.id;
-  optEl.textContent = option.label;
-  agentSelect.append(optEl);
-}
-agentSelect.value = DEFAULT_AGENT_TARGET;
-
-void readPreferredAgent().then((saved) => {
-  if (isAgentTarget(saved)) {
-    agentSelect.value = saved;
-  }
-});
 
 function showError(message: string | null): void {
   if (!message) {
@@ -240,7 +217,7 @@ function renderState(state: BackgroundStateSnapshot): void {
   if (!canScriptCurrent) {
     restrictedNotice.classList.remove("hidden");
     primaryTabBtn.classList.add("hidden");
-    sharedCopyGroup.classList.add("hidden");
+    copyInstructionsBtn.classList.add("hidden");
     stopTabBtn.classList.add("hidden");
     tabFootnote.classList.add("hidden");
 
@@ -264,7 +241,7 @@ function renderState(state: BackgroundStateSnapshot): void {
     liveLabel.textContent =
       attachedTabs.length > 1 ? `Sharing (${attachedTabs.length})` : "Sharing";
     primaryTabBtn.classList.add("hidden");
-    sharedCopyGroup.classList.remove("hidden");
+    copyInstructionsBtn.classList.remove("hidden");
     stopTabBtn.classList.remove("hidden");
     tabFootnote.textContent =
       "Your agent can view and interact with this tab. Navigating pauses access automatically.";
@@ -273,7 +250,7 @@ function renderState(state: BackgroundStateSnapshot): void {
     liveLabel.textContent = "Paused";
     primaryTabBtn.textContent = "Resume sharing";
     primaryTabBtn.classList.remove("hidden");
-    sharedCopyGroup.classList.add("hidden");
+    copyInstructionsBtn.classList.add("hidden");
     stopTabBtn.classList.remove("hidden");
     tabFootnote.textContent = "This tab navigated, so access was paused for your safety.";
   } else {
@@ -287,7 +264,7 @@ function renderState(state: BackgroundStateSnapshot): void {
     }
     primaryTabBtn.textContent = "Share this tab";
     primaryTabBtn.classList.remove("hidden");
-    sharedCopyGroup.classList.add("hidden");
+    copyInstructionsBtn.classList.add("hidden");
     stopTabBtn.classList.add("hidden");
     tabFootnote.textContent =
       "Share as many tabs as you like—even across browsers. Navigating pauses a tab until you click loopin again.";
@@ -399,21 +376,12 @@ stopAllBtn.addEventListener("click", () => {
   })();
 });
 
-agentSelect.addEventListener("change", () => {
-  if (isAgentTarget(agentSelect.value)) {
-    void savePreferredAgent(agentSelect.value);
-  }
-});
-
 copyInstructionsBtn.addEventListener("click", () => {
-  if (!currentState?.mcpUrl) return;
-  const target: AgentTarget = isAgentTarget(agentSelect.value)
-    ? agentSelect.value
-    : DEFAULT_AGENT_TARGET;
-  const targetTabId =
-    currentActiveTab?.id && isScriptableUrl(currentActiveTab.url) ? currentActiveTab.id : null;
-  const instructions = buildAgentInstructions(target, currentState.mcpUrl, targetTabId);
-  void navigator.clipboard.writeText(instructions);
+  if (!currentState?.backendUrl || !currentActiveTab?.id) return;
+  const entry = currentState.attachedTabs.find((t) => t.tabId === currentActiveTab?.id);
+  if (!entry?.shareId) return;
+  const message = buildTabShareMessage(currentState.backendUrl, entry.shareId);
+  void navigator.clipboard.writeText(message);
   copyInstructionsBtn.textContent = "Copied";
   if (copyResetTimer) clearTimeout(copyResetTimer);
   copyResetTimer = setTimeout(() => {

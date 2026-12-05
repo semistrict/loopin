@@ -1,4 +1,5 @@
 import { base64UrlEncode, type JwksDocument, type PublicJwk } from "@bouncer/client";
+import { generateTabShareId } from "@loopin/protocol";
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { createAppHandler } from "../src/index";
@@ -355,7 +356,12 @@ describe("loopin MCP server & per-user UserDO", () => {
     const idToken = await signIdToken(userSub);
     const accessToken = await signAccessToken(userSub);
 
-    const connectBrowser = async (browserName: string, title: string, url: string) => {
+    const connectBrowser = async (
+      browserName: string,
+      title: string,
+      url: string,
+      shareId: string,
+    ) => {
       const wsRes = await handler.fetch!(
         new Request(`http://127.0.0.1:8787/ws?token=${encodeURIComponent(idToken)}`, {
           headers: { Upgrade: "websocket" },
@@ -395,6 +401,7 @@ describe("loopin MCP server & per-user UserDO", () => {
           type: "tab:attached",
           tab: {
             tabId: 101,
+            shareId,
             browserName,
             windowId: 1,
             url,
@@ -406,9 +413,21 @@ describe("loopin MCP server & per-user UserDO", () => {
       return sock;
     };
 
-    const chromeSock = await connectBrowser("Chrome", "Flamingo", "https://flamingo.semistrict.com/");
+    const chromeShareId = generateTabShareId();
+    const braveShareId = generateTabShareId();
+    const chromeSock = await connectBrowser(
+      "Chrome",
+      "Flamingo",
+      "https://flamingo.semistrict.com/",
+      chromeShareId,
+    );
     await new Promise((r) => setTimeout(r, 20));
-    const braveSock = await connectBrowser("Brave", "Hacker News", "https://news.ycombinator.com/");
+    const braveSock = await connectBrowser(
+      "Brave",
+      "Hacker News",
+      "https://news.ycombinator.com/",
+      braveShareId,
+    );
     await new Promise((r) => setTimeout(r, 20));
 
     // List tabs shows both browsers' tabs without colliding on tabId 101
@@ -464,7 +483,26 @@ describe("loopin MCP server & per-user UserDO", () => {
     };
     expect(snapJson.result.content[0]?.text).toContain("- Page Title: Hacker News");
 
-    // Passing `tab` directly to browser_snapshot targets and selects that specific page
+    // GET /tab/<shareId> returns curl-friendly markdown agent instructions
+    const tabDocRes = await handler.fetch!(
+      new Request(`http://127.0.0.1:8787/tab/${chromeShareId}`),
+      env,
+      ctx,
+    );
+    expect(tabDocRes.status).toBe(200);
+    expect(tabDocRes.headers.get("content-type")).toContain("text/markdown");
+    const tabDocText = await tabDocRes.text();
+    expect(tabDocText).toContain(`tab=${chromeShareId}`);
+    expect(tabDocText).toContain("npx -y mcporter call");
+
+    const invalidTabDocRes = await handler.fetch!(
+      new Request(`http://127.0.0.1:8787/tab/not-a-valid-id`),
+      env,
+      ctx,
+    );
+    expect(invalidTabDocRes.status).toBe(404);
+
+    // Passing base32 UUIDv7 shareId directly to browser_snapshot targets and selects that exact page
     const targetedRes = await handler.fetch!(
       mcpPost(accessToken, {
         jsonrpc: "2.0",
@@ -472,7 +510,7 @@ describe("loopin MCP server & per-user UserDO", () => {
         method: "tools/call",
         params: {
           name: "browser_snapshot",
-          arguments: { tab: "https://flamingo.semistrict.com/" },
+          arguments: { tab: chromeShareId },
         },
       }),
       env,

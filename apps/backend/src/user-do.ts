@@ -28,6 +28,7 @@ interface PendingWaiter {
 interface AttachedTabRow {
   tab_key: string;
   tab_id: number;
+  share_id: string | null;
   connection_id: string;
   browser_name: string | null;
   window_id: number | null;
@@ -105,6 +106,7 @@ export class UserDO extends DurableObject<Env> {
         CREATE TABLE IF NOT EXISTS attached_tabs (
           tab_key TEXT PRIMARY KEY,
           tab_id INTEGER NOT NULL,
+          share_id TEXT,
           connection_id TEXT NOT NULL,
           browser_name TEXT,
           window_id INTEGER,
@@ -115,6 +117,13 @@ export class UserDO extends DurableObject<Env> {
           updated_at INTEGER NOT NULL
         );
       `);
+
+      const currentTabCols = this.ctx.storage.sql
+        .exec<{ name: string }>(`PRAGMA table_info(attached_tabs)`)
+        .toArray();
+      if (!currentTabCols.some((c) => c.name === "share_id")) {
+        this.ctx.storage.sql.exec(`ALTER TABLE attached_tabs ADD COLUMN share_id TEXT`);
+      }
 
       // Migrate older commands table if tab_key column is missing.
       const cmdCols = this.ctx.storage.sql
@@ -433,10 +442,12 @@ export class UserDO extends DurableObject<Env> {
     switch (msg.type) {
       case "tab:attached": {
         const tabKey = makeTabKey(attachment.connectionId, msg.tab.tabId);
+        const shareId = msg.tab.shareId ? msg.tab.shareId.toLowerCase() : null;
         this.ctx.storage.sql.exec(
-          `INSERT INTO attached_tabs (tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO attached_tabs (tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(tab_key) DO UPDATE SET
+             share_id = COALESCE(excluded.share_id, attached_tabs.share_id),
              browser_name = COALESCE(excluded.browser_name, attached_tabs.browser_name),
              window_id = excluded.window_id,
              url = excluded.url,
@@ -445,6 +456,7 @@ export class UserDO extends DurableObject<Env> {
              updated_at = excluded.updated_at`,
           tabKey,
           msg.tab.tabId,
+          shareId,
           attachment.connectionId,
           msg.tab.browserName ?? null,
           msg.tab.windowId ?? null,
@@ -662,26 +674,41 @@ export class UserDO extends DurableObject<Env> {
 
   private selectTargetTab(tabKey?: string): AttachedTabRow | null {
     if (tabKey) {
+      const normalized = tabKey.trim();
       let matched =
         this.ctx.storage.sql
           .exec<AttachedTabRow>(
-            `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+            `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
              FROM attached_tabs
-             WHERE tab_key = ?`,
-            tabKey,
+             WHERE share_id = ?
+             ORDER BY active_tab_granted DESC, updated_at DESC
+             LIMIT 1`,
+            normalized.toLowerCase(),
           )
           .toArray()[0] ?? null;
 
-      if (!matched && /^\d+$/.test(tabKey)) {
+      if (!matched) {
         matched =
           this.ctx.storage.sql
             .exec<AttachedTabRow>(
-              `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+              `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+               FROM attached_tabs
+               WHERE tab_key = ?`,
+              normalized,
+            )
+            .toArray()[0] ?? null;
+      }
+
+      if (!matched && /^\d+$/.test(normalized)) {
+        matched =
+          this.ctx.storage.sql
+            .exec<AttachedTabRow>(
+              `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
                FROM attached_tabs
                WHERE tab_id = ?
                ORDER BY active_tab_granted DESC, updated_at DESC
                LIMIT 1`,
-              Number(tabKey),
+              Number(normalized),
             )
             .toArray()[0] ?? null;
       }
@@ -690,12 +717,12 @@ export class UserDO extends DurableObject<Env> {
         matched =
           this.ctx.storage.sql
             .exec<AttachedTabRow>(
-              `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+              `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
                FROM attached_tabs
                WHERE url = ?
                ORDER BY active_tab_granted DESC, updated_at DESC
                LIMIT 1`,
-              tabKey,
+              normalized,
             )
             .toArray()[0] ?? null;
       }
@@ -710,7 +737,7 @@ export class UserDO extends DurableObject<Env> {
     if (currentKey) {
       const current = this.ctx.storage.sql
         .exec<AttachedTabRow>(
-          `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+          `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
            FROM attached_tabs
            WHERE tab_key = ?`,
           currentKey,
@@ -722,7 +749,7 @@ export class UserDO extends DurableObject<Env> {
     const fallback =
       this.ctx.storage.sql
         .exec<AttachedTabRow>(
-          `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+          `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
            FROM attached_tabs
            ORDER BY active_tab_granted DESC, attached_at ASC
            LIMIT 1`,
@@ -760,7 +787,7 @@ export class UserDO extends DurableObject<Env> {
   private readAttachedTabs(): AttachedTab[] {
     const rows = this.ctx.storage.sql
       .exec<AttachedTabRow>(
-        `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+        `SELECT tab_key, tab_id, share_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
          FROM attached_tabs
          ORDER BY attached_at ASC`,
       )
@@ -769,6 +796,7 @@ export class UserDO extends DurableObject<Env> {
     return rows.map((row) => ({
       tabKey: row.tab_key,
       tabId: row.tab_id,
+      shareId: row.share_id ?? undefined,
       browserName: row.browser_name ?? undefined,
       windowId: row.window_id ?? undefined,
       url: row.url ?? undefined,

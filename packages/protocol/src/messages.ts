@@ -4,6 +4,7 @@ import { CommandErrorSchema, TabCommandResultSchema, TabCommandSchema } from "./
 export const AttachedTabSchema = z.object({
   tabKey: z.string().min(1),
   tabId: z.number().int().positive(),
+  shareId: z.string().min(1).optional(),
   browserName: z.string().optional(),
   windowId: z.number().int().optional(),
   url: z.string().optional(),
@@ -45,6 +46,7 @@ export const ExtensionToServerMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("tab:attached"),
     tab: z.object({
       tabId: z.number().int().positive(),
+      shareId: z.string().min(1).optional(),
       browserName: z.string().optional(),
       windowId: z.number().int().optional(),
       url: z.string().optional(),

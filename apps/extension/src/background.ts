@@ -2,6 +2,7 @@ import {
   DeviceLoginPollResponseSchema,
   DeviceLoginStartResponseSchema,
   ServerToExtensionMessageSchema,
+  generateTabShareId,
   type AuthSessionPayload,
   type ExtensionToServerMessage,
 } from "@loopin/protocol";
@@ -32,6 +33,7 @@ export type PopupToBackgroundRequest =
   | { type: "tab_detach_all" };
 
 export interface BackgroundStateSnapshot {
+  backendUrl: string;
   mcpUrl: string;
   browserName: string;
   session: AuthSessionPayload | null;
@@ -480,6 +482,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 async function buildStateSnapshot(): Promise<BackgroundStateSnapshot> {
   const storage = await readStorageState();
   return {
+    backendUrl: BACKEND_URL,
     mcpUrl: `${BACKEND_URL}/mcp`,
     browserName: BROWSER_NAME,
     ...storage,
@@ -548,14 +551,16 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
         throw new Error("Sign in first to share a tab.");
       }
 
+      const existingIdx = storage.attachedTabs.findIndex((t) => t.tabId === request.tab.tabId);
+      const existing = existingIdx >= 0 ? storage.attachedTabs[existingIdx] : undefined;
       const attached: LocalAttachedTab = {
         tabId: request.tab.tabId,
+        shareId: existing?.shareId ?? generateTabShareId(),
         windowId: request.tab.windowId,
         url: request.tab.url,
         title: request.tab.title,
         activeTabGranted: true,
       };
-      const existingIdx = storage.attachedTabs.findIndex((t) => t.tabId === attached.tabId);
       const next =
         existingIdx >= 0
           ? storage.attachedTabs.map((t, i) => (i === existingIdx ? attached : t))

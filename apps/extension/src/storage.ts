@@ -1,7 +1,13 @@
-import type { AuthSessionPayload, DeviceLoginStartResponse } from "@loopin/protocol";
+import {
+  generateTabShareId,
+  isValidTabShareId,
+  type AuthSessionPayload,
+  type DeviceLoginStartResponse,
+} from "@loopin/protocol";
 
 export interface LocalAttachedTab {
   tabId: number;
+  shareId: string;
   windowId?: number;
   url?: string;
   title?: string;
@@ -28,7 +34,6 @@ const STORAGE_KEYS = {
   pendingDeviceLogin: "loopin_pending_device_login",
   attachedTabs: "loopin_attached_tabs",
   legacyAttachedTab: "loopin_attached_tab",
-  preferredAgent: "loopin_preferred_agent",
 } as const;
 
 export function detectBrowserName(): string {
@@ -61,12 +66,25 @@ export async function readStorageState(): Promise<ExtensionStorageState> {
   ]);
 
   let attachedTabs: LocalAttachedTab[] = [];
+  let needsSave = false;
   if (Array.isArray(raw[STORAGE_KEYS.attachedTabs])) {
     attachedTabs = raw[STORAGE_KEYS.attachedTabs] as LocalAttachedTab[];
   } else if (raw[STORAGE_KEYS.legacyAttachedTab]) {
     attachedTabs = [raw[STORAGE_KEYS.legacyAttachedTab] as LocalAttachedTab];
-    await chrome.storage.local.set({ [STORAGE_KEYS.attachedTabs]: attachedTabs });
+    needsSave = true;
     await chrome.storage.local.remove(STORAGE_KEYS.legacyAttachedTab);
+  }
+
+  attachedTabs = attachedTabs.map((tab) => {
+    if (typeof tab.shareId === "string" && isValidTabShareId(tab.shareId)) {
+      return tab;
+    }
+    needsSave = true;
+    return { ...tab, shareId: generateTabShareId() };
+  });
+
+  if (needsSave) {
+    await chrome.storage.local.set({ [STORAGE_KEYS.attachedTabs]: attachedTabs });
   }
 
   return {
@@ -99,14 +117,4 @@ export async function saveAttachedTabs(tabs: LocalAttachedTab[]): Promise<void> 
     return;
   }
   await chrome.storage.local.set({ [STORAGE_KEYS.attachedTabs]: tabs });
-}
-
-export async function readPreferredAgent(): Promise<string | null> {
-  const raw = await chrome.storage.local.get([STORAGE_KEYS.preferredAgent]);
-  const value = raw[STORAGE_KEYS.preferredAgent];
-  return typeof value === "string" ? value : null;
-}
-
-export async function savePreferredAgent(agent: string): Promise<void> {
-  await chrome.storage.local.set({ [STORAGE_KEYS.preferredAgent]: agent });
 }
