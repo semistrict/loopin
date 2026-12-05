@@ -68,7 +68,15 @@ function createRuntime(): LoopinPageRuntime {
     version: PAGE_RUNTIME_VERSION,
     snapshot(onlyInteractive, includePatterns) {
       const { ariaSnapshot, refs } = getInjected().ariaSnapshotForRecorder();
-      lastRefs = refs;
+      const nextRefs = new Map<string, Element>();
+      for (const [k, v] of refs.entries()) {
+        if (typeof v === "string" && k instanceof Element) {
+          nextRefs.set(v, k);
+        } else if (typeof k === "string" && (v as unknown) instanceof Element) {
+          nextRefs.set(k, v as unknown as Element);
+        }
+      }
+      lastRefs = nextRefs;
       const filtered = filterPlaywrightSnapshot(ariaSnapshot, {
         onlyInteractive,
         includePatterns: includePatterns ?? undefined,
@@ -147,10 +155,14 @@ function createRuntime(): LoopinPageRuntime {
       }
       const wanted = new Set(values);
       let matched = 0;
+      let firstMatchedValue: string | null = null;
       for (const opt of Array.from(target.options)) {
         const shouldSelect = wanted.has(opt.value) || wanted.has(opt.text.trim());
         opt.selected = shouldSelect;
-        if (shouldSelect) matched += 1;
+        if (shouldSelect) {
+          if (firstMatchedValue === null) firstMatchedValue = opt.value;
+          matched += 1;
+        }
       }
       if (matched === 0 && values.length > 0) {
         return {
@@ -160,6 +172,11 @@ function createRuntime(): LoopinPageRuntime {
             message: `No option matching [${values.join(", ")}] found in dropdown "${ref}".`,
           },
         };
+      }
+      if (!target.multiple && firstMatchedValue !== null) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+        if (setter) setter.call(target, firstMatchedValue);
+        else target.value = firstMatchedValue;
       }
       target.dispatchEvent(new Event("input", { bubbles: true }));
       target.dispatchEvent(new Event("change", { bubbles: true }));

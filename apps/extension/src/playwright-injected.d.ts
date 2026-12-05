@@ -13,7 +13,7 @@ declare module "virtual:playwright-injected-script" {
     ariaSnapshot(node: Element, options: { mode: "ai" | "default" | "codegen" }): string;
     ariaSnapshotForRecorder(): {
       ariaSnapshot: string;
-      refs: Map<string, Element>;
+      refs: Map<Element, string>;
     };
   }
 
