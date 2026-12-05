@@ -1,0 +1,837 @@
+import { DurableObject } from "cloudflare:workers";
+import {
+  ExtensionToServerMessageSchema,
+  TabCommandResultSchema,
+  TabCommandSchema,
+  type AttachedTab,
+  type CommandError,
+  type CommandRecord,
+  type ExecuteCommandRequest,
+  type ServerToExtensionMessage,
+  type TabCommand,
+  type TabCommandResult,
+  type UserStatus,
+} from "@loopin/protocol";
+
+interface SocketAttachment {
+  connectionId: string;
+  userSub: string;
+  connectedAt: number;
+}
+
+interface PendingWaiter {
+  connectionId: string;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (record: CommandRecord) => void;
+}
+
+interface AttachedTabRow {
+  tab_key: string;
+  tab_id: number;
+  connection_id: string;
+  browser_name: string | null;
+  window_id: number | null;
+  url: string | null;
+  title: string | null;
+  active_tab_granted: number;
+  attached_at: number;
+  updated_at: number;
+  [key: string]: SqlStorageValue;
+}
+
+interface CommandRow {
+  id: string;
+  tab_key: string | null;
+  tab_id: number | null;
+  command_json: string;
+  status: string;
+  result_json: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: number;
+  completed_at: number | null;
+  [key: string]: SqlStorageValue;
+}
+
+const DEFAULT_COMMAND_TIMEOUT_MS = 20_000;
+const MAX_COMMAND_HISTORY = 100;
+
+function makeTabKey(connectionId: string, tabId: number): string {
+  return `${connectionId}:${tabId}`;
+}
+
+export class UserDO extends DurableObject<Env> {
+  private readonly pendingWaiters = new Map<string, PendingWaiter>();
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+
+    // Keep MV3 extension WebSocket connections alive without waking the DO from hibernation.
+    this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS commands (
+          id TEXT PRIMARY KEY,
+          tab_key TEXT,
+          tab_id INTEGER,
+          command_json TEXT NOT NULL,
+          status TEXT NOT NULL,
+          result_json TEXT,
+          error_code TEXT,
+          error_message TEXT,
+          created_at INTEGER NOT NULL,
+          completed_at INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_commands_created_at
+          ON commands (created_at DESC);
+      `);
+
+      // Migrate older single-browser attached_tabs (tab_id PK) to multi-browser tab_key PK.
+      const tabCols = this.ctx.storage.sql
+        .exec<{ name: string }>(`PRAGMA table_info(attached_tabs)`)
+        .toArray();
+      if (tabCols.length > 0 && !tabCols.some((c) => c.name === "tab_key")) {
+        this.ctx.storage.sql.exec(`DROP TABLE attached_tabs`);
+      }
+
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS attached_tabs (
+          tab_key TEXT PRIMARY KEY,
+          tab_id INTEGER NOT NULL,
+          connection_id TEXT NOT NULL,
+          browser_name TEXT,
+          window_id INTEGER,
+          url TEXT,
+          title TEXT,
+          active_tab_granted INTEGER NOT NULL DEFAULT 1,
+          attached_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+
+      // Migrate older commands table if tab_key column is missing.
+      const cmdCols = this.ctx.storage.sql
+        .exec<{ name: string }>(`PRAGMA table_info(commands)`)
+        .toArray();
+      if (!cmdCols.some((c) => c.name === "tab_key")) {
+        this.ctx.storage.sql.exec(`ALTER TABLE commands ADD COLUMN tab_key TEXT`);
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Extension WebSocket Upgrade (Hibernation API — supports multiple browsers)
+  // ---------------------------------------------------------------------------
+
+  override async fetch(request: Request): Promise<Response> {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return Response.json(
+        { error: "upgrade_required", message: "Expected WebSocket upgrade" },
+        { status: 426 },
+      );
+    }
+
+    const userSub = request.headers.get("x-loopin-user-sub");
+    if (!userSub) {
+      return Response.json(
+        { error: "invalid_upgrade_headers", message: "Missing authenticated user header" },
+        { status: 400 },
+      );
+    }
+
+    this.setUserSub(userSub);
+
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    const connectionId = crypto.randomUUID();
+    const attachment: SocketAttachment = {
+      connectionId,
+      userSub,
+      connectedAt: Date.now(),
+    };
+
+    this.ctx.acceptWebSocket(server, ["extension", `conn:${connectionId}`]);
+    server.serializeAttachment(attachment);
+
+    this.sendToSocket(server, {
+      type: "connected",
+      connectionId,
+      userSub,
+    } satisfies ServerToExtensionMessage);
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const attachment = ws.deserializeAttachment() as SocketAttachment | null;
+    if (!attachment) {
+      ws.close(1008, "Missing socket metadata");
+      return;
+    }
+
+    const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(text);
+    } catch {
+      this.sendToSocket(ws, { type: "error", message: "Invalid JSON payload" });
+      return;
+    }
+
+    this.handleExtensionMessage(ws, attachment, rawJson);
+  }
+
+  override async webSocketClose(ws: WebSocket): Promise<void> {
+    this.handleSocketDisconnect(ws);
+  }
+
+  override async webSocketError(ws: WebSocket): Promise<void> {
+    this.handleSocketDisconnect(ws);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Workers RPC Methods (called by the MCP handler in the Worker entrypoint)
+  // ---------------------------------------------------------------------------
+
+  async getStatus(userSub: string): Promise<UserStatus> {
+    this.setUserSub(userSub);
+    this.pruneStaleTabs();
+    const extensionConnections = this.ctx.getWebSockets("extension").length;
+    const tabs = this.readAttachedTabs();
+    const currentTabKey = this.resolveCurrentTabKey(tabs);
+    return {
+      userSub,
+      extensionConnected: extensionConnections > 0,
+      extensionConnections,
+      currentTabKey,
+      tabs,
+    };
+  }
+
+  async selectTab(
+    userSub: string,
+    index: number,
+  ): Promise<{ ok: true; status: UserStatus } | { ok: false; message: string }> {
+    this.setUserSub(userSub);
+    this.pruneStaleTabs();
+    const tabs = this.readAttachedTabs();
+    const chosen = tabs[index];
+    if (!chosen) {
+      return {
+        ok: false,
+        message:
+          tabs.length === 0
+            ? "No shared tabs available."
+            : `Tab index ${index} out of range (0..${tabs.length - 1}).`,
+      };
+    }
+    this.setCurrentTabKey(chosen.tabKey);
+    const extensionConnections = this.ctx.getWebSockets("extension").length;
+    return {
+      ok: true,
+      status: {
+        userSub,
+        extensionConnected: extensionConnections > 0,
+        extensionConnections,
+        currentTabKey: chosen.tabKey,
+        tabs,
+      },
+    };
+  }
+
+  async listTabs(): Promise<AttachedTab[]> {
+    this.pruneStaleTabs();
+    return this.readAttachedTabs();
+  }
+
+  async executeCommand(request: ExecuteCommandRequest): Promise<CommandRecord> {
+    this.pruneStaleTabs();
+
+    const now = Date.now();
+    const commandId = `cmd_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const targetTab = this.selectTargetTab(request.tabKey);
+
+    if (!targetTab) {
+      const hasExtension = this.ctx.getWebSockets("extension").length > 0;
+      const error: CommandError = hasExtension
+        ? {
+            code: "TAB_NOT_FOUND",
+            message: request.tabKey
+              ? `Tab ${request.tabKey} is not shared in this user session`
+              : "No browser tab is shared. Ask the user to click the loopin extension icon on a tab and click 'Share this tab'.",
+          }
+        : {
+            code: "EXTENSION_OFFLINE",
+            message: "The loopin Chrome extension is not connected for this user.",
+          };
+      return this.persistImmediateFailure(
+        commandId,
+        request.tabKey ?? null,
+        null,
+        request.command,
+        error,
+        now,
+      );
+    }
+
+    if (request.command.type !== "browser_navigate" && targetTab.active_tab_granted !== 1) {
+      return this.persistImmediateFailure(
+        commandId,
+        targetTab.tab_key,
+        targetTab.tab_id,
+        request.command,
+        {
+          code: "ACTIVE_TAB_REQUIRED",
+          message:
+            "activeTab permission was revoked (for example after navigation). Ask the user to click the loopin extension icon once on the tab to resume access.",
+        },
+        now,
+      );
+    }
+
+    const extensionSocket = this.findSocketByConnectionId(targetTab.connection_id);
+    if (!extensionSocket) {
+      this.ctx.storage.sql.exec(
+        `DELETE FROM attached_tabs WHERE connection_id = ?`,
+        targetTab.connection_id,
+      );
+      return this.persistImmediateFailure(
+        commandId,
+        targetTab.tab_key,
+        targetTab.tab_id,
+        request.command,
+        {
+          code: "EXTENSION_OFFLINE",
+          message: "The browser connection owning this tab is offline.",
+        },
+        now,
+      );
+    }
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO commands (id, tab_key, tab_id, command_json, status, result_json, error_code, error_message, created_at, completed_at)
+       VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?, NULL)`,
+      commandId,
+      targetTab.tab_key,
+      targetTab.tab_id,
+      JSON.stringify(request.command),
+      now,
+    );
+    this.trimCommandHistory();
+
+    const timeoutMs = request.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+
+    return new Promise<CommandRecord>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingWaiters.delete(commandId);
+        const completedAt = Date.now();
+        const error: CommandError = {
+          code: "COMMAND_TIMEOUT",
+          message: `Tab command timed out after ${timeoutMs}ms`,
+        };
+        this.ctx.storage.sql.exec(
+          `UPDATE commands
+           SET status = 'timeout', error_code = ?, error_message = ?, completed_at = ?
+           WHERE id = ? AND status = 'pending'`,
+          error.code,
+          error.message,
+          completedAt,
+          commandId,
+        );
+        resolve({
+          id: commandId,
+          tabKey: targetTab.tab_key,
+          tabId: targetTab.tab_id,
+          command: request.command,
+          status: "timeout",
+          result: null,
+          error,
+          createdAt: now,
+          completedAt,
+        });
+      }, timeoutMs);
+
+      this.pendingWaiters.set(commandId, {
+        connectionId: targetTab.connection_id,
+        timer,
+        resolve,
+      });
+
+      const dispatch: ServerToExtensionMessage = {
+        type: "command:dispatch",
+        commandId,
+        tabId: targetTab.tab_id,
+        command: request.command,
+      };
+
+      try {
+        extensionSocket.send(JSON.stringify(dispatch));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingWaiters.delete(commandId);
+        const completedAt = Date.now();
+        const error: CommandError = {
+          code: "EXTENSION_DISCONNECTED",
+          message:
+            err instanceof Error
+              ? `Failed to dispatch command to extension: ${err.message}`
+              : "Failed to dispatch command to extension",
+        };
+        this.ctx.storage.sql.exec(
+          `UPDATE commands
+           SET status = 'failed', error_code = ?, error_message = ?, completed_at = ?
+           WHERE id = ?`,
+          error.code,
+          error.message,
+          completedAt,
+          commandId,
+        );
+        resolve({
+          id: commandId,
+          tabKey: targetTab.tab_key,
+          tabId: targetTab.tab_id,
+          command: request.command,
+          status: "failed",
+          result: null,
+          error,
+          createdAt: now,
+          completedAt,
+        });
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internal Message & State Helpers
+  // ---------------------------------------------------------------------------
+
+  private handleExtensionMessage(
+    ws: WebSocket,
+    attachment: SocketAttachment,
+    rawJson: unknown,
+  ): void {
+    const parsed = ExtensionToServerMessageSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      this.sendToSocket(ws, {
+        type: "error",
+        message: `Invalid extension message: ${parsed.error.issues[0]?.message ?? "schema error"}`,
+      });
+      return;
+    }
+
+    const msg = parsed.data;
+    const now = Date.now();
+
+    switch (msg.type) {
+      case "tab:attached": {
+        const tabKey = makeTabKey(attachment.connectionId, msg.tab.tabId);
+        this.ctx.storage.sql.exec(
+          `INSERT INTO attached_tabs (tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(tab_key) DO UPDATE SET
+             browser_name = COALESCE(excluded.browser_name, attached_tabs.browser_name),
+             window_id = excluded.window_id,
+             url = excluded.url,
+             title = excluded.title,
+             active_tab_granted = excluded.active_tab_granted,
+             updated_at = excluded.updated_at`,
+          tabKey,
+          msg.tab.tabId,
+          attachment.connectionId,
+          msg.tab.browserName ?? null,
+          msg.tab.windowId ?? null,
+          msg.tab.url ?? null,
+          msg.tab.title ?? null,
+          msg.tab.activeTabGranted ? 1 : 0,
+          now,
+          now,
+        );
+        // Set as current tab if none is selected yet (or when user newly shares a tab).
+        if (!this.getCurrentTabKey()) {
+          this.setCurrentTabKey(tabKey);
+        }
+        return;
+      }
+
+      case "tab:grant_revoked": {
+        const tabKey = makeTabKey(attachment.connectionId, msg.tabId);
+        this.ctx.storage.sql.exec(
+          `UPDATE attached_tabs
+           SET active_tab_granted = 0, updated_at = ?
+           WHERE tab_key = ?`,
+          now,
+          tabKey,
+        );
+        return;
+      }
+
+      case "tab:detached": {
+        const tabKey = makeTabKey(attachment.connectionId, msg.tabId);
+        this.ctx.storage.sql.exec(`DELETE FROM attached_tabs WHERE tab_key = ?`, tabKey);
+        if (this.getCurrentTabKey() === tabKey) {
+          this.clearCurrentTabKey();
+        }
+        return;
+      }
+
+      case "command:response": {
+        this.completePendingCommand(msg.commandId, msg.result, null);
+        return;
+      }
+
+      case "command:error": {
+        this.completePendingCommand(msg.commandId, null, msg.error);
+        return;
+      }
+    }
+  }
+
+  private completePendingCommand(
+    commandId: string,
+    result: TabCommandResult | null,
+    error: CommandError | null,
+  ): void {
+    const completedAt = Date.now();
+    const row = this.ctx.storage.sql
+      .exec<CommandRow>(
+        `SELECT id, tab_key, tab_id, command_json, status, result_json, error_code, error_message, created_at, completed_at
+         FROM commands
+         WHERE id = ?`,
+        commandId,
+      )
+      .toArray()[0];
+
+    if (!row) return;
+
+    if (result) {
+      this.ctx.storage.sql.exec(
+        `UPDATE commands
+         SET status = 'completed', result_json = ?, error_code = NULL, error_message = NULL, completed_at = ?
+         WHERE id = ?`,
+        JSON.stringify(result),
+        completedAt,
+        commandId,
+      );
+
+      if (result.type === "navigated" && row.tab_key) {
+        this.ctx.storage.sql.exec(
+          `UPDATE attached_tabs
+           SET active_tab_granted = 0, url = COALESCE(?, url), updated_at = ?
+           WHERE tab_key = ?`,
+          result.url ?? null,
+          completedAt,
+          row.tab_key,
+        );
+      } else if (result.type === "snapshot" && row.tab_key) {
+        this.ctx.storage.sql.exec(
+          `UPDATE attached_tabs SET url = ?, title = ?, updated_at = ? WHERE tab_key = ?`,
+          result.url,
+          result.title,
+          completedAt,
+          row.tab_key,
+        );
+      }
+    } else if (error) {
+      this.ctx.storage.sql.exec(
+        `UPDATE commands
+         SET status = 'failed', result_json = NULL, error_code = ?, error_message = ?, completed_at = ?
+         WHERE id = ?`,
+        error.code,
+        error.message,
+        completedAt,
+        commandId,
+      );
+
+      if (error.code === "ACTIVE_TAB_REQUIRED" && row.tab_key) {
+        this.ctx.storage.sql.exec(
+          `UPDATE attached_tabs SET active_tab_granted = 0, updated_at = ? WHERE tab_key = ?`,
+          completedAt,
+          row.tab_key,
+        );
+      }
+    }
+
+    const waiter = this.pendingWaiters.get(commandId);
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      this.pendingWaiters.delete(commandId);
+      const updated = this.ctx.storage.sql
+        .exec<CommandRow>(
+          `SELECT id, tab_key, tab_id, command_json, status, result_json, error_code, error_message, created_at, completed_at
+           FROM commands
+           WHERE id = ?`,
+          commandId,
+        )
+        .toArray()[0];
+      if (updated) {
+        waiter.resolve(this.rowToCommandRecord(updated));
+      }
+    }
+  }
+
+  private handleSocketDisconnect(ws: WebSocket): void {
+    const attachment = ws.deserializeAttachment() as SocketAttachment | null;
+    if (!attachment) return;
+
+    this.ctx.storage.sql.exec(
+      `DELETE FROM attached_tabs WHERE connection_id = ?`,
+      attachment.connectionId,
+    );
+
+    const currentKey = this.getCurrentTabKey();
+    if (currentKey?.startsWith(`${attachment.connectionId}:`)) {
+      this.clearCurrentTabKey();
+    }
+
+    const now = Date.now();
+    for (const [commandId, waiter] of this.pendingWaiters.entries()) {
+      if (waiter.connectionId !== attachment.connectionId) continue;
+      clearTimeout(waiter.timer);
+      this.pendingWaiters.delete(commandId);
+
+      const error: CommandError = {
+        code: "EXTENSION_DISCONNECTED",
+        message: "Chrome extension disconnected before completing the command",
+      };
+      this.ctx.storage.sql.exec(
+        `UPDATE commands
+         SET status = 'failed', error_code = ?, error_message = ?, completed_at = ?
+         WHERE id = ? AND status = 'pending'`,
+        error.code,
+        error.message,
+        now,
+        commandId,
+      );
+
+      const row = this.ctx.storage.sql
+        .exec<CommandRow>(
+          `SELECT id, tab_key, tab_id, command_json, status, result_json, error_code, error_message, created_at, completed_at
+           FROM commands
+           WHERE id = ?`,
+          commandId,
+        )
+        .toArray()[0];
+      if (row) {
+        waiter.resolve(this.rowToCommandRecord(row));
+      }
+    }
+  }
+
+  private persistImmediateFailure(
+    commandId: string,
+    tabKey: string | null,
+    tabId: number | null,
+    command: TabCommand,
+    error: CommandError,
+    now: number,
+  ): CommandRecord {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO commands (id, tab_key, tab_id, command_json, status, result_json, error_code, error_message, created_at, completed_at)
+       VALUES (?, ?, ?, ?, 'failed', NULL, ?, ?, ?, ?)`,
+      commandId,
+      tabKey,
+      tabId,
+      JSON.stringify(command),
+      error.code,
+      error.message,
+      now,
+      now,
+    );
+    this.trimCommandHistory();
+
+    return {
+      id: commandId,
+      tabKey,
+      tabId,
+      command,
+      status: "failed",
+      result: null,
+      error,
+      createdAt: now,
+      completedAt: now,
+    };
+  }
+
+  private selectTargetTab(tabKey?: string): AttachedTabRow | null {
+    if (tabKey) {
+      return (
+        this.ctx.storage.sql
+          .exec<AttachedTabRow>(
+            `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+             FROM attached_tabs
+             WHERE tab_key = ?`,
+            tabKey,
+          )
+          .toArray()[0] ?? null
+      );
+    }
+
+    const currentKey = this.getCurrentTabKey();
+    if (currentKey) {
+      const current = this.ctx.storage.sql
+        .exec<AttachedTabRow>(
+          `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+           FROM attached_tabs
+           WHERE tab_key = ?`,
+          currentKey,
+        )
+        .toArray()[0];
+      if (current) return current;
+    }
+
+    const fallback =
+      this.ctx.storage.sql
+        .exec<AttachedTabRow>(
+          `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+           FROM attached_tabs
+           ORDER BY active_tab_granted DESC, attached_at ASC
+           LIMIT 1`,
+        )
+        .toArray()[0] ?? null;
+
+    if (fallback) {
+      this.setCurrentTabKey(fallback.tab_key);
+    }
+    return fallback;
+  }
+
+  private pruneStaleTabs(): void {
+    const activeConnectionIds = new Set<string>();
+    for (const ws of this.ctx.getWebSockets("extension")) {
+      const att = ws.deserializeAttachment() as SocketAttachment | null;
+      if (att?.connectionId) {
+        activeConnectionIds.add(att.connectionId);
+      }
+    }
+
+    const rows = this.ctx.storage.sql
+      .exec<{ tab_key: string; connection_id: string }>(
+        `SELECT tab_key, connection_id FROM attached_tabs`,
+      )
+      .toArray();
+
+    for (const row of rows) {
+      if (!activeConnectionIds.has(row.connection_id)) {
+        this.ctx.storage.sql.exec(`DELETE FROM attached_tabs WHERE tab_key = ?`, row.tab_key);
+      }
+    }
+  }
+
+  private readAttachedTabs(): AttachedTab[] {
+    const rows = this.ctx.storage.sql
+      .exec<AttachedTabRow>(
+        `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+         FROM attached_tabs
+         ORDER BY attached_at ASC`,
+      )
+      .toArray();
+
+    return rows.map((row) => ({
+      tabKey: row.tab_key,
+      tabId: row.tab_id,
+      browserName: row.browser_name ?? undefined,
+      windowId: row.window_id ?? undefined,
+      url: row.url ?? undefined,
+      title: row.title ?? undefined,
+      activeTabGranted: row.active_tab_granted === 1,
+      attachedAt: row.attached_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  private getCurrentTabKey(): string | null {
+    const row = this.ctx.storage.sql
+      .exec<{ value: string }>(`SELECT value FROM meta WHERE key = 'current_tab_key'`)
+      .toArray()[0];
+    return row?.value || null;
+  }
+
+  private setCurrentTabKey(tabKey: string): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO meta (key, value) VALUES ('current_tab_key', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      tabKey,
+    );
+  }
+
+  private clearCurrentTabKey(): void {
+    this.ctx.storage.sql.exec(`DELETE FROM meta WHERE key = 'current_tab_key'`);
+  }
+
+  private resolveCurrentTabKey(tabs: AttachedTab[]): string | null {
+    if (tabs.length === 0) return null;
+    const stored = this.getCurrentTabKey();
+    if (stored && tabs.some((t) => t.tabKey === stored)) {
+      return stored;
+    }
+    const fallback = tabs.find((t) => t.activeTabGranted) ?? tabs[0]!;
+    this.setCurrentTabKey(fallback.tabKey);
+    return fallback.tabKey;
+  }
+
+  private findSocketByConnectionId(connectionId: string): WebSocket | null {
+    const sockets = this.ctx.getWebSockets(`conn:${connectionId}`);
+    return sockets[0] ?? null;
+  }
+
+  private sendToSocket(ws: WebSocket, payload: unknown): void {
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // Ignore send failure on closing socket
+    }
+  }
+
+  private setUserSub(userSub: string): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO meta (key, value) VALUES ('user_sub', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      userSub,
+    );
+  }
+
+  private trimCommandHistory(): void {
+    this.ctx.storage.sql.exec(
+      `DELETE FROM commands
+       WHERE id NOT IN (
+         SELECT id FROM commands ORDER BY created_at DESC LIMIT ?
+       )`,
+      MAX_COMMAND_HISTORY,
+    );
+  }
+
+  private rowToCommandRecord(row: CommandRow): CommandRecord {
+    const parsedCommand = TabCommandSchema.parse(JSON.parse(row.command_json));
+    const parsedResult = row.result_json
+      ? TabCommandResultSchema.parse(JSON.parse(row.result_json))
+      : null;
+
+    const error: CommandError | null =
+      row.error_code && row.error_message
+        ? {
+            code: row.error_code as CommandError["code"],
+            message: row.error_message,
+          }
+        : null;
+
+    return {
+      id: row.id,
+      tabKey: row.tab_key,
+      tabId: row.tab_id,
+      command: parsedCommand,
+      status: row.status as CommandRecord["status"],
+      result: parsedResult,
+      error,
+      createdAt: row.created_at,
+      completedAt: row.completed_at,
+    };
+  }
+}

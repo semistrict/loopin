@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.env
+.env.*
+*.tsbuildinfo
+coverage/
+.DS_Store
+*.pem
+*.crx
+*.zip
+.keys/

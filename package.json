@@ -1,0 +1,20 @@
+{
+  "name": "loopin",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev:backend": "pnpm --filter @loopin/backend dev",
+    "dev:extension": "pnpm --filter @loopin/extension dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "cf-typegen": "pnpm --filter @loopin/backend cf-typegen"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3"
+  }
+}

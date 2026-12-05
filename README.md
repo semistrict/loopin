@@ -1,0 +1,63 @@
+# loopin
+
+Modern TypeScript pnpm monorepo for a Playwright-MCP-compatible AI agent browser-tab controller:
+
+- **Chrome MV3 Extension (`apps/extension`)**: strictly uses `activeTab` + `scripting` + `storage` with **zero `host_permissions`** and a pure-JS AST interpreter (`acorn`) for CSP-safe `browser_evaluate`.
+- **Cloudflare Workers + Per-User Durable Object MCP Server (`apps/backend`)**: Streamable HTTP MCP server (`POST /mcp`) + RFC 9728 Protected Resource metadata (`/.well-known/oauth-protected-resource`) backed by a per-user SQLite `UserDO` with WebSocket Hibernation.
+- **Bouncer OAuth 2.1 Authentication (`https://bouncer.semistrict.com`)**:
+  - Extension signs in via RFC 8628 Device Flow (`@bouncer/client`).
+  - MCP clients (Claude Code, Cursor, Codex, etc.) authenticate via Bouncer OAuth 2.1 (DCR / CIMD / static `client_credentials`) and send ES256 `at+jwt` access tokens verified via `verifyAccessToken()` from `@bouncer/client`.
+- **Shared Protocol (`packages/protocol`)**: Zod schemas & discriminated TypeScript types shared between the extension and backend.
+
+## Monorepo Layout
+
+```text
+packages/
+  protocol/     # @loopin/protocol — shared Playwright-MCP command, result, WS, and auth schemas
+apps/
+  backend/      # @loopin/backend — Cloudflare Worker MCP server + per-user SQLite UserDO
+  extension/    # @loopin/extension — Chrome MV3 extension (activeTab only, no host_permissions)
+```
+
+## Quick Start
+
+```bash
+pnpm install
+pnpm cf-typegen
+pnpm build
+pnpm typecheck
+pnpm test
+```
+
+### Local Development
+
+1. Start the Cloudflare Workers MCP backend:
+
+   ```bash
+   pnpm dev:backend
+   ```
+
+2. Build (or watch) the Chrome extension:
+
+   ```bash
+   pnpm dev:extension
+   ```
+
+3. Load `apps/extension/dist` as an unpacked extension at `chrome://extensions`.
+4. Open the loopin popup on any webpage, click **Sign in**, then click **Share this tab**.
+5. Point your MCP client at `http://127.0.0.1:8787/mcp` (or your deployed custom domain `/mcp`).
+
+## Playwright-MCP-Compatible Tools
+
+- `browser_snapshot` — YAML accessibility tree snapshot with `[ref=eN]` element refs (`onlyInteractive`, `includePatterns`)
+- `browser_click` — Click or double-click an element by `ref`
+- `browser_hover` — Hover over an element by `ref`
+- `browser_drag` — Drag and drop between `startRef` and `endRef`
+- `browser_select_option` — Select dropdown option(s) by value or label
+- `browser_type` — Type text into an editable element (`submit`, `slowly`)
+- `browser_press_key` — Press a keyboard key
+- `browser_navigate` / `browser_navigate_back` / `browser_navigate_forward` — Navigate the shared tab (revokes Chrome's `activeTab` grant until the user clicks loopin once)
+- `browser_take_screenshot` — Capture the visible viewport as an MCP image (`png` or `jpeg`)
+- `browser_wait_for` — Wait for time, text to appear, or text to disappear
+- `browser_evaluate` — Evaluate JavaScript on the page or a target `ref` using loopin's zero-`eval` JS-in-JS AST interpreter
+- `browser_tabs` — Inspect extension connection status and shared tab state

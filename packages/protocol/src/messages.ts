@@ -1,0 +1,99 @@
+import { z } from "zod";
+import { CommandErrorSchema, TabCommandResultSchema, TabCommandSchema } from "./commands";
+
+export const AttachedTabSchema = z.object({
+  tabKey: z.string().min(1),
+  tabId: z.number().int().positive(),
+  browserName: z.string().optional(),
+  windowId: z.number().int().optional(),
+  url: z.string().optional(),
+  title: z.string().optional(),
+  activeTabGranted: z.boolean(),
+  attachedAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+
+export type AttachedTab = z.infer<typeof AttachedTabSchema>;
+
+export const CommandRecordSchema = z.object({
+  id: z.string(),
+  tabKey: z.string().nullable(),
+  tabId: z.number().int().positive().nullable(),
+  command: TabCommandSchema,
+  status: z.enum(["pending", "completed", "failed", "timeout"]),
+  result: TabCommandResultSchema.nullable(),
+  error: CommandErrorSchema.nullable(),
+  createdAt: z.number().int(),
+  completedAt: z.number().int().nullable(),
+});
+
+export type CommandRecord = z.infer<typeof CommandRecordSchema>;
+
+export const UserStatusSchema = z.object({
+  userSub: z.string(),
+  extensionConnected: z.boolean(),
+  extensionConnections: z.number().int().min(0),
+  currentTabKey: z.string().nullable(),
+  tabs: z.array(AttachedTabSchema),
+});
+
+export type UserStatus = z.infer<typeof UserStatusSchema>;
+
+// Messages sent FROM Extension TO UserDO
+export const ExtensionToServerMessageSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("tab:attached"),
+    tab: z.object({
+      tabId: z.number().int().positive(),
+      browserName: z.string().optional(),
+      windowId: z.number().int().optional(),
+      url: z.string().optional(),
+      title: z.string().optional(),
+      activeTabGranted: z.boolean(),
+    }),
+  }),
+  z.object({
+    type: z.literal("tab:grant_revoked"),
+    tabId: z.number().int().positive(),
+    reason: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("tab:detached"),
+    tabId: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal("command:response"),
+    commandId: z.string().min(1),
+    ok: z.literal(true),
+    result: TabCommandResultSchema,
+  }),
+  z.object({
+    type: z.literal("command:error"),
+    commandId: z.string().min(1),
+    ok: z.literal(false),
+    error: CommandErrorSchema,
+  }),
+]);
+
+export type ExtensionToServerMessage = z.infer<typeof ExtensionToServerMessageSchema>;
+
+// Messages sent FROM UserDO TO Extension
+export const ServerToExtensionMessageSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("connected"),
+    connectionId: z.string(),
+    userSub: z.string(),
+  }),
+  z.object({
+    type: z.literal("command:dispatch"),
+    commandId: z.string(),
+    tabId: z.number().int().positive(),
+    command: TabCommandSchema,
+  }),
+  z.object({
+    type: z.literal("error"),
+    message: z.string(),
+  }),
+]);
+
+export type ServerToExtensionMessage = z.infer<typeof ServerToExtensionMessageSchema>;

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>loopin</title>
+    <link rel="stylesheet" href="./src/popup.css" />
+  </head>
+  <body>
+    <main class="popover">
+      <div id="error-banner" class="toast-error hidden" role="alert"></div>
+
+      <!-- Signed-out view -->
+      <section id="view-signed-out" class="signed-out hidden">
+        <div class="logo-mark" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <rect width="28" height="28" rx="8" fill="#18181b" />
+            <circle cx="14" cy="14" r="7.25" stroke="#3b82f6" stroke-width="2.5" />
+            <circle cx="14" cy="14" r="2.75" fill="#22c55e" />
+          </svg>
+        </div>
+
+        <div id="welcome-state" class="stack-sm center">
+          <h1 class="title">loopin</h1>
+          <p class="subtitle">
+            Let your AI agent view and interact with tabs you choose to share.
+          </p>
+          <button id="login-btn" class="btn btn-primary full" type="button">
+            Sign in
+          </button>
+        </div>
+
+        <div id="device-state" class="stack-sm center hidden">
+          <h1 class="title">Approve sign-in</h1>
+          <p class="subtitle">Confirm this code in the Bouncer tab that just opened.</p>
+          <div id="device-code" class="code-pill">----</div>
+          <div class="row full">
+            <a id="device-link" class="btn btn-secondary full" target="_blank" rel="noreferrer">
+              Open Bouncer
+            </a>
+            <button id="cancel-device-btn" class="btn btn-ghost" type="button">Cancel</button>
+          </div>
+          <p class="hint">Waiting for approval…</p>
+        </div>
+      </section>
+
+      <!-- Signed-in view -->
+      <section id="view-signed-in" class="signed-in hidden">
+        <header class="topbar">
+          <div class="brand">
+            <span class="logo-dot" aria-hidden="true"></span>
+            <span class="brand-name">loopin</span>
+          </div>
+          <div class="status-chip" id="live-status">
+            <span class="pulse" id="live-dot"></span>
+            <span id="live-label">Not sharing</span>
+          </div>
+        </header>
+
+        <!-- Primary Current Tab Hero -->
+        <div class="tab-card" id="tab-card">
+          <div class="tab-meta">
+            <div class="tab-title" id="tab-title">Current tab</div>
+            <div class="tab-host" id="tab-host"></div>
+          </div>
+
+          <div id="restricted-notice" class="notice hidden">
+            Chrome doesn’t allow extensions on browser system pages. Open any website to share it.
+          </div>
+
+          <div class="tab-actions">
+            <button id="primary-tab-btn" class="btn btn-primary full" type="button">
+              Share this tab
+            </button>
+            <button id="stop-tab-btn" class="btn btn-danger-subtle full hidden" type="button">
+              Stop sharing this tab
+            </button>
+          </div>
+
+          <p class="footnote" id="tab-footnote">
+            Share as many tabs as you like—even across browsers. Navigating pauses a tab until you
+            click loopin again.
+          </p>
+        </div>
+
+        <!-- Shared Tabs List (shown when other tabs or multiple tabs are shared) -->
+        <section id="shared-tabs-section" class="shared-list-card hidden">
+          <div class="shared-list-header">
+            <span class="shared-list-title" id="shared-list-title">Shared tabs</span>
+            <button id="stop-all-btn" class="link-btn" type="button">Stop all</button>
+          </div>
+          <ul id="shared-tabs-list" class="shared-list"></ul>
+        </section>
+
+        <!-- Compact MCP Connection Bar -->
+        <div class="mcp-bar">
+          <div class="mcp-meta">
+            <span class="mcp-label">MCP server</span>
+            <span class="mcp-url" id="mcp-url"></span>
+          </div>
+          <button id="copy-mcp-btn" class="btn btn-secondary btn-sm" type="button">
+            Copy URL
+          </button>
+        </div>
+
+        <footer class="footer">
+          <span class="conn-indicator" id="conn-label">Connecting…</span>
+          <button id="logout-btn" class="link-btn" type="button">Sign out</button>
+        </footer>
+      </section>
+    </main>
+
+    <script type="module" src="./src/popup.ts"></script>
+  </body>
+</html>
