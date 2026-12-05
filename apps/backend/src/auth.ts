@@ -12,6 +12,7 @@ export function createBouncerClient(env: Env, fetchImpl?: typeof fetch): Bouncer
     issuer: env.BOUNCER_ISSUER,
     origin: env.BOUNCER_ORIGIN,
     offlineAccess: true,
+    originKey: { seed: env.BOUNCER_ORIGIN_SEED },
     fetch: fetchImpl,
   });
 }

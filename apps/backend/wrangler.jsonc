@@ -14,6 +14,9 @@
     "BOUNCER_ISSUER": "https://bouncer.semistrict.com",
     "BOUNCER_ORIGIN": "https://loopin.semistrict.com"
   },
+  "secrets": {
+    "required": ["BOUNCER_ORIGIN_SEED"]
+  },
   "durable_objects": {
     "bindings": [
       {

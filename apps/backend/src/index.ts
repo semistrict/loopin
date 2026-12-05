@@ -208,6 +208,21 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
 
       try {
         // ---------------------------------------------------------------------
+        // Bouncer origin document: this origin's ML-DSA-65 public key(s) + policy
+        // ---------------------------------------------------------------------
+        if (
+          (request.method === "GET" || request.method === "HEAD") &&
+          pathname === "/.well-known/bouncer.json"
+        ) {
+          if (!env.BOUNCER_ORIGIN_SEED) {
+            throw new Error("BOUNCER_ORIGIN_SEED secret is not set");
+          }
+          const doc = await bouncer.getWellKnownBouncerJson();
+          const res = jsonResponse(request, doc, 200, { "Cache-Control": "public, max-age=300" });
+          return request.method === "HEAD" ? new Response(null, res) : res;
+        }
+
+        // ---------------------------------------------------------------------
         // Streamable HTTP MCP Endpoint (Bouncer OAuth 2.1 ML-DSA-65 at+jwt Auth)
         // ---------------------------------------------------------------------
         if (pathname === "/mcp") {

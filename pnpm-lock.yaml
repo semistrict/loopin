@@ -15,8 +15,8 @@ importers:
   apps/backend:
     dependencies:
       '@bouncer/client':
-        specifier: ^0.2.0
-        version: 0.2.0
+        specifier: ^0.4.0
+        version: 0.4.0
       '@loopin/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -92,8 +92,8 @@ importers:
 
 packages:
 
-  '@bouncer/client@0.2.0':
-    resolution: {integrity: sha512-VNE1Qt85B98uVVijP62022ztcVZ6KQsoGU3n05vf/ByCmK1D528ZTDfjCJ0mNZifWI+tGhsq5Abaucf9iP7JTw==}
+  '@bouncer/client@0.4.0':
+    resolution: {integrity: sha512-FzYylfE+vOSdLiTY0dsyC8F5kvVg5yLYjEXdXFOr6LudPiaOeK5crdJ83+CMj+eMvG9s6L3egdNA0J0HvIPtPA==}
 
   '@cloudflare/kv-asset-handler@0.5.1':
     resolution: {integrity: sha512-48OysfSW3MkQY1XjkhkpPkgrEkOvgfoyHzA2eyX5wpzFpijC02uWigv3hkNdJdT3C7ybW/U17yYHXeR68pLeww==}
@@ -1568,7 +1568,7 @@ packages:
 
 snapshots:
 
-  '@bouncer/client@0.2.0':
+  '@bouncer/client@0.4.0':
     dependencies:
       '@noble/post-quantum': 0.7.1
 

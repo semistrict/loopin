@@ -12,7 +12,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@bouncer/client": "^0.2.0",
+    "@bouncer/client": "^0.4.0",
     "@loopin/protocol": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "zod": "^4.6.7"
