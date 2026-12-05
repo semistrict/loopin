@@ -1,4 +1,12 @@
+import {
+  AGENT_OPTIONS,
+  DEFAULT_AGENT_TARGET,
+  buildAgentInstructions,
+  isAgentTarget,
+  type AgentTarget,
+} from "./agent-instructions";
 import type { BackgroundStateSnapshot, PopupToBackgroundRequest } from "./background";
+import { readPreferredAgent, savePreferredAgent } from "./storage";
 
 interface BgResponse<T> {
   ok: boolean;
@@ -45,8 +53,8 @@ const sharedListTitle = el<HTMLSpanElement>("shared-list-title");
 const sharedTabsList = el<HTMLUListElement>("shared-tabs-list");
 const stopAllBtn = el<HTMLButtonElement>("stop-all-btn");
 
-const mcpUrlEl = el<HTMLSpanElement>("mcp-url");
-const copyMcpBtn = el<HTMLButtonElement>("copy-mcp-btn");
+const agentSelect = el<HTMLSelectElement>("agent-select");
+const copyInstructionsBtn = el<HTMLButtonElement>("copy-instructions-btn");
 const connLabel = el<HTMLSpanElement>("conn-label");
 const logoutBtn = el<HTMLButtonElement>("logout-btn");
 
@@ -54,6 +62,21 @@ let currentState: BackgroundStateSnapshot | null = null;
 let currentActiveTab: chrome.tabs.Tab | null = null;
 let pollRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let autoRegrantAttempted = false;
+let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+for (const option of AGENT_OPTIONS) {
+  const optEl = document.createElement("option");
+  optEl.value = option.id;
+  optEl.textContent = option.label;
+  agentSelect.append(optEl);
+}
+agentSelect.value = DEFAULT_AGENT_TARGET;
+
+void readPreferredAgent().then((saved) => {
+  if (isAgentTarget(saved)) {
+    agentSelect.value = saved;
+  }
+});
 
 function showError(message: string | null): void {
   if (!message) {
@@ -188,7 +211,6 @@ function renderState(state: BackgroundStateSnapshot): void {
   viewSignedOut.classList.add("hidden");
   viewSignedIn.classList.remove("hidden");
 
-  mcpUrlEl.textContent = state.mcpUrl;
   connLabel.textContent =
     state.wsStatus === "connected"
       ? `Connected · ${state.browserName}`
@@ -367,13 +389,25 @@ stopAllBtn.addEventListener("click", () => {
   })();
 });
 
-copyMcpBtn.addEventListener("click", () => {
+agentSelect.addEventListener("change", () => {
+  if (isAgentTarget(agentSelect.value)) {
+    void savePreferredAgent(agentSelect.value);
+  }
+});
+
+copyInstructionsBtn.addEventListener("click", () => {
   if (!currentState?.mcpUrl) return;
-  void navigator.clipboard.writeText(currentState.mcpUrl);
-  copyMcpBtn.textContent = "Copied";
-  setTimeout(() => {
-    copyMcpBtn.textContent = "Copy URL";
-  }, 1_200);
+  const target: AgentTarget = isAgentTarget(agentSelect.value)
+    ? agentSelect.value
+    : DEFAULT_AGENT_TARGET;
+  const instructions = buildAgentInstructions(target, currentState.mcpUrl);
+  void navigator.clipboard.writeText(instructions);
+  copyInstructionsBtn.textContent = "Copied instructions";
+  if (copyResetTimer) clearTimeout(copyResetTimer);
+  copyResetTimer = setTimeout(() => {
+    copyInstructionsBtn.textContent = "Copy agent instructions";
+    copyResetTimer = null;
+  }, 1_500);
 });
 
 void refreshAll();

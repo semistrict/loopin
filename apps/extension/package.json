@@ -7,6 +7,8 @@
     "dev": "vite build --config vite.page-runtime.config.ts && vite build --watch",
     "build": "vite build && vite build --config vite.page-runtime.config.ts",
     "pack:crx": "pnpm build && node scripts/pack-crx.mjs",
+    "cws": "node scripts/cws.mjs",
+    "deploy": "pnpm pack:crx && node scripts/cws.mjs release",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },

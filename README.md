@@ -45,7 +45,17 @@ pnpm test
 
 3. Load `apps/extension/dist` as an unpacked extension at `chrome://extensions`.
 4. Open the loopin popup on any webpage, click **Sign in**, then click **Share this tab**.
-5. Point your MCP client at `http://127.0.0.1:8787/mcp` (or your deployed custom domain `/mcp`).
+5. Pick your target agent (defaults to CLI / `npx mcporter`) and click **Copy agent instructions**.
+
+### Deploying Everything
+
+Redeploy both the Cloudflare Worker backend and the Chrome Web Store extension in one command (uses keyless `gcloud` service-account impersonation configured in gitignored `apps/extension/.env.cws`):
+
+```bash
+pnpm redeploy            # or: pnpm run deploy
+pnpm run deploy:backend  # Cloudflare Worker only
+pnpm run deploy:extension # Build dist + .zip/.crx + upload & submit to CWS
+```
 
 ## Playwright-MCP-Compatible Tools
 

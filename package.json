@@ -12,6 +12,10 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
+    "deploy:backend": "pnpm --filter @loopin/backend run deploy",
+    "deploy:extension": "pnpm --filter @loopin/extension run deploy",
+    "deploy": "pnpm run deploy:backend && pnpm run deploy:extension",
+    "redeploy": "pnpm run deploy",
     "cf-typegen": "pnpm --filter @loopin/backend cf-typegen"
   },
   "devDependencies": {

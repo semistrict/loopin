@@ -28,6 +28,7 @@ const STORAGE_KEYS = {
   pendingDeviceLogin: "loopin_pending_device_login",
   attachedTabs: "loopin_attached_tabs",
   legacyAttachedTab: "loopin_attached_tab",
+  preferredAgent: "loopin_preferred_agent",
 } as const;
 
 export function detectBrowserName(): string {
@@ -98,4 +99,14 @@ export async function saveAttachedTabs(tabs: LocalAttachedTab[]): Promise<void> 
     return;
   }
   await chrome.storage.local.set({ [STORAGE_KEYS.attachedTabs]: tabs });
+}
+
+export async function readPreferredAgent(): Promise<string | null> {
+  const raw = await chrome.storage.local.get([STORAGE_KEYS.preferredAgent]);
+  const value = raw[STORAGE_KEYS.preferredAgent];
+  return typeof value === "string" ? value : null;
+}
+
+export async function savePreferredAgent(agent: string): Promise<void> {
+  await chrome.storage.local.set({ [STORAGE_KEYS.preferredAgent]: agent });
 }
