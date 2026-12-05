@@ -10,7 +10,7 @@ import {
   pollDeviceTokenOnce,
   protectedResourceMetadataUrl,
 } from "./auth";
-import { renderLandingHtml } from "./landing";
+import { renderLandingHtml, renderPrivacyHtml } from "./landing";
 import { handleMcpRequest } from "./mcp";
 
 export { UserDO } from "./user-do";
@@ -124,6 +124,17 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
           headers: {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "public, max-age=60",
+          },
+        });
+      }
+
+      if (request.method === "GET" && pathname === "/privacy") {
+        const html = renderPrivacyHtml(env.BOUNCER_ORIGIN);
+        return new Response(html, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "public, max-age=300",
           },
         });
       }
