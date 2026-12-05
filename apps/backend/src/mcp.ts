@@ -97,8 +97,8 @@ function createLoopinMcpServer(
     version: "0.1.0",
   });
 
-  const runCommand = async (command: TabCommand): Promise<CallToolResult> => {
-    const record = await stub.executeCommand({ command });
+  const runCommand = async (command: TabCommand, tabKey?: string): Promise<CallToolResult> => {
+    const record = await stub.executeCommand({ tabKey, command });
     const status = record.result?.type === "snapshot" ? await stub.getStatus(userSub) : undefined;
     return formatCommandRecord(record, status);
   };
@@ -108,8 +108,12 @@ function createLoopinMcpServer(
     {
       title: "Page snapshot",
       description:
-        "Capture accessibility snapshot of the current shared tab, this is better than screenshot",
+        "Capture accessibility snapshot of a shared tab (defaults to the current shared tab), this is better than screenshot",
       inputSchema: {
+        tab: z
+          .union([z.string(), z.number()])
+          .optional()
+          .describe("Optional target tab ID, tabKey, or URL to snapshot and select"),
         onlyInteractive: z
           .boolean()
           .optional()
@@ -122,11 +126,14 @@ function createLoopinMcpServer(
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async (params) =>
-      runCommand({
-        type: "browser_snapshot",
-        onlyInteractive: params.onlyInteractive,
-        includePatterns: params.includePatterns,
-      }),
+      runCommand(
+        {
+          type: "browser_snapshot",
+          onlyInteractive: params.onlyInteractive,
+          includePatterns: params.includePatterns,
+        },
+        params.tab !== undefined ? String(params.tab) : undefined,
+      ),
   );
 
   server.registerTool(

@@ -16,21 +16,22 @@ describe("agent instructions", () => {
     expect(isAgentTarget("unknown")).toBe(false);
   });
 
-  it("generates accurate npx mcporter instructions for CLI target", () => {
-    const text = buildAgentInstructions("cli", mcpUrl);
-    expect(text).toContain(`npx mcporter auth ${mcpUrl}`);
-    expect(text).toContain(`npx mcporter list ${mcpUrl} --schema`);
-    expect(text).toContain(`npx mcporter call '${mcpUrl}.browser_tabs' action=list`);
-    expect(text).toContain(`npx mcporter call '${mcpUrl}.browser_snapshot'`);
-    expect(text).toContain("ACTIVE_TAB_REQUIRED");
+  it("produces a single npx mcporter snapshot command for the current tab", () => {
+    expect(buildAgentInstructions("cli", mcpUrl, 42)).toBe(
+      "npx mcporter call 'https://loopin.semistrict.com/mcp.browser_snapshot' tab=42",
+    );
+    expect(buildAgentInstructions("cli", mcpUrl)).toBe(
+      "npx mcporter call 'https://loopin.semistrict.com/mcp.browser_snapshot'",
+    );
   });
 
-  it("includes the MCP URL and loopin guidance for every agent target", () => {
+  it("produces a single line containing the MCP URL and tab ID for every agent target", () => {
     for (const option of AGENT_OPTIONS) {
-      const text = buildAgentInstructions(option.id, mcpUrl);
+      const text = buildAgentInstructions(option.id, mcpUrl, 99);
+      expect(text).not.toContain("\n");
       expect(text).toContain(mcpUrl);
-      expect(text).toContain("loopin");
       expect(text).toContain("browser_snapshot");
+      expect(text).toContain("tab=99");
     }
   });
 });

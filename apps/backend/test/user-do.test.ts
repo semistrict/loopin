@@ -464,6 +464,25 @@ describe("loopin MCP server & per-user UserDO", () => {
     };
     expect(snapJson.result.content[0]?.text).toContain("- Page Title: Hacker News");
 
+    // Passing `tab` directly to browser_snapshot targets and selects that specific page
+    const targetedRes = await handler.fetch!(
+      mcpPost(accessToken, {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "browser_snapshot",
+          arguments: { tab: "https://flamingo.semistrict.com/" },
+        },
+      }),
+      env,
+      ctx,
+    );
+    const targetedJson = (await targetedRes.json()) as {
+      result: { content: Array<{ type: string; text: string }> };
+    };
+    expect(targetedJson.result.content[0]?.text).toContain("- Page Title: Flamingo");
+
     chromeSock.close(1000, "done");
     braveSock.close(1000, "done");
   });

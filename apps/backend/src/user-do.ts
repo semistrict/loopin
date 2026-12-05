@@ -662,7 +662,7 @@ export class UserDO extends DurableObject<Env> {
 
   private selectTargetTab(tabKey?: string): AttachedTabRow | null {
     if (tabKey) {
-      return (
+      let matched =
         this.ctx.storage.sql
           .exec<AttachedTabRow>(
             `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
@@ -670,8 +670,40 @@ export class UserDO extends DurableObject<Env> {
              WHERE tab_key = ?`,
             tabKey,
           )
-          .toArray()[0] ?? null
-      );
+          .toArray()[0] ?? null;
+
+      if (!matched && /^\d+$/.test(tabKey)) {
+        matched =
+          this.ctx.storage.sql
+            .exec<AttachedTabRow>(
+              `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+               FROM attached_tabs
+               WHERE tab_id = ?
+               ORDER BY active_tab_granted DESC, updated_at DESC
+               LIMIT 1`,
+              Number(tabKey),
+            )
+            .toArray()[0] ?? null;
+      }
+
+      if (!matched) {
+        matched =
+          this.ctx.storage.sql
+            .exec<AttachedTabRow>(
+              `SELECT tab_key, tab_id, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at
+               FROM attached_tabs
+               WHERE url = ?
+               ORDER BY active_tab_granted DESC, updated_at DESC
+               LIMIT 1`,
+              tabKey,
+            )
+            .toArray()[0] ?? null;
+      }
+
+      if (matched) {
+        this.setCurrentTabKey(matched.tab_key);
+      }
+      return matched;
     }
 
     const currentKey = this.getCurrentTabKey();

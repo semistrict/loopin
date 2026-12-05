@@ -400,9 +400,11 @@ copyInstructionsBtn.addEventListener("click", () => {
   const target: AgentTarget = isAgentTarget(agentSelect.value)
     ? agentSelect.value
     : DEFAULT_AGENT_TARGET;
-  const instructions = buildAgentInstructions(target, currentState.mcpUrl);
+  const targetTabId =
+    currentActiveTab?.id && isScriptableUrl(currentActiveTab.url) ? currentActiveTab.id : null;
+  const instructions = buildAgentInstructions(target, currentState.mcpUrl, targetTabId);
   void navigator.clipboard.writeText(instructions);
-  copyInstructionsBtn.textContent = "Copied instructions";
+  copyInstructionsBtn.textContent = "Copied";
   if (copyResetTimer) clearTimeout(copyResetTimer);
   copyResetTimer = setTimeout(() => {
     copyInstructionsBtn.textContent = "Copy agent instructions";
