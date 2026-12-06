@@ -40,6 +40,7 @@ Browser Commands (all encrypted end-to-end; Cloudflare acts strictly as a dumb r
   loopin screenshot [--raw] [--out <file>] [--tab <id>]
   loopin wait [--time <sec>] [--text <str>] [--text-gone <str>] [--tab <id>]
   loopin eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>]
+  loopin done [<summary>] [--tab <id>]  Tell the user you have finished in this tab
 
 Global Options:
   --origin <url>                        Override relay origin (default: https://loopin.semistrict.com)
@@ -101,6 +102,10 @@ function printCommandOutcome(
     case "navigated":
       if (res.url) io.stdout(`Navigated to: ${res.url}`);
       io.stdout(res.note);
+      return 0;
+
+    case "done":
+      io.stdout(`Marked done on tab ${outcome.shareId}`);
       return 0;
   }
 }
@@ -573,6 +578,15 @@ export async function runCli(
             { type: "browser_evaluate", function: fn, ref, element },
             { tab: tabOpt },
           ),
+          { json: jsonOpt },
+          io,
+        );
+      }
+
+      case "done": {
+        const message = pos.join(" ").trim() || undefined;
+        return printCommandOutcome(
+          await client.executeCommand({ type: "browser_done", message }, { tab: tabOpt }),
           { json: jsonOpt },
           io,
         );

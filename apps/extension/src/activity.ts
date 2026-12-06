@@ -1,7 +1,12 @@
 import type { TabCommand } from "@loopin/protocol";
 import type { LocalAttachedTab } from "./storage";
 
-export type ActivityKind = "query" | "mutation";
+/**
+ * - "query": the agent only looked (snapshot, screenshot, hover, wait).
+ * - "mutation": it acted on the page (click, type, navigate, script…).
+ * - "done": it told the user it has finished; any later command supersedes it.
+ */
+export type ActivityKind = "query" | "mutation" | "done";
 
 export interface TabActivity {
   lastQueryAt?: number;
@@ -27,6 +32,7 @@ export type VisualActivityMode =
   | "active-query"
   | "recent-mutation"
   | "recent-query"
+  | "done"
   | "idle";
 
 export interface IconDotSpec {
@@ -43,7 +49,7 @@ export interface ToolbarVisualState {
   dot: IconDotSpec | null;
 }
 
-/** Keep recent query/mutation indicators visible in the toolbar and top pill for 3 minutes. */
+/** Keep recent activity (and "done") visible in the toolbar and top pill for 3 minutes. */
 export const RECENT_ACTIVITY_WINDOW_MS = 3 * 60 * 1000;
 
 export const BADGE_COLORS = {
@@ -52,6 +58,7 @@ export const BADGE_COLORS = {
   connecting: "#64748b",
   query: "#2563eb",
   mutation: "#7c3aed",
+  done: "#059669",
 } as const;
 
 function truncateLabel(value: string, maxLen = 28): string {
@@ -96,6 +103,8 @@ export function classifyCommand(command: TabCommand): { kind: ActivityKind; labe
         kind: "mutation",
         label: command.element ? `Evaluating "${truncateLabel(command.element, 20)}"` : "Running script",
       };
+    case "browser_done":
+      return { kind: "done", label: command.message ? truncateLabel(command.message, 40) : "Done" };
   }
 }
 
@@ -114,35 +123,120 @@ export function recordCommandActivity(
   };
 }
 
+/** Activity younger than this reads as "just now". */
+export const JUST_NOW_MS = 10_000;
+
 export function formatRelativeAge(ageMs: number): string {
-  const seconds = Math.max(0, Math.floor(ageMs / 1_000));
-  if (seconds < 10) return "just now";
+  if (ageMs < JUST_NOW_MS) return "just now";
+  const seconds = Math.floor(ageMs / 1_000);
   if (seconds < 60) return `${seconds}s ago`;
   const minutes = Math.floor(seconds / 60);
   return `${minutes}m ago`;
 }
 
+/**
+ * Plain-language wording and colors for each activity kind. "query"/"mutation" are internal
+ * terms; users see "viewed" (the agent only looked), "interacted" (it clicked, typed, navigated or
+ * ran a script) and "finished" (it said it is done).
+ */
+const ACTIVITY_STYLE = {
+  query: {
+    past: "Viewed",
+    phrase: "viewed",
+    working: "Agent viewing",
+    badge: "QRY",
+    badgeColor: BADGE_COLORS.query,
+    dot: "#3b82f6",
+    activeDot: { color: "#3b82f6", ringColor: "#bfdbfe" },
+  },
+  mutation: {
+    past: "Interacted",
+    phrase: "interacted with",
+    working: "Agent acting",
+    badge: "ACT",
+    badgeColor: BADGE_COLORS.mutation,
+    dot: "#8b5cf6",
+    activeDot: { color: "#a855f7", ringColor: "#e9d5ff" },
+  },
+  done: {
+    past: "Finished",
+    phrase: "finished with",
+    working: "Agent finishing",
+    badge: "DONE",
+    badgeColor: BADGE_COLORS.done,
+    dot: "#10b981",
+    activeDot: { color: "#10b981", ringColor: "#a7f3d0" },
+  },
+} as const satisfies Record<ActivityKind, unknown>;
+
+const RECENT_MODE = {
+  query: "recent-query",
+  mutation: "recent-mutation",
+  done: "done",
+} as const satisfies Record<ActivityKind, VisualActivityMode>;
+
+/** e.g. "Interacted 15s ago", "Viewed just now", "Finished 2m ago". */
+export function describeRecentActivity(kind: ActivityKind, ageMs: number): string {
+  return `${ACTIVITY_STYLE[kind].past} ${formatRelativeAge(ageMs)}`;
+}
+
+/**
+ * The tab's most telling recent activity: "done" while it is the latest command, otherwise a
+ * recent mutation outranks a recent query (acting on the page matters more than looking at it).
+ */
 export function getRecentActivityKind(
   activity: TabActivity | undefined,
   now: number,
   windowMs = RECENT_ACTIVITY_WINDOW_MS,
 ): { kind: ActivityKind; at: number } | null {
   if (!activity) return null;
-  const recentMutation =
-    activity.lastMutationAt !== undefined && now - activity.lastMutationAt < windowMs
-      ? activity.lastMutationAt
-      : null;
-  if (recentMutation !== null) {
-    return { kind: "mutation", at: recentMutation };
+  const isRecent = (at: number | undefined): at is number => at !== undefined && now - at < windowMs;
+  if (activity.lastCommandKind === "done" && isRecent(activity.lastCommandAt)) {
+    return { kind: "done", at: activity.lastCommandAt };
   }
-  const recentQuery =
-    activity.lastQueryAt !== undefined && now - activity.lastQueryAt < windowMs
-      ? activity.lastQueryAt
-      : null;
-  if (recentQuery !== null) {
-    return { kind: "query", at: recentQuery };
-  }
+  if (isRecent(activity.lastMutationAt)) return { kind: "mutation", at: activity.lastMutationAt };
+  if (isRecent(activity.lastQueryAt)) return { kind: "query", at: activity.lastQueryAt };
   return null;
+}
+
+const CONNECTING_STATE: ToolbarVisualState = {
+  mode: "connecting",
+  badgeText: "...",
+  badgeColor: BADGE_COLORS.connecting,
+  title: "loopin — Reconnecting to service…",
+  dot: null,
+};
+
+function pausedState(title: string): ToolbarVisualState {
+  return { mode: "paused", badgeText: "!", badgeColor: BADGE_COLORS.paused, title, dot: null };
+}
+
+/** A command still running; "done" is instantaneous and never shows as in flight. */
+function isWorking(inFlight: InFlightActivity | undefined): inFlight is InFlightActivity {
+  return inFlight !== undefined && inFlight.count > 0 && inFlight.kind !== "done";
+}
+
+function activeState(inFlight: InFlightActivity): ToolbarVisualState {
+  const style = ACTIVITY_STYLE[inFlight.kind];
+  return {
+    mode: inFlight.kind === "mutation" ? "active-mutation" : "active-query",
+    badgeText: style.badge,
+    badgeColor: style.badgeColor,
+    title: `loopin — ${style.working}: ${inFlight.label}`,
+    dot: { ...style.activeDot, pulse: true },
+  };
+}
+
+function recentState(kind: ActivityKind, ageMs: number, subject: string, detail?: string): ToolbarVisualState {
+  const style = ACTIVITY_STYLE[kind];
+  const suffix = detail ? ` · ${detail}` : "";
+  return {
+    mode: RECENT_MODE[kind],
+    badgeText: style.badge,
+    badgeColor: style.badgeColor,
+    title: `loopin — Agent ${style.phrase} ${subject} (${formatRelativeAge(ageMs)}${suffix})`,
+    dot: { color: style.dot, pulse: false },
+  };
 }
 
 export function getTabVisualState(
@@ -152,64 +246,14 @@ export function getTabVisualState(
   now: number,
 ): ToolbarVisualState {
   if (!tab.activeTabGranted) {
-    return {
-      mode: "paused",
-      badgeText: "!",
-      badgeColor: BADGE_COLORS.paused,
-      title: "loopin — Access paused after switching sites (click to resume)",
-      dot: null,
-    };
+    return pausedState("loopin — Access paused after switching sites (click to resume)");
   }
-
-  if (wsStatus !== "connected") {
-    return {
-      mode: "connecting",
-      badgeText: "...",
-      badgeColor: BADGE_COLORS.connecting,
-      title: "loopin — Reconnecting to service…",
-      dot: null,
-    };
-  }
-
-  if (inFlight && inFlight.count > 0) {
-    if (inFlight.kind === "mutation") {
-      return {
-        mode: "active-mutation",
-        badgeText: "ACT",
-        badgeColor: BADGE_COLORS.mutation,
-        title: `loopin — Agent acting: ${inFlight.label}`,
-        dot: { color: "#a855f7", ringColor: "#e9d5ff", pulse: true },
-      };
-    }
-    return {
-      mode: "active-query",
-      badgeText: "QRY",
-      badgeColor: BADGE_COLORS.query,
-      title: `loopin — Agent querying: ${inFlight.label}`,
-      dot: { color: "#3b82f6", ringColor: "#bfdbfe", pulse: true },
-    };
-  }
+  if (wsStatus !== "connected") return CONNECTING_STATE;
+  if (isWorking(inFlight)) return activeState(inFlight);
 
   const recent = getRecentActivityKind(tab.activity, now);
   if (recent) {
-    const ago = formatRelativeAge(now - recent.at);
-    const detail = tab.activity?.lastCommandLabel ? ` · ${tab.activity.lastCommandLabel}` : "";
-    if (recent.kind === "mutation") {
-      return {
-        mode: "recent-mutation",
-        badgeText: "MUT",
-        badgeColor: BADGE_COLORS.mutation,
-        title: `loopin — Agent mutated tab (${ago}${detail})`,
-        dot: { color: "#8b5cf6", pulse: false },
-      };
-    }
-    return {
-      mode: "recent-query",
-      badgeText: "QRY",
-      badgeColor: BADGE_COLORS.query,
-      title: `loopin — Agent queried tab (${ago}${detail})`,
-      dot: { color: "#3b82f6", pulse: false },
-    };
+    return recentState(recent.kind, now - recent.at, "this tab", tab.activity?.lastCommandLabel);
   }
 
   return {
@@ -221,6 +265,9 @@ export function getTabVisualState(
   };
 }
 
+/** Across tabs, the most urgent state wins: acting > looking > recently acted > looked > done. */
+const GLOBAL_PRIORITY: readonly ActivityKind[] = ["mutation", "query", "done"];
+
 export function getGlobalVisualState(
   tabs: LocalAttachedTab[],
   wsStatus: BadgeConnectionStatus,
@@ -228,84 +275,25 @@ export function getGlobalVisualState(
   now: number,
 ): ToolbarVisualState | null {
   if (tabs.length === 0) return null;
-
   if (tabs.some((t) => !t.activeTabGranted)) {
-    return {
-      mode: "paused",
-      badgeText: "!",
-      badgeColor: BADGE_COLORS.paused,
-      title: "loopin — A shared tab needs a click to resume access",
-      dot: null,
-    };
+    return pausedState("loopin — A shared tab needs a click to resume access");
+  }
+  if (wsStatus !== "connected") return CONNECTING_STATE;
+
+  const working = tabs.map((tab) => inFlightByTab.get(tab.tabId)).filter(isWorking);
+  for (const kind of GLOBAL_PRIORITY) {
+    const active = working.find((inFlight) => inFlight.kind === kind);
+    if (active) return activeState(active);
   }
 
-  if (wsStatus !== "connected") {
-    return {
-      mode: "connecting",
-      badgeText: "...",
-      badgeColor: BADGE_COLORS.connecting,
-      title: "loopin — Reconnecting to service…",
-      dot: null,
-    };
-  }
-
-  let activeMutation: InFlightActivity | undefined;
-  let activeQuery: InFlightActivity | undefined;
-  let latestMutationAt: number | null = null;
-  let latestQueryAt: number | null = null;
-
+  const latestAt = new Map<ActivityKind, number>();
   for (const tab of tabs) {
-    const inFlight = inFlightByTab.get(tab.tabId);
-    if (inFlight && inFlight.count > 0) {
-      if (inFlight.kind === "mutation") activeMutation = inFlight;
-      else activeQuery = inFlight;
-    }
     const recent = getRecentActivityKind(tab.activity, now);
-    if (recent?.kind === "mutation") {
-      latestMutationAt = Math.max(latestMutationAt ?? 0, recent.at);
-    } else if (recent?.kind === "query") {
-      latestQueryAt = Math.max(latestQueryAt ?? 0, recent.at);
-    }
+    if (recent) latestAt.set(recent.kind, Math.max(latestAt.get(recent.kind) ?? 0, recent.at));
   }
-
-  if (activeMutation) {
-    return {
-      mode: "active-mutation",
-      badgeText: "ACT",
-      badgeColor: BADGE_COLORS.mutation,
-      title: `loopin — Agent acting: ${activeMutation.label}`,
-      dot: { color: "#a855f7", ringColor: "#e9d5ff", pulse: true },
-    };
-  }
-
-  if (activeQuery) {
-    return {
-      mode: "active-query",
-      badgeText: "QRY",
-      badgeColor: BADGE_COLORS.query,
-      title: `loopin — Agent querying: ${activeQuery.label}`,
-      dot: { color: "#3b82f6", ringColor: "#bfdbfe", pulse: true },
-    };
-  }
-
-  if (latestMutationAt !== null) {
-    return {
-      mode: "recent-mutation",
-      badgeText: "MUT",
-      badgeColor: BADGE_COLORS.mutation,
-      title: `loopin — Agent mutated a shared tab (${formatRelativeAge(now - latestMutationAt)})`,
-      dot: { color: "#8b5cf6", pulse: false },
-    };
-  }
-
-  if (latestQueryAt !== null) {
-    return {
-      mode: "recent-query",
-      badgeText: "QRY",
-      badgeColor: BADGE_COLORS.query,
-      title: `loopin — Agent queried a shared tab (${formatRelativeAge(now - latestQueryAt)})`,
-      dot: { color: "#3b82f6", pulse: false },
-    };
+  for (const kind of GLOBAL_PRIORITY) {
+    const at = latestAt.get(kind);
+    if (at !== undefined) return recentState(kind, now - at, "a shared tab");
   }
 
   return {
@@ -330,7 +318,8 @@ export function nextActivityExpiryDelayMs(
 ): number | null {
   let earliestRemaining: number | null = null;
   for (const tab of tabs) {
-    for (const ts of [tab.activity?.lastMutationAt, tab.activity?.lastQueryAt]) {
+    const { lastMutationAt, lastQueryAt, lastCommandAt } = tab.activity ?? {};
+    for (const ts of [lastMutationAt, lastQueryAt, lastCommandAt]) {
       if (ts === undefined) continue;
       const remaining = ts + windowMs - now;
       if (remaining > 0 && (earliestRemaining === null || remaining < earliestRemaining)) {

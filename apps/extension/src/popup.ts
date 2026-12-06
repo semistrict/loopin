@@ -1,5 +1,5 @@
 import { formatTabShareId } from "@loopin/protocol";
-import { formatRelativeAge, getRecentActivityKind } from "./activity";
+import { describeRecentActivity, getRecentActivityKind } from "./activity";
 import { buildTabShareMessage, buildTabShareUrl } from "./agent-instructions";
 import type { BackgroundStateSnapshot, PopupToBackgroundRequest } from "./background";
 import type { LocalAttachedTab, PairedCliClient, TabDescriptor } from "./storage";
@@ -182,9 +182,8 @@ function statusSub(target: HTMLElement, host: string, entry: LocalAttachedTab | 
     const now = Date.now();
     const recent = getRecentActivityKind(entry.activity, now);
     if (recent) {
-      const ago = formatRelativeAge(now - recent.at);
-      status.className = recent.kind === "mutation" ? "status-mutation" : "status-query";
-      status.textContent = `${recent.kind === "mutation" ? "Mutated" : "Queried"} ${ago}`;
+      status.className = `status-${recent.kind}`;
+      status.textContent = describeRecentActivity(recent.kind, now - recent.at);
     } else {
       status.className = "status-live";
       status.textContent = "Live";

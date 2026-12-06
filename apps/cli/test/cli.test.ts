@@ -299,6 +299,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       expect(names).toContain("browser_click");
       expect(names).toContain("browser_evaluate");
       expect(names).toContain("browser_tabs");
+      expect(names).toContain("browser_done");
 
       const snap = await mcpClient.callTool({
         name: "browser_snapshot",

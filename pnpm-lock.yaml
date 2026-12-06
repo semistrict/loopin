@@ -17,6 +17,9 @@ importers:
       '@bouncer/client':
         specifier: ^0.8.0
         version: 0.8.0
+      '@loopin/mcp-tools':
+        specifier: workspace:*
+        version: link:../../packages/mcp-tools
       '@loopin/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -51,6 +54,9 @@ importers:
       '@bouncer/client':
         specifier: ^0.8.0
         version: 0.8.0
+      '@loopin/mcp-tools':
+        specifier: workspace:*
+        version: link:../../packages/mcp-tools
       '@loopin/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -107,6 +113,25 @@ importers:
       vite:
         specifier: ^8.4.1
         version: 8.4.1(@types/node@22.20.7)(esbuild@0.28.2)
+      vitest:
+        specifier: ^4.1.0
+        version: 4.1.12(@types/node@22.20.7)(vite@8.4.1(@types/node@22.20.7)(esbuild@0.28.2))
+
+  packages/mcp-tools:
+    dependencies:
+      '@loopin/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.32.2
+        version: 1.32.2(zod@4.6.7)
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
       vitest:
         specifier: ^4.1.0
         version: 4.1.12(@types/node@22.20.7)(vite@8.4.1(@types/node@22.20.7)(esbuild@0.28.2))

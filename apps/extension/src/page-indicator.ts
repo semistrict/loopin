@@ -1,4 +1,13 @@
-export type IndicatorKind = "query" | "mutation";
+import {
+  type ActivityKind,
+  type TabActivity,
+  describeRecentActivity,
+  getRecentActivityKind,
+  recordCommandActivity,
+  RECENT_ACTIVITY_WINDOW_MS,
+} from "./activity";
+
+export type IndicatorKind = ActivityKind;
 
 export interface PageIndicator {
   pointAt(
@@ -7,13 +16,14 @@ export interface PageIndicator {
       kind: IndicatorKind;
       label: string;
       ripple?: "single" | "double";
-      glideMs?: number;
       keepActive?: boolean;
     },
   ): Promise<void>;
   dragBetween(startEl: Element, endEl: Element, label: string): Promise<void>;
   showActivity(opts: { kind: IndicatorKind; label: string; keepActive?: boolean }): void;
   finishActivity(): void;
+  /** The agent says it has finished: a calm green check with its summary, then the cursor fades. */
+  markDone(label: string): void;
   syncRecent(state: { kind: IndicatorKind; at: number; label?: string }): void;
   setHidden(hidden: boolean): void;
   destroy(): void;
@@ -22,12 +32,29 @@ export interface PageIndicator {
 export const STOP_EVENT_NAME = "__loopin_user_stop__";
 
 const HOST_ATTR = "data-loopin-overlay";
-const RECENT_WINDOW_MS = 3 * 60 * 1000;
 const CURSOR_LINGER_MS = 10_000;
-const CURSOR_WIGGLE_MS = 4_500;
+/** How long the cursor keeps its energetic "working" wiggle after an action before calming to a sway. */
+const CURSOR_BUSY_MS = 1_400;
 const HIGHLIGHT_MS = 1_100;
 const GLOW_SETTLE_MS = 950;
 const AGE_REFRESH_MS = 15_000;
+
+const GLIDE_MIN_MS = 280;
+const GLIDE_MAX_MS = 680;
+const GLIDE_MS_PER_PX = 0.45;
+/** easeOutBack strength: ~2% overshoot past the target before settling, like a real hand. */
+const GLIDE_OVERSHOOT = 0.8;
+const MAX_TILT_DEG = 14;
+const TILT_DEG_PER_PX_PER_MS = 10;
+
+/**
+ * Cursor motion states:
+ * - "busy": the agent is working — an energetic wiggle.
+ * - "idle": visible but between actions — a gentle sway so it still feels alive.
+ * - "done": the agent has finished — one happy hop, then still.
+ * - "off": hidden, no animation.
+ */
+type CursorMotion = "busy" | "idle" | "done" | "off";
 
 const STYLES = `
 :host {
@@ -38,6 +65,9 @@ const STYLES = `
   --accent-mutation: #7c3aed;
   --glow-mutation: rgba(124, 58, 237, 0.28);
   --tint-mutation: rgba(124, 58, 237, 0.13);
+  --accent-done: #059669;
+  --glow-done: rgba(5, 150, 105, 0.26);
+  --tint-done: rgba(5, 150, 105, 0.12);
   --accent: var(--accent-query);
   --glow: var(--glow-query);
   --tint: var(--tint-query);
@@ -66,6 +96,12 @@ const STYLES = `
   --accent: var(--accent-mutation);
   --glow: var(--glow-mutation);
   --tint: var(--tint-mutation);
+}
+
+.root[data-kind="done"] {
+  --accent: var(--accent-done);
+  --glow: var(--glow-done);
+  --tint: var(--tint-done);
 }
 
 .edge-glow {
@@ -118,6 +154,11 @@ const STYLES = `
 .top-bar[data-bar-kind="mutation"] {
   --bar-accent: var(--accent-mutation);
   --bar-glow: var(--glow-mutation);
+}
+
+.top-bar[data-bar-kind="done"] {
+  --bar-accent: var(--accent-done);
+  --bar-glow: var(--glow-done);
 }
 
 .top-bar[data-visible="true"] {
@@ -223,13 +264,31 @@ const STYLES = `
   opacity: 1;
 }
 
+.pointer-tilt,
 .pointer-bob {
-  display: inline-block;
-  transform-origin: 3px 3px;
+  display: block;
+  transform-origin: 4px 3px;
 }
 
-.cursor-wrap[data-wiggling="true"] .pointer-bob {
-  animation: loopin-wiggle 680ms ease-in-out infinite;
+.pointer-tilt {
+  transition: transform 160ms ease-out;
+}
+
+.cursor-wrap[data-motion="idle"] .pointer-bob {
+  animation: loopin-sway 2.6s ease-in-out infinite;
+}
+
+.cursor-wrap[data-motion="busy"] .pointer-bob {
+  animation: loopin-busy 560ms ease-in-out infinite;
+}
+
+.cursor-wrap[data-motion="done"] .pointer-bob {
+  animation: loopin-hop 760ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
+}
+
+/* While gliding the lean (pointer-tilt) carries the motion; wiggling on top would look jittery. */
+.cursor-wrap[data-gliding="true"] .pointer-bob {
+  animation: none;
 }
 
 .cursor-wrap[data-clicking="true"] .pointer-svg {
@@ -294,7 +353,7 @@ const STYLES = `
   background: rgba(255, 255, 255, 0.92);
 }
 
-.cursor-wrap[data-wiggling="true"] .pill-dot {
+.cursor-wrap[data-motion="busy"] .pill-dot {
   animation: loopin-dot-pulse 900ms ease-in-out infinite;
 }
 
@@ -317,15 +376,43 @@ const STYLES = `
   animation: loopin-ripple 540ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
-@keyframes loopin-wiggle {
+/* Both loops start and end at rest so toggling them on/off never makes the pointer jump. */
+@keyframes loopin-sway {
   0%, 100% {
-    transform: rotate(-6deg) translate(0px, 0px);
+    transform: rotate(0deg) translate(0px, 0px);
   }
-  33% {
-    transform: rotate(7deg) translate(2px, -2px);
+  50% {
+    transform: rotate(-4deg) translate(0.5px, -1.5px);
   }
-  66% {
-    transform: rotate(-3deg) translate(-1.5px, 1.5px);
+}
+
+@keyframes loopin-hop {
+  0%, 100% {
+    transform: translate(0px, 0px) scale(1);
+  }
+  30% {
+    transform: translate(0px, -7px) scale(1.08);
+  }
+  55% {
+    transform: translate(0px, 0px) scale(0.96);
+  }
+  75% {
+    transform: translate(0px, -2.5px) scale(1.02);
+  }
+}
+
+@keyframes loopin-busy {
+  0%, 100% {
+    transform: rotate(0deg) translate(0px, 0px);
+  }
+  25% {
+    transform: rotate(-11deg) translate(-1.5px, 1px);
+  }
+  50% {
+    transform: rotate(2deg) translate(1px, -2.5px);
+  }
+  75% {
+    transform: rotate(10deg) translate(2.5px, 1px);
   }
 }
 
@@ -362,6 +449,7 @@ const STYLES = `
 
 @media (prefers-reduced-motion: reduce) {
   .cursor-wrap,
+  .pointer-tilt,
   .target-box,
   .edge-glow,
   .top-bar {
@@ -369,9 +457,9 @@ const STYLES = `
   }
   .edge-glow[data-visible="true"],
   .top-bar[data-active="true"] .bar-dot,
-  .cursor-wrap[data-wiggling="true"] .pointer-bob,
-  .cursor-wrap[data-wiggling="true"] .pill-dot {
-    animation: none;
+  .cursor-wrap .pointer-bob,
+  .cursor-wrap .pill-dot {
+    animation: none !important;
   }
 }
 `;
@@ -388,11 +476,20 @@ function prefersReducedMotion(): boolean {
   }
 }
 
-function formatAge(ageMs: number): string {
-  const sec = Math.max(0, Math.floor(ageMs / 1_000));
-  if (sec < 10) return "just now";
-  if (sec < 60) return `${sec}s ago`;
-  return `${Math.floor(sec / 60)}m ago`;
+/** Glide duration grows with distance so short hops are snappy and long sweeps stay readable. */
+export function cursorGlideDurationMs(distancePx: number): number {
+  return clamp(GLIDE_MIN_MS + distancePx * GLIDE_MS_PER_PX, GLIDE_MIN_MS, GLIDE_MAX_MS);
+}
+
+/**
+ * Progress along the glide path for linear time `raw` in [0, 1]: starts from rest, accelerates,
+ * overshoots the target slightly and settles back exactly on it at `raw = 1`.
+ */
+export function cursorGlideEase(raw: number): number {
+  const r = clamp(raw, 0, 1);
+  // Smoothstep eases in from rest; easeOutBack on top adds the small overshoot and settle.
+  const u = r * r * (3 - 2 * r) - 1;
+  return 1 + (GLIDE_OVERSHOOT + 1) * u ** 3 + GLIDE_OVERSHOOT * u ** 2;
 }
 
 function defaultIdlePosition(): { x: number; y: number } {
@@ -418,19 +515,18 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
   let barStatus: HTMLSpanElement | null = null;
   let targetBox: HTMLDivElement | null = null;
   let cursorWrap: HTMLDivElement | null = null;
+  let pointerTilt: HTMLDivElement | null = null;
   let pillText: HTMLSpanElement | null = null;
 
   let pos: { x: number; y: number } | null = null;
   let activeHold = false;
-  let activeLabel: string | null = null;
-  let activeKind: IndicatorKind = "query";
-  let lastMutationAt: number | null = null;
-  let lastQueryAt: number | null = null;
-  let lastActionLabel: string | null = null;
+  let recent: TabActivity = {};
+  let motion: CursorMotion = "off";
 
   let glideRaf: number | null = null;
+  let finishGlide: (() => void) | null = null;
   let fadeTimer: ReturnType<typeof setTimeout> | null = null;
-  let wiggleTimer: ReturnType<typeof setTimeout> | null = null;
+  let calmTimer: ReturnType<typeof setTimeout> | null = null;
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   let glowTimer: ReturnType<typeof setTimeout> | null = null;
   let barTimer: ReturnType<typeof setInterval> | null = null;
@@ -496,8 +592,11 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
     cursorWrap = document.createElement("div");
     cursorWrap.className = "cursor-wrap";
 
+    pointerTilt = document.createElement("div");
+    pointerTilt.className = "pointer-tilt";
     const pointerBob = document.createElement("div");
     pointerBob.className = "pointer-bob";
+    pointerTilt.appendChild(pointerBob);
 
     const svgNS = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(svgNS, "svg");
@@ -517,7 +616,7 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
     pillText.className = "pill-text";
     pill.append(dot, pillText);
 
-    cursorWrap.append(pointerBob, pill);
+    cursorWrap.append(pointerTilt, pill);
     root.append(edgeGlow, targetBox, cursorWrap, topBar);
     shadow.append(styleEl, root);
     document.documentElement.appendChild(host);
@@ -533,27 +632,36 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
     cursorWrap.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
   };
 
+  const setMotion = (next: CursorMotion) => {
+    motion = next;
+    if (cursorWrap) cursorWrap.dataset.motion = next;
+    renderStatus();
+  };
+
+  const setTilt = (deg: number) => {
+    if (pointerTilt) pointerTilt.style.transform = deg === 0 ? "" : `rotate(${deg.toFixed(1)}deg)`;
+  };
+
+  /** Stops any in-flight glide, settling its promise so the command awaiting it is never stranded. */
   const cancelGlide = () => {
     if (glideRaf !== null) {
       cancelAnimationFrame(glideRaf);
       glideRaf = null;
     }
+    const finish = finishGlide;
+    finishGlide = null;
+    finish?.();
   };
 
-  const glideTo = (targetX: number, targetY: number, durationMs: number): Promise<void> => {
+  const glideTo = (targetX: number, targetY: number): Promise<void> => {
     cancelGlide();
-    const start = pos;
+    const start = pos ?? defaultIdlePosition();
     pos = { x: targetX, y: targetY };
-
-    if (!start || durationMs <= 0 || prefersReducedMotion()) {
-      applyCursorPosition(targetX, targetY);
-      return Promise.resolve();
-    }
 
     const dx = targetX - start.x;
     const dy = targetY - start.y;
     const dist = Math.hypot(dx, dy);
-    if (dist < 4) {
+    if (dist < 4 || prefersReducedMotion()) {
       applyCursorPosition(targetX, targetY);
       return Promise.resolve();
     }
@@ -562,79 +670,87 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
     const arcOffset = clamp(dist * 0.12, 8, 42) * (dx >= 0 ? -1 : 1);
     const ctrlX = (start.x + targetX) / 2 - (dy / dist) * arcOffset;
     const ctrlY = (start.y + targetY) / 2 + (dx / dist) * arcOffset;
+    const durationMs = cursorGlideDurationMs(dist);
+
+    applyCursorPosition(start.x, start.y);
+    if (cursorWrap) cursorWrap.dataset.gliding = "true";
 
     return new Promise((resolve) => {
+      finishGlide = () => {
+        if (cursorWrap) cursorWrap.dataset.gliding = "false";
+        setTilt(0);
+        resolve();
+      };
       const t0 = performance.now();
+      let prev = { x: start.x, at: t0 };
+      let tilt = 0;
       const step = (now: number) => {
         const raw = Math.min(1, (now - t0) / durationMs);
-        const t = 1 - (1 - raw) ** 3;
+        const t = cursorGlideEase(raw);
         const u = 1 - t;
         const x = u * u * start.x + 2 * u * t * ctrlX + t * t * targetX;
         const y = u * u * start.y + 2 * u * t * ctrlY + t * t * targetY;
         applyCursorPosition(x, y);
+
+        // Lean into horizontal travel, smoothed so the pointer swings rather than snaps.
+        const vx = (x - prev.x) / Math.max(1, now - prev.at);
+        tilt += (clamp(vx * TILT_DEG_PER_PX_PER_MS, -MAX_TILT_DEG, MAX_TILT_DEG) - tilt) * 0.3;
+        setTilt(tilt);
+        prev = { x, at: now };
+
         if (raw < 1) {
           glideRaf = requestAnimationFrame(step);
         } else {
           glideRaf = null;
-          resolve();
+          const finish = finishGlide;
+          finishGlide = null;
+          finish?.();
         }
       };
       glideRaf = requestAnimationFrame(step);
     });
   };
 
-  const updateTopBar = () => {
+  /**
+   * What the pill and the top bar say, worked out in one place so they never disagree, and kept in
+   * step with the cursor's motion: while busy they name the action in progress ("Clicking
+   * \"Save\""); afterwards they summarize it ("Interacted just now") so a finished action never
+   * reads as still happening; once the agent marks itself done they show its summary.
+   */
+  const currentStatus = (now: number): { kind: ActivityKind; text: string } | null => {
+    if (motion === "busy" && recent.lastCommandKind && recent.lastCommandLabel) {
+      return { kind: recent.lastCommandKind, text: recent.lastCommandLabel };
+    }
+    const latest = getRecentActivityKind(recent, now, RECENT_ACTIVITY_WINDOW_MS);
+    if (!latest) return null;
+    if (latest.kind === "done") {
+      return { kind: "done", text: `✓ ${recent.lastCommandLabel || "Done"}` };
+    }
+    return { kind: latest.kind, text: describeRecentActivity(latest.kind, now - latest.at) };
+  };
+
+  const renderStatus = () => {
     if (!topBar || !barStatus) return;
-    const now = Date.now();
-
-    if (activeHold && activeLabel) {
-      topBar.dataset.barKind = activeKind;
-      topBar.dataset.active = "true";
-      topBar.dataset.visible = "true";
-      barStatus.textContent = activeLabel;
+    const status = currentStatus(Date.now());
+    if (!status) {
+      topBar.dataset.active = "false";
+      topBar.dataset.visible = "false";
+      if (barTimer !== null) {
+        clearInterval(barTimer);
+        barTimer = null;
+      }
       return;
     }
-
-    const hasRecentMutation =
-      lastMutationAt !== null && now - lastMutationAt < RECENT_WINDOW_MS;
-    const hasRecentQuery =
-      lastQueryAt !== null && now - lastQueryAt < RECENT_WINDOW_MS;
-
-    if (hasRecentMutation && lastMutationAt !== null) {
-      topBar.dataset.barKind = "mutation";
-      topBar.dataset.active = now - lastMutationAt < 3_000 ? "true" : "false";
-      topBar.dataset.visible = "true";
-      const age = formatAge(now - lastMutationAt);
-      barStatus.textContent =
-        age === "just now" && lastActionLabel
-          ? lastActionLabel
-          : `Mutated ${age}`;
-      return;
-    }
-
-    if (hasRecentQuery && lastQueryAt !== null) {
-      topBar.dataset.barKind = "query";
-      topBar.dataset.active = now - lastQueryAt < 3_000 ? "true" : "false";
-      topBar.dataset.visible = "true";
-      const age = formatAge(now - lastQueryAt);
-      barStatus.textContent =
-        age === "just now" && lastActionLabel
-          ? lastActionLabel
-          : `Queried ${age}`;
-      return;
-    }
-
-    topBar.dataset.active = "false";
-    topBar.dataset.visible = "false";
-    if (barTimer !== null) {
-      clearInterval(barTimer);
-      barTimer = null;
-    }
+    if (pillText) pillText.textContent = status.text;
+    topBar.dataset.barKind = status.kind;
+    topBar.dataset.active = motion === "busy" ? "true" : "false";
+    topBar.dataset.visible = "true";
+    barStatus.textContent = status.text;
   };
 
   const ensureBarTicker = () => {
     if (barTimer !== null) return;
-    barTimer = setInterval(updateTopBar, AGE_REFRESH_MS);
+    barTimer = setInterval(renderStatus, AGE_REFRESH_MS);
   };
 
   const clearActionTimers = () => {
@@ -642,9 +758,9 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
       clearTimeout(fadeTimer);
       fadeTimer = null;
     }
-    if (wiggleTimer !== null) {
-      clearTimeout(wiggleTimer);
-      wiggleTimer = null;
+    if (calmTimer !== null) {
+      clearTimeout(calmTimer);
+      calmTimer = null;
     }
     if (glowTimer !== null) {
       clearTimeout(glowTimer);
@@ -652,6 +768,17 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
     }
   };
 
+  const scheduleFade = () => {
+    fadeTimer = setTimeout(() => {
+      fadeTimer = null;
+      if (cursorWrap && !activeHold) {
+        cursorWrap.dataset.visible = "false";
+        setMotion("off");
+      }
+    }, CURSOR_LINGER_MS);
+  };
+
+  /** After an action completes: drop the edge glow, calm the wiggle to a sway, then fade out. */
   const scheduleSettle = () => {
     clearActionTimers();
     if (activeHold) return;
@@ -659,42 +786,30 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
       glowTimer = null;
       if (edgeGlow && !activeHold) edgeGlow.dataset.visible = "false";
     }, GLOW_SETTLE_MS);
-    wiggleTimer = setTimeout(() => {
-      wiggleTimer = null;
-      if (cursorWrap && !activeHold) cursorWrap.dataset.wiggling = "false";
-    }, CURSOR_WIGGLE_MS);
-    fadeTimer = setTimeout(() => {
-      fadeTimer = null;
-      if (cursorWrap && !activeHold) cursorWrap.dataset.visible = "false";
-    }, CURSOR_LINGER_MS);
+    calmTimer = setTimeout(() => {
+      calmTimer = null;
+      if (!activeHold) setMotion("idle");
+    }, CURSOR_BUSY_MS);
+    scheduleFade();
   };
 
-  const recordTimestamp = (kind: IndicatorKind, label: string, at = Date.now()) => {
-    if (kind === "mutation") lastMutationAt = at;
-    else lastQueryAt = at;
-    lastActionLabel = label;
+  /** Records the activity and shows the cursor where it is (or enters at the default spot). */
+  const showCursor = (kind: IndicatorKind, label: string) => {
+    if (!root || !cursorWrap) return;
+    clearActionTimers();
+    recent = recordCommandActivity(recent, kind, label, Date.now());
     ensureBarTicker();
+    root.dataset.kind = kind;
+    cursorWrap.dataset.visible = "true";
   };
 
+  /** Shows the cursor in its busy state. Callers settle it (unless held) once the action is done. */
   const activateCursorVisual = (kind: IndicatorKind, label: string, keepActive: boolean) => {
-    if (!root || !cursorWrap || !edgeGlow || !pillText) return;
-    activeKind = kind;
+    if (!edgeGlow) return;
     activeHold = keepActive;
-    activeLabel = keepActive ? label : null;
-    recordTimestamp(kind, label);
-
-    root.dataset.kind = kind;
-    pillText.textContent = label;
-    cursorWrap.dataset.visible = "true";
-    cursorWrap.dataset.wiggling = "true";
+    showCursor(kind, label);
     edgeGlow.dataset.visible = "true";
-    updateTopBar();
-
-    if (keepActive) {
-      clearActionTimers();
-    } else {
-      scheduleSettle();
-    }
+    setMotion("busy");
   };
 
   const highlightRect = (rect: DOMRect) => {
@@ -740,13 +855,14 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
       }
       activateCursorVisual(opts.kind, opts.label, opts.keepActive ?? false);
       highlightRect(center.rect);
-      await glideTo(center.x, center.y, opts.glideMs ?? 175);
+      await glideTo(center.x, center.y);
       if (opts.ripple === "single") {
         spawnRipple(center.x, center.y);
       } else if (opts.ripple === "double") {
         spawnRipple(center.x, center.y);
         setTimeout(() => spawnRipple(center.x, center.y), 140);
       }
+      scheduleSettle();
     },
 
     async dragBetween(startEl, endEl, label) {
@@ -755,12 +871,12 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
       if (start) {
         activateCursorVisual("mutation", label, true);
         highlightRect(start.rect);
-        await glideTo(start.x, start.y, 160);
+        await glideTo(start.x, start.y);
       }
       const end = elementCenter(endEl);
       if (end) {
         highlightRect(end.rect);
-        await glideTo(end.x, end.y, 210);
+        await glideTo(end.x, end.y);
         spawnRipple(end.x, end.y);
       }
       api.finishActivity();
@@ -772,26 +888,40 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
       activateCursorVisual(opts.kind, opts.label, opts.keepActive ?? false);
       applyCursorPosition(target.x, target.y);
       pos = target;
+      scheduleSettle();
     },
 
     finishActivity() {
+      // A held action (slow typing, waiting, a script) is already over: calm down right away.
+      const wasHeld = activeHold;
       activeHold = false;
-      activeLabel = null;
-      updateTopBar();
       scheduleSettle();
+      if (wasHeld && motion === "busy") setMotion("idle");
+      else renderStatus();
+    },
+
+    markDone(label) {
+      if (!ensureMounted() || !edgeGlow) return;
+      activeHold = false;
+      showCursor("done", label);
+      const at = pos ?? defaultIdlePosition();
+      applyCursorPosition(at.x, at.y);
+      pos = at;
+      edgeGlow.dataset.visible = "false";
+      setMotion("done");
+      spawnRipple(at.x, at.y);
+      scheduleFade();
     },
 
     syncRecent(state) {
       if (!ensureMounted()) return;
-      if (Date.now() - state.at >= RECENT_WINDOW_MS) return;
-      if (state.kind === "mutation") {
-        lastMutationAt = Math.max(lastMutationAt ?? 0, state.at);
-      } else {
-        lastQueryAt = Math.max(lastQueryAt ?? 0, state.at);
+      if (Date.now() - state.at >= RECENT_ACTIVITY_WINDOW_MS) return;
+      // Restores what the agent last did after the page reloads; never rewinds newer activity.
+      if (state.at > (recent.lastCommandAt ?? 0)) {
+        recent = recordCommandActivity(recent, state.kind, state.label ?? "", state.at);
       }
-      if (state.label) lastActionLabel = state.label;
       ensureBarTicker();
-      updateTopBar();
+      renderStatus();
     },
 
     setHidden(hidden) {
@@ -811,7 +941,6 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
         barTimer = null;
       }
       activeHold = false;
-      activeLabel = null;
       if (host) {
         host.remove();
         host = null;
@@ -822,6 +951,7 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
       barStatus = null;
       targetBox = null;
       cursorWrap = null;
+      pointerTilt = null;
       pillText = null;
     },
   };

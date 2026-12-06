@@ -418,10 +418,10 @@ describe("popup", () => {
       "activity",
     );
 
-    expect(await page.locator("#current-sub").textContent()).toMatch(/^Mutated \d+s ago · app\.acme\.dev$/);
+    expect(await page.locator("#current-sub").textContent()).toMatch(/^Interacted \d+s ago · app\.acme\.dev$/);
     expect(await page.locator("#current-sub .status-mutation").count()).toBe(1);
     expect(await page.locator("#others-list .row-sub").first().textContent()).toBe(
-      "Queried just now · dashboard.stripe.com",
+      "Viewed just now · dashboard.stripe.com",
     );
     expect(await page.locator("#others-list .status-query").count()).toBe(1);
     await page.close();

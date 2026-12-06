@@ -144,4 +144,58 @@ describe("page runtime & on-page visual indicator", () => {
 
     await page.close();
   });
+
+  it("stops describing a finished wait as in progress, and shows the agent's done summary", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.setContent(`<!doctype html><html><body><p id="out">Loading</p></body></html>`);
+    await page.evaluate(() => {
+      const orig = Element.prototype.attachShadow;
+      Element.prototype.attachShadow = function (init: ShadowRootInit) {
+        const sr = orig.call(this, init);
+        (window as unknown as { __overlayRoot: ShadowRoot }).__overlayRoot = sr;
+        return sr;
+      };
+      setTimeout(() => {
+        document.getElementById("out")!.textContent = "Ready";
+      }, 300);
+    });
+    await page.addScriptTag({ content: runtimeJs });
+
+    const overlayText = () =>
+      page.evaluate(() => {
+        const sr = (window as unknown as { __overlayRoot: ShadowRoot }).__overlayRoot;
+        return {
+          bar: sr.querySelector(".bar-status")?.textContent,
+          pill: sr.querySelector(".pill-text")?.textContent,
+          motion: sr.querySelector<HTMLElement>(".cursor-wrap")?.dataset.motion,
+        };
+      });
+
+    const waiting = page.evaluate(() => window.__loopin!.waitFor(null, "Ready", null));
+    await page.waitForTimeout(100);
+    expect(await overlayText()).toEqual({
+      bar: 'Waiting for "Ready"',
+      pill: 'Waiting for "Ready"',
+      motion: "busy",
+    });
+
+    expect(await waiting).toEqual({ ok: true });
+    expect(await overlayText()).toEqual({ bar: "Viewed just now", pill: "Viewed just now", motion: "idle" });
+
+    // When the agent says it is finished, the overlay shows its summary in green and stops working.
+    expect(await page.evaluate(() => window.__loopin!.done("Ready to review"))).toEqual({ ok: true });
+    expect(await overlayText()).toEqual({ bar: "✓ Ready to review", pill: "✓ Ready to review", motion: "done" });
+    expect(
+      await page.evaluate(() => {
+        const sr = (window as unknown as { __overlayRoot: ShadowRoot }).__overlayRoot;
+        return {
+          kind: sr.querySelector<HTMLElement>(".root")?.dataset.kind,
+          barKind: sr.querySelector<HTMLElement>(".top-bar")?.dataset.barKind,
+          barActive: sr.querySelector<HTMLElement>(".top-bar")?.dataset.active,
+        };
+      }),
+    ).toEqual({ kind: "done", barKind: "done", barActive: "false" });
+
+    await page.close();
+  });
 });

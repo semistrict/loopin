@@ -18,6 +18,7 @@
   --warning-text: #b25f00;
   --query-text: #2563eb;
   --mutation-text: #7c3aed;
+  --done-text: #047857;
   --danger: #e5352b;
   --danger-surface: rgba(255, 59, 48, 0.1);
   --switch-off: #e3e3e8;
@@ -47,6 +48,7 @@
     --warning-text: #ffb340;
     --query-text: #60a5fa;
     --mutation-text: #a78bfa;
+    --done-text: #34d399;
     --danger: #ff6961;
     --danger-surface: rgba(255, 69, 58, 0.14);
     --switch-off: #3a3a3d;
@@ -369,6 +371,11 @@ button.row-text:hover .row-title {
 
 .status-mutation {
   color: var(--mutation-text);
+  font-weight: 500;
+}
+
+.status-done {
+  color: var(--done-text);
   font-weight: 500;
 }
 

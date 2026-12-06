@@ -3,6 +3,7 @@ import {
   BADGE_COLORS,
   RECENT_ACTIVITY_WINDOW_MS,
   classifyCommand,
+  describeRecentActivity,
   getGlobalVisualState,
   getTabVisualState,
   nextActivityExpiryDelayMs,
@@ -50,7 +51,7 @@ describe("activity classification and toolbar state", () => {
     expect(classifyCommand({ type: "browser_evaluate", function: "() => 1" }).kind).toBe("mutation");
   });
 
-  it("shows blue QRY for active/recent queries and violet ACT/MUT for active/recent mutations", () => {
+  it("shows blue QRY for active/recent queries and violet ACT for active/recent page interactions", () => {
     const idleTab = makeTab();
     expect(getTabVisualState(idleTab, "connected", undefined, BASE_TIME)).toMatchObject({
       mode: "idle",
@@ -104,19 +105,20 @@ describe("activity classification and toolbar state", () => {
       dot: null,
     });
 
-    // A follow-up snapshot after a mutation still shows violet MUT during the 3-minute window
+    // A follow-up snapshot after a mutation still shows violet ACT during the 3-minute window
     let activity = recordCommandActivity(undefined, "mutation", 'Clicking "Save"', BASE_TIME);
     activity = recordCommandActivity(activity, "query", "Reading page", BASE_TIME + 5_000);
-    const mutatedTab = makeTab({ activity });
-    expect(getTabVisualState(mutatedTab, "connected", undefined, BASE_TIME + 20_000)).toMatchObject({
+    const interactedTab = makeTab({ activity });
+    expect(getTabVisualState(interactedTab, "connected", undefined, BASE_TIME + 20_000)).toMatchObject({
       mode: "recent-mutation",
-      badgeText: "MUT",
+      badgeText: "ACT",
       badgeColor: BADGE_COLORS.mutation,
+      title: 'loopin — Agent interacted with this tab (20s ago · Reading page)',
       dot: { pulse: false },
     });
     // Once the mutation ages out, the newer query still shows blue QRY until it also expires
     expect(
-      getTabVisualState(mutatedTab, "connected", undefined, BASE_TIME + RECENT_ACTIVITY_WINDOW_MS + 1_000),
+      getTabVisualState(interactedTab, "connected", undefined, BASE_TIME + RECENT_ACTIVITY_WINDOW_MS + 1_000),
     ).toMatchObject({
       mode: "recent-query",
       badgeText: "QRY",
@@ -137,7 +139,7 @@ describe("activity classification and toolbar state", () => {
 
     expect(getGlobalVisualState([tab1, tab2], "connected", empty, BASE_TIME + 10_000)).toMatchObject({
       mode: "recent-mutation",
-      badgeText: "MUT",
+      badgeText: "ACT",
       badgeColor: BADGE_COLORS.mutation,
     });
 
@@ -153,5 +155,54 @@ describe("activity classification and toolbar state", () => {
     expect(nextActivityExpiryDelayMs([tab1, tab2], BASE_TIME + 10_000)).toBe(
       RECENT_ACTIVITY_WINDOW_MS - 10_000,
     );
+  });
+
+  it("describes recent activity in plain language rather than query/mutation jargon", () => {
+    expect(describeRecentActivity("mutation", 3_000)).toBe("Interacted just now");
+    expect(describeRecentActivity("mutation", 15_000)).toBe("Interacted 15s ago");
+    expect(describeRecentActivity("query", 125_000)).toBe("Viewed 2m ago");
+  });
+
+  it("shows a green DONE once the agent marks itself done, until its next command", () => {
+    let activity = recordCommandActivity(undefined, "mutation", 'Clicking "Generate"', BASE_TIME);
+    activity = recordCommandActivity(activity, "done", "Token created", BASE_TIME + 2_000);
+    const doneTab = makeTab({ activity });
+
+    expect(classifyCommand({ type: "browser_done" })).toEqual({ kind: "done", label: "Done" });
+    expect(classifyCommand({ type: "browser_done", message: "Token created" }).label).toBe("Token created");
+    expect(getTabVisualState(doneTab, "connected", undefined, BASE_TIME + 20_000)).toEqual({
+      mode: "done",
+      badgeText: "DONE",
+      badgeColor: BADGE_COLORS.done,
+      title: "loopin — Agent finished with this tab (18s ago · Token created)",
+      dot: { color: "#10b981", pulse: false },
+    });
+    expect(describeRecentActivity("done", 20_000)).toBe("Finished 20s ago");
+
+    // The instantaneous done command never shows as in-flight work.
+    const inFlightDone: InFlightActivity = { count: 1, kind: "done", label: "Done", startedAt: BASE_TIME };
+    expect(getTabVisualState(doneTab, "connected", inFlightDone, BASE_TIME + 2_000).mode).toBe("done");
+
+    // Any later command supersedes done; the earlier click still counts as recent interaction.
+    const resumed = makeTab({
+      activity: recordCommandActivity(activity, "query", "Reading page", BASE_TIME + 30_000),
+    });
+    expect(getTabVisualState(resumed, "connected", undefined, BASE_TIME + 31_000).mode).toBe("recent-mutation");
+
+    // Globally, a tab still being worked on outranks one that is done.
+    const empty = new Map<number, InFlightActivity>();
+    const queried = makeTab({
+      tabId: 2,
+      activity: recordCommandActivity(undefined, "query", "Reading page", BASE_TIME + 1_000),
+    });
+    expect(getGlobalVisualState([doneTab, queried], "connected", empty, BASE_TIME + 5_000)).toMatchObject({
+      mode: "recent-query",
+    });
+    expect(getGlobalVisualState([doneTab], "connected", empty, BASE_TIME + 5_000)).toMatchObject({
+      mode: "done",
+      badgeText: "DONE",
+      title: "loopin — Agent finished with a shared tab (just now)",
+    });
+    expect(nextActivityExpiryDelayMs([doneTab], BASE_TIME + 5_000)).toBe(RECENT_ACTIVITY_WINDOW_MS - 5_000);
   });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  DONE_MESSAGE_MAX_LENGTH,
   ExtensionToServerMessageSchema,
   TabCommandSchema,
   decodeBase32Int,
@@ -33,6 +34,18 @@ describe("@loopin/protocol", () => {
       type: "browser_navigate",
       url: "https://example.com/docs",
     });
+  });
+
+  it("accepts browser_done with an optional short summary", () => {
+    expect(TabCommandSchema.parse({ type: "browser_done" })).toEqual({ type: "browser_done" });
+    expect(TabCommandSchema.parse({ type: "browser_done", message: "Token created" })).toEqual({
+      type: "browser_done",
+      message: "Token created",
+    });
+    expect(
+      TabCommandSchema.safeParse({ type: "browser_done", message: "x".repeat(DONE_MESSAGE_MAX_LENGTH + 1) })
+        .success,
+    ).toBe(false);
   });
 
   it("rejects invalid commands and non-http navigate URLs", () => {

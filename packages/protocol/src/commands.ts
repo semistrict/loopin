@@ -1,51 +1,80 @@
 import { z } from "zod";
 
+// Field descriptions double as the MCP tool input docs (see @loopin/mcp-tools), so every
+// transport documents a command the same way.
+const elementField = (what = "element") =>
+  z
+    .string()
+    .min(1)
+    .describe(
+      `Human-readable ${what} description, shown to the user next to the cursor (e.g. "Generate token")`,
+    );
+const refField = (what = "target") =>
+  z.string().min(1).describe(`Exact ${what} element reference from the page snapshot`);
+
 export const BrowserSnapshotCommandSchema = z.object({
   type: z.literal("browser_snapshot"),
-  onlyInteractive: z.boolean().optional(),
-  includePatterns: z.array(z.string()).optional(),
+  onlyInteractive: z
+    .boolean()
+    .optional()
+    .describe("Only include interactive elements like buttons, links, inputs (default: false)"),
+  includePatterns: z
+    .array(z.string())
+    .optional()
+    .describe('Only include lines matching these patterns (e.g., ["button", "link", "textbox"])'),
 });
 
 export const BrowserClickCommandSchema = z.object({
   type: z.literal("browser_click"),
-  element: z.string().min(1),
-  ref: z.string().min(1),
-  doubleClick: z.boolean().optional(),
+  element: elementField(),
+  ref: refField(),
+  doubleClick: z
+    .boolean()
+    .optional()
+    .describe("Whether to perform a double click instead of a single click"),
 });
 
 export const BrowserHoverCommandSchema = z.object({
   type: z.literal("browser_hover"),
-  element: z.string().min(1),
-  ref: z.string().min(1),
+  element: elementField(),
+  ref: refField(),
 });
 
 export const BrowserDragCommandSchema = z.object({
   type: z.literal("browser_drag"),
-  startElement: z.string().min(1),
-  startRef: z.string().min(1),
-  endElement: z.string().min(1),
-  endRef: z.string().min(1),
+  startElement: elementField("source element"),
+  startRef: refField("source"),
+  endElement: elementField("target element"),
+  endRef: refField("target"),
 });
 
 export const BrowserSelectOptionCommandSchema = z.object({
   type: z.literal("browser_select_option"),
-  element: z.string().min(1),
-  ref: z.string().min(1),
-  values: z.array(z.string()),
+  element: elementField(),
+  ref: refField(),
+  values: z
+    .array(z.string())
+    .describe("Array of values to select in the dropdown. This can be a single value or multiple values."),
 });
 
 export const BrowserTypeCommandSchema = z.object({
   type: z.literal("browser_type"),
-  element: z.string().min(1),
-  ref: z.string().min(1),
-  text: z.string(),
-  submit: z.boolean().optional(),
-  slowly: z.boolean().optional(),
+  element: elementField(),
+  ref: refField(),
+  text: z.string().describe("Text to type into the element"),
+  submit: z.boolean().optional().describe("Whether to submit entered text (press Enter after)"),
+  slowly: z
+    .boolean()
+    .optional()
+    .describe("Whether to type one character at a time. Useful for triggering key handlers in the page."),
 });
 
 export const BrowserPressKeyCommandSchema = z.object({
   type: z.literal("browser_press_key"),
-  key: z.string().min(1),
+  key: z
+    .string()
+    .min(1)
+    .describe("Name of the key to press or a character to generate, such as `ArrowLeft` or `a`"),
 });
 
 export const BrowserNavigateCommandSchema = z.object({
@@ -56,7 +85,8 @@ export const BrowserNavigateCommandSchema = z.object({
     .refine((value) => {
       const parsed = new URL(value);
       return parsed.protocol === "https:" || parsed.protocol === "http:";
-    }, "Only http: and https: URLs are allowed"),
+    }, "Only http: and https: URLs are allowed")
+    .describe("The http(s) URL to navigate to"),
 });
 
 export const BrowserNavigateBackCommandSchema = z.object({
@@ -69,15 +99,18 @@ export const BrowserNavigateForwardCommandSchema = z.object({
 
 export const BrowserTakeScreenshotCommandSchema = z.object({
   type: z.literal("browser_take_screenshot"),
-  raw: z.boolean().optional(),
+  raw: z
+    .boolean()
+    .optional()
+    .describe("Whether to return without compression (PNG format). Default is false (JPEG)."),
 });
 
 export const BrowserWaitForCommandSchema = z
   .object({
     type: z.literal("browser_wait_for"),
-    time: z.number().min(0).max(30).optional(),
-    text: z.string().min(1).optional(),
-    textGone: z.string().min(1).optional(),
+    time: z.number().min(0).max(30).optional().describe("The time to wait in seconds"),
+    text: z.string().min(1).optional().describe("The text to wait for"),
+    textGone: z.string().min(1).optional().describe("The text to wait for to disappear"),
   })
   .refine((val) => val.time !== undefined || Boolean(val.text) || Boolean(val.textGone), {
     message: "Either time, text, or textGone must be provided",
@@ -85,9 +118,25 @@ export const BrowserWaitForCommandSchema = z
 
 export const BrowserEvaluateCommandSchema = z.object({
   type: z.literal("browser_evaluate"),
-  function: z.string().min(1),
-  element: z.string().optional(),
-  ref: z.string().optional(),
+  function: z
+    .string()
+    .min(1)
+    .describe("() => { /* code */ } or (element) => { /* code */ } when ref is provided"),
+  element: elementField().optional(),
+  ref: refField().optional(),
+});
+
+/** Max length of the summary shown to the user when the agent marks its work done. */
+export const DONE_MESSAGE_MAX_LENGTH = 80;
+
+export const BrowserDoneCommandSchema = z.object({
+  type: z.literal("browser_done"),
+  message: z
+    .string()
+    .min(1)
+    .max(DONE_MESSAGE_MAX_LENGTH)
+    .optional()
+    .describe('Optional short summary shown to the user, e.g. "Token created" or "Draft saved"'),
 });
 
 export const TabCommandSchema = z.discriminatedUnion("type", [
@@ -104,6 +153,7 @@ export const TabCommandSchema = z.discriminatedUnion("type", [
   BrowserTakeScreenshotCommandSchema,
   BrowserWaitForCommandSchema,
   BrowserEvaluateCommandSchema,
+  BrowserDoneCommandSchema,
 ]);
 
 export type TabCommand = z.infer<typeof TabCommandSchema>;
@@ -134,11 +184,16 @@ export const NavigatedResultSchema = z.object({
   note: z.string(),
 });
 
+export const DoneResultSchema = z.object({
+  type: z.literal("done"),
+});
+
 export const TabCommandResultSchema = z.discriminatedUnion("type", [
   SnapshotResultSchema,
   ScreenshotResultSchema,
   EvaluateResultSchema,
   NavigatedResultSchema,
+  DoneResultSchema,
 ]);
 
 export type TabCommandResult = z.infer<typeof TabCommandResultSchema>;

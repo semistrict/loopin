@@ -34,6 +34,7 @@ export interface LoopinPageRuntime {
     label?: string,
   ): Promise<RuntimeActionResult<{ ok: true; valueJson: string }>>;
   indicate(kind: IndicatorKind, label: string): RuntimeActionResult;
+  done(label: string): RuntimeActionResult;
   syncRecent(kind: IndicatorKind, at: number, label?: string): RuntimeActionResult;
   setOverlayHidden(hidden: boolean): RuntimeActionResult;
   destroyOverlay(): RuntimeActionResult;
@@ -121,7 +122,6 @@ function createRuntime(): LoopinPageRuntime {
         kind: "mutation",
         label: label || (doubleClick ? "Double-clicking" : "Clicking"),
         ripple: doubleClick ? "double" : "single",
-        glideMs: 170,
       });
       target.focus({ preventScroll: true });
       target.click();
@@ -139,7 +139,6 @@ function createRuntime(): LoopinPageRuntime {
       await indicator.pointAt(target, {
         kind: "query",
         label: label || "Hovering",
-        glideMs: 170,
       });
       const rect = target.getBoundingClientRect();
       const init: MouseEventInit = {
@@ -190,7 +189,6 @@ function createRuntime(): LoopinPageRuntime {
       await indicator.pointAt(target, {
         kind: "mutation",
         label: label || "Selecting option",
-        glideMs: 155,
       });
       const wanted = new Set(values);
       let matched = 0;
@@ -229,7 +227,6 @@ function createRuntime(): LoopinPageRuntime {
       await indicator.pointAt(target, {
         kind: "mutation",
         label: label || "Typing",
-        glideMs: 155,
         keepActive: slowly,
       });
       target.focus({ preventScroll: true });
@@ -295,7 +292,6 @@ function createRuntime(): LoopinPageRuntime {
         await indicator.pointAt(active, {
           kind: "mutation",
           label: `Pressing ${key}`,
-          glideMs: 120,
         });
       } else {
         indicator.showActivity({ kind: "mutation", label: `Pressing ${key}` });
@@ -398,7 +394,6 @@ function createRuntime(): LoopinPageRuntime {
         await indicator.pointAt(target, {
           kind: "mutation",
           label: label || "Running script",
-          glideMs: 110,
           keepActive: true,
         });
       } else {
@@ -441,6 +436,11 @@ function createRuntime(): LoopinPageRuntime {
 
     indicate(kind, label) {
       indicator.showActivity({ kind, label });
+      return { ok: true };
+    },
+
+    done(label) {
+      indicator.markDone(label);
       return { ok: true };
     },
 

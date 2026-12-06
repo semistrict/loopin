@@ -94,4 +94,5 @@ pnpm run deploy:extension # Build dist + .zip/.crx + upload & submit to CWS
 - `browser_take_screenshot` — Capture the visible viewport as an MCP image (`png` or `jpeg`)
 - `browser_wait_for` — Wait for time, text to appear, or text to disappear
 - `browser_evaluate` — Evaluate JavaScript on the page or a target `ref` using loopin's zero-`eval` JS-in-JS AST interpreter
+- `browser_done` — Tell the user you have finished in the tab: the page shows a green ✓ with your optional `message` (e.g. "Token created") and the toolbar badge reads `DONE`; any later command clears it
 - `browser_tabs` — Inspect extension connection status and shared tab state

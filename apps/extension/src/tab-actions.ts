@@ -581,6 +581,12 @@ export async function executeTabCommand(
           },
         };
       }
+
+      case "browser_done": {
+        const res = await callRuntime(tabId, "done", [label]);
+        if (!res.ok) return res;
+        return { ok: true, result: { type: "done" } };
+      }
     }
   } catch (err) {
     return {
