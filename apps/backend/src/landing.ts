@@ -181,7 +181,8 @@ export function renderLandingHtml(origin: string): string {
         <h1>Let your AI agent use your active browser tab.</h1>
         <p class="lead">
           Share one or more tabs—even across browsers—with your AI assistant. Nothing else is
-          visible, and access pauses automatically whenever a tab navigates.
+          visible, access pauses automatically when a tab switches origins, and optional
+          post-quantum end-to-end encryption keeps our relay completely blind.
         </p>
       </header>
 
@@ -199,9 +200,9 @@ export function renderLandingHtml(origin: string): string {
       <section class="card">
         <div class="step-title">
           <span class="step-num">2</span>
-          <span>Connect your AI assistant</span>
+          <span>Connect your AI assistant (Hosted MCP or E2EE CLI)</span>
         </div>
-        <p>Add loopin’s MCP address to your AI client and approve sign-in when prompted:</p>
+        <p><strong>Option A — Hosted MCP</strong> (zero-install OAuth 2.1):</p>
         <div class="code-row">
           <code id="mcp-url">${mcpUrl}</code>
           <button type="button" data-copy="mcp-url">Copy</button>
@@ -214,12 +215,40 @@ export function renderLandingHtml(origin: string): string {
           <summary>JSON configuration</summary>
           <pre><code>${jsonConfig}</code></pre>
         </details>
+      </section>
+
+      <section class="card">
+        <div class="step-title">
+          <span class="step-num" style="border-color:rgba(34,197,94,0.45);color:#4ade80;">PQ</span>
+          <span>Option B — Open-Source End-to-End Encrypted CLI</span>
+        </div>
         <p>
-          <strong>Prefer end-to-end encryption?</strong> Toggle <strong>Encrypted CLI only</strong>
-          and click <strong>Pair CLI</strong> in the extension popup, then use the open-source
-          <code>loopin</code> CLI (or <code>loopin mcp</code> local stdio bridge). Traffic is
-          encrypted with post-quantum <code>ML-KEM-1024 + P-384</code>, <code>ML-DSA-87</code>, and
-          <code>AES-256-GCM</code> so Cloudflare acts strictly as a blind relay.
+          Want <strong>loopin</strong>’s Cloudflare backend to act strictly as a
+          <strong>blind ciphertext proxy</strong> that cannot see URLs, titles, snapshots,
+          screenshots, or commands? Use the open-source <code>loopin</code> CLI (direct commands or
+          local stdio MCP bridge).
+        </p>
+        <p>
+          Every command and response is encrypted end-to-end with post-quantum
+          <code>ML-KEM-1024 + P-384</code>, <code>ML-DSA-87</code>, <code>HKDF-SHA-384</code>, and
+          <code>AES-256-GCM</code> after a one-time out-of-band pairing code.
+        </p>
+        <div class="code-row">
+          <code id="cli-login">loopin login</code>
+          <button type="button" data-copy="cli-login">Copy</button>
+        </div>
+        <div class="code-row">
+          <code id="cli-pair">loopin pair &lt;code-from-extension-popup&gt;</code>
+          <button type="button" data-copy="cli-pair">Copy</button>
+        </div>
+        <div class="code-row">
+          <code id="cli-mcp">claude mcp add loopin -- loopin mcp</code>
+          <button type="button" data-copy="cli-mcp">Copy</button>
+        </div>
+        <p>
+          Toggle <strong>Encrypted CLI only</strong> in the extension popup to block hosted
+          <code>/mcp</code> and keep all tab metadata off Cloudflare, or run commands directly with
+          <code>loopin tabs</code> and <code>loopin snapshot</code>.
         </p>
       </section>
 
@@ -229,14 +258,16 @@ export function renderLandingHtml(origin: string): string {
           <span>Share a tab</span>
         </div>
         <p>
-          Open any webpage, click the <strong>loopin</strong> icon in Chrome, and click
-          <strong>Share this tab</strong>. If the tab moves to a new page, click the
-          <strong>loopin</strong> icon once to resume sharing, or click
-          <strong>Stop sharing</strong> anytime.
+          Open any webpage, click the <strong>loopin</strong> icon in Chrome, and switch on
+          <strong>This tab</strong>. Same-origin navigations stay active automatically; if the tab
+          switches to another origin, click the <strong>loopin</strong> icon once to resume, or
+          click <strong>Stop</strong> anytime.
         </p>
       </section>
 
-      <p style="font-size:12px;color:var(--muted);text-align:center;">
+      <p style="font-size:12px;color:var(--muted);text-align:center;display:flex;justify-content:center;gap:14px;">
+        <a href="/skill.md" style="color:var(--muted);text-decoration:underline;">Agent Skill Guide</a>
+        <a href="https://github.com/semistrict/loopin" style="color:var(--muted);text-decoration:underline;">Open Source (GitHub)</a>
         <a href="/privacy" style="color:var(--muted);text-decoration:underline;">Privacy Policy</a>
       </p>
     </main>
