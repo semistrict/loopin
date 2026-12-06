@@ -98,6 +98,16 @@ export const ExtensionToServerMessageSchema = z.discriminatedUnion("type", [
 
 export type ExtensionToServerMessage = z.infer<typeof ExtensionToServerMessageSchema>;
 
+export const UpgradeRequiredMessageSchema = z.object({
+  type: z.literal("upgrade_required"),
+  minVersion: z.string().min(1),
+  currentVersion: z.string().min(1).optional(),
+  message: z.string().min(1),
+  upgradeUrl: z.string().url().optional(),
+});
+
+export type UpgradeRequiredMessage = z.infer<typeof UpgradeRequiredMessageSchema>;
+
 // Messages sent FROM UserDO TO Extension
 export const ServerToExtensionMessageSchema = z.discriminatedUnion("type", [
   z.object({
@@ -117,6 +127,7 @@ export const ServerToExtensionMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("relay:request"),
     envelope: EncryptedEnvelopeSchema,
   }),
+  UpgradeRequiredMessageSchema,
   z.object({
     type: z.literal("error"),
     message: z.string(),

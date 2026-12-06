@@ -181,10 +181,15 @@ export async function readStorageState(): Promise<ExtensionStorageState> {
     await chrome.storage.local.remove(STORAGE_KEYS.pendingPairing);
   }
 
-  // Drop old token-mode pendingDeviceLogin entries that lack `deviceCode`
+  // Drop pre-0.6.0 pendingDeviceLogin entries (either token-mode lacking `deviceCode`,
+  // or pre-0.3.0 entries lacking `deviceFingerprint`)
   let pendingDeviceLogin =
     (raw[STORAGE_KEYS.pendingDeviceLogin] as PendingDeviceLogin | undefined) ?? null;
-  if (pendingDeviceLogin && typeof pendingDeviceLogin.deviceCode !== "string") {
+  if (
+    pendingDeviceLogin &&
+    (typeof pendingDeviceLogin.deviceCode !== "string" ||
+      typeof pendingDeviceLogin.deviceFingerprint !== "string")
+  ) {
     pendingDeviceLogin = null;
     await chrome.storage.local.remove(STORAGE_KEYS.pendingDeviceLogin);
   }

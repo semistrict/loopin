@@ -85,6 +85,7 @@ function snapshot(overrides: Partial<BackgroundStateSnapshot>): BackgroundStateS
     activePairing: null,
     wsStatus: "connected",
     lastError: null,
+    upgradeRequired: null,
     ...overrides,
   };
 }
@@ -486,4 +487,33 @@ describe("popup", () => {
       .toEqual({ type: "dismiss_device_notices" });
     await noticePage.close();
   });
+
+  it.each(["light", "dark"] as const)(
+    "displays the upgrade-required banner and Chrome Web Store link (%s)",
+    async (scheme) => {
+      const page = await openPopup(
+        {
+          activeTab: ACTIVE_TAB,
+          state: snapshot({
+            wsStatus: "disconnected",
+            upgradeRequired: {
+              minVersion: "0.8.0",
+              message: "Your loopin Chrome extension (v0.7.0) is out of date. Update to v0.8.0 or newer in Chrome to continue.",
+              upgradeUrl: "https://chromewebstore.google.com/detail/bckkdkglbcghhkppcpdigcpgjccdggig",
+            },
+          }),
+        },
+        scheme,
+        "upgrade-required",
+      );
+
+      expect(await page.locator("#upgrade-banner").isVisible()).toBe(true);
+      expect(await page.locator("#upgrade-text").textContent()).toContain("v0.8.0");
+      expect(await page.locator("#upgrade-link").getAttribute("href")).toBe(
+        "https://chromewebstore.google.com/detail/bckkdkglbcghhkppcpdigcpgjccdggig",
+      );
+      expect(await page.locator("#conn-label").textContent()).toBe("Update required");
+      await page.close();
+    },
+  );
 });

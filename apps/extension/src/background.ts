@@ -1,6 +1,6 @@
 import {
+  EXTENSION_STORE_URL,
   EncryptedRpcRequestSchema,
-  ServerToExtensionMessageSchema,
   base64UrlDecode,
   buildBrowserDeviceKeys,
   extractCertifiedCliPeer,
@@ -62,6 +62,14 @@ import {
 } from "./storage";
 import { clearPageOverlay, executeTabCommand, syncPageRecentActivity } from "./tab-actions";
 import { applyToolbarIcon } from "./toolbar-icon";
+import {
+  buildWsUrl,
+  extractUpgradeFromClose,
+  parseServerFrame,
+  type UpgradeRequiredInfo,
+} from "./ws-protocol";
+
+export type { UpgradeRequiredInfo };
 
 export type WsConnectionStatus = "disconnected" | "connecting" | "connected";
 
@@ -95,6 +103,7 @@ export interface BackgroundStateSnapshot
   browserName: string;
   wsStatus: WsConnectionStatus;
   lastError: string | null;
+  upgradeRequired: UpgradeRequiredInfo | null;
   deviceCertified: boolean;
   browserFingerprint: string | null;
   activePairing: ActivePairingSnapshot | null;
@@ -114,6 +123,10 @@ const MAX_PAIRING_FAILURES = 5;
 const MAX_SEEN_ENVELOPES = 500;
 
 const BROWSER_NAME = detectBrowserName();
+const EXTENSION_VERSION =
+  typeof chrome !== "undefined" && typeof chrome.runtime?.getManifest === "function"
+    ? chrome.runtime.getManifest().version
+    : "0.0.0";
 
 /** Direct-to-Bouncer keyed device client (CORS *, zero host_permissions, signs device_cert). */
 const deviceBouncer = new BouncerDeviceClient({
@@ -135,6 +148,7 @@ function isRefusal(err: unknown): boolean {
 let ws: WebSocket | null = null;
 let wsStatus: WsConnectionStatus = "disconnected";
 let lastError: string | null = null;
+let upgradeRequired: UpgradeRequiredInfo | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempt = 0;
@@ -169,15 +183,7 @@ let pulsePhase = 0;
 let activityExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 
 function toWsUrl(session: ExtensionSession, browserId: string): string {
-  const url = new URL(`${BACKEND_URL}/ws`);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  if (isDeviceSession(session)) {
-    url.searchParams.set("access_token", session.accessToken);
-  } else {
-    url.searchParams.set("session_token", session.token);
-  }
-  url.searchParams.set("browser", browserId);
-  return url.toString();
+  return buildWsUrl(BACKEND_URL, session, browserId, EXTENSION_VERSION);
 }
 
 function sendWsMessage(message: ExtensionToServerMessage): boolean {
@@ -417,6 +423,9 @@ function scheduleReconnect(): void {
 }
 
 async function ensureWebSocketConnected(): Promise<void> {
+  if (upgradeRequired) {
+    return;
+  }
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
@@ -486,22 +495,34 @@ async function ensureWebSocketConnected(): Promise<void> {
 
   socket.addEventListener("message", (event) => {
     if (ws !== socket) return;
-    if (typeof event.data !== "string") return;
-    if (event.data === "pong") return;
+    const frame = parseServerFrame(event.data, EXTENSION_VERSION);
+    if (frame.kind === "pong" || frame.kind === "ignore") return;
 
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(event.data);
-    } catch {
+    if (frame.kind === "unsupported_command") {
+      sendWsMessage({
+        type: "command:error",
+        commandId: frame.commandId,
+        ok: false,
+        error: {
+          code: "INVALID_COMMAND",
+          message: frame.errorMessage,
+        },
+      });
       return;
     }
 
-    const parsed = ServerToExtensionMessageSchema.safeParse(parsedJson);
-    if (!parsed.success) return;
-
-    const msg = parsed.data;
+    const msg = frame.message;
     if (msg.type === "connected") {
+      upgradeRequired = null;
       void saveBrowserPrefix(msg.browserPrefix);
+    } else if (msg.type === "upgrade_required") {
+      upgradeRequired = {
+        minVersion: msg.minVersion,
+        message: msg.message,
+        upgradeUrl: msg.upgradeUrl ?? EXTENSION_STORE_URL,
+      };
+      lastError = null;
+      clearTimers();
     } else if (msg.type === "command:dispatch") {
       void handleIncomingCommand(msg.commandId, msg.tabId, msg.command);
     } else if (msg.type === "relay:request") {
@@ -509,12 +530,27 @@ async function ensureWebSocketConnected(): Promise<void> {
     }
   });
 
-  socket.addEventListener("close", () => {
+  socket.addEventListener("close", (event) => {
     if (ws !== socket) return;
     ws = null;
     clearTimers();
     wsStatus = "disconnected";
+
+    const closeUpgrade = extractUpgradeFromClose(event.code, event.reason);
+    if (closeUpgrade) {
+      if (!upgradeRequired) {
+        upgradeRequired = closeUpgrade;
+      }
+      lastError = null;
+      void updateBadges();
+      return;
+    }
+
     void updateBadges();
+
+    if (upgradeRequired) {
+      return;
+    }
 
     void readStorageState().then((current) => {
       if (shouldKeepConnected(current)) {
@@ -1233,6 +1269,7 @@ async function buildStateSnapshot(): Promise<BackgroundStateSnapshot> {
     ...rest,
     wsStatus,
     lastError,
+    upgradeRequired,
     deviceCertified: isDeviceSession(storage.session),
     browserFingerprint,
     activePairing,
@@ -1295,6 +1332,7 @@ async function handlePopupRequest(
       await saveKnownCertifiedDevices([]);
       await saveAttachedTabs([]);
       lastError = null;
+      upgradeRequired = null;
       await updateBadges();
       return buildStateSnapshot();
     }

@@ -1,5 +1,13 @@
 import { BouncerError, createBouncerClientCache, type BouncerClient } from "@bouncer/client";
-import { RelaySendRequestSchema, formatTabShareId, parseTabShareId } from "@loopin/protocol";
+import {
+  DEFAULT_MIN_EXTENSION_VERSION,
+  RelaySendRequestSchema,
+  WS_CLOSE_UPGRADE_REQUIRED,
+  checkExtensionVersion,
+  formatTabShareId,
+  parseTabShareId,
+  type ServerToExtensionMessage,
+} from "@loopin/protocol";
 import { createBouncerClient, mcpResourceUri } from "./auth";
 import { renderLandingHtml, renderPrivacyHtml } from "./landing";
 import { handleMcpRequest } from "./mcp";
@@ -23,7 +31,10 @@ function corsHeaders(request: Request): Headers {
     "Access-Control-Allow-Headers",
     "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
   );
-  headers.set("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id");
+  headers.set(
+    "Access-Control-Expose-Headers",
+    "WWW-Authenticate, Mcp-Session-Id, X-Loopin-Min-Extension-Version",
+  );
   headers.set("Access-Control-Max-Age", "86400");
   headers.set("Vary", "Origin");
   return headers;
@@ -79,7 +90,7 @@ async function authenticateDeviceOrSession(
   bouncer: BouncerClient,
   request: Request,
   options: { allowQueryToken?: boolean } = {},
-): Promise<{ sub: string } | null> {
+): Promise<{ sub: string; authMode: "session-token" | "access-token" } | null> {
   const token = extractBearerOrQueryToken(request, options.allowQueryToken ?? false);
   if (!token) return null;
 
@@ -87,18 +98,67 @@ async function authenticateDeviceOrSession(
     const { user } = await bouncer.getSession(request, {
       allowQueryToken: options.allowQueryToken,
     });
-    return user ? { sub: user.sub } : null;
+    return user ? { sub: user.sub, authMode: "session-token" } : null;
   }
 
   try {
     const claims = await bouncer.verifyAccessToken(token);
-    return claims.sub ? { sub: claims.sub } : null;
+    return claims.sub ? { sub: claims.sub, authMode: "access-token" } : null;
   } catch (err) {
     if (err instanceof BouncerError) {
       return null;
     }
     throw err;
   }
+}
+
+function configuredMinExtensionVersion(env: Env): string {
+  const raw = (env as { MIN_EXTENSION_VERSION?: string }).MIN_EXTENSION_VERSION?.trim();
+  return raw || DEFAULT_MIN_EXTENSION_VERSION;
+}
+
+function upgradeRequiredHttpResponse(
+  request: Request,
+  details: { minVersion: string; currentVersion?: string; message: string; upgradeUrl: string },
+): Response {
+  return jsonResponse(
+    request,
+    {
+      error: "upgrade_required",
+      minVersion: details.minVersion,
+      ...(details.currentVersion ? { currentVersion: details.currentVersion } : {}),
+      message: details.message,
+      upgradeUrl: details.upgradeUrl,
+    },
+    426,
+    { "X-Loopin-Min-Extension-Version": details.minVersion },
+  );
+}
+
+function upgradeRequiredWebSocketResponse(details: {
+  minVersion: string;
+  currentVersion?: string;
+  message: string;
+  upgradeUrl: string;
+}): Response {
+  const pair = new WebSocketPair();
+  const client = pair[0];
+  const server = pair[1];
+  server.accept();
+  const payload: ServerToExtensionMessage = {
+    type: "upgrade_required",
+    minVersion: details.minVersion,
+    ...(details.currentVersion ? { currentVersion: details.currentVersion } : {}),
+    message: details.message,
+    upgradeUrl: details.upgradeUrl,
+  };
+  server.send(JSON.stringify(payload));
+  server.close(WS_CLOSE_UPGRADE_REQUIRED, `Update loopin extension to v${details.minVersion}+`);
+  return new Response(null, {
+    status: 101,
+    webSocket: client,
+    headers: { "X-Loopin-Min-Extension-Version": details.minVersion },
+  });
 }
 
 export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): ExportedHandler<Env> {
@@ -198,6 +258,7 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
             service: "loopin-backend",
             mcp: mcpResourceUri(env),
             bouncerIssuer: env.BOUNCER_ISSUER,
+            minExtensionVersion: configuredMinExtensionVersion(env),
           });
         }
 
@@ -268,6 +329,28 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         // Extension WebSocket Endpoint (Bouncer Device Token or Session -> UserDO)
         // ---------------------------------------------------------------------
         if (request.method === "GET" && pathname === "/ws") {
+          const minVersion = configuredMinExtensionVersion(env);
+          const reportedVersion = url.searchParams.get("v");
+          const browserId = url.searchParams.get("browser");
+          const hasValidBrowserId = Boolean(browserId && BROWSER_ID_PATTERN.test(browserId));
+
+          // Pre-0.3.0 extensions (0.1.0 & 0.2.0) sent `?token=<idToken>` instead of
+          // `session_token` or `access_token`. Reject them explicitly with 426 Upgrade Required.
+          if (
+            !extractBearerOrQueryToken(request, true) &&
+            url.searchParams.has("token")
+          ) {
+            const legacyCheck = checkExtensionVersion({
+              reportedVersion,
+              wsAuthMode: "legacy-token",
+              hasBrowserId: url.searchParams.has("browser"),
+              minVersion,
+            });
+            if (!legacyCheck.ok) {
+              return upgradeRequiredHttpResponse(request, legacyCheck);
+            }
+          }
+
           const user = await authenticateDeviceOrSession(bouncer, request, {
             allowQueryToken: true,
           });
@@ -279,11 +362,28 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
             );
           }
 
+          const versionCheck = checkExtensionVersion({
+            reportedVersion,
+            wsAuthMode: user.authMode,
+            hasBrowserId: hasValidBrowserId,
+            minVersion,
+          });
+          if (!versionCheck.ok) {
+            if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+              return upgradeRequiredWebSocketResponse(versionCheck);
+            }
+            return upgradeRequiredHttpResponse(request, versionCheck);
+          }
+
           const stub = env.USER_DO.getByName(user.sub);
           const forwardHeaders = new Headers(request.headers);
           forwardHeaders.set("x-loopin-user-sub", user.sub);
-          const browserId = url.searchParams.get("browser");
-          if (browserId && BROWSER_ID_PATTERN.test(browserId)) {
+          forwardHeaders.set("x-loopin-extension-version", versionCheck.effectiveVersion);
+          forwardHeaders.set(
+            "x-loopin-extension-version-explicit",
+            versionCheck.explicit ? "1" : "0",
+          );
+          if (browserId && hasValidBrowserId) {
             forwardHeaders.set("x-loopin-browser-id", browserId);
           } else {
             forwardHeaders.delete("x-loopin-browser-id");

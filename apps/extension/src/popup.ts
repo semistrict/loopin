@@ -26,6 +26,9 @@ function el<T extends HTMLElement>(id: string): T {
 }
 
 const errorBanner = el<HTMLDivElement>("error-banner");
+const upgradeBanner = el<HTMLDivElement>("upgrade-banner");
+const upgradeText = el<HTMLDivElement>("upgrade-text");
+const upgradeLink = el<HTMLAnchorElement>("upgrade-link");
 const conn = el<HTMLDivElement>("conn");
 const connLabel = el<HTMLSpanElement>("conn-label");
 
@@ -194,8 +197,21 @@ function statusSub(target: HTMLElement, host: string, entry: LocalAttachedTab | 
 
 function renderConnection(state: BackgroundStateSnapshot): void {
   conn.classList.toggle("hidden", !state.session);
+  if (state.upgradeRequired) {
+    conn.dataset.status = "disconnected";
+    connLabel.textContent = "Update required";
+    return;
+  }
   conn.dataset.status = state.wsStatus;
   connLabel.textContent = CONN_LABELS[state.wsStatus];
+}
+
+function renderUpgradeRequired(state: BackgroundStateSnapshot): void {
+  const req = state.upgradeRequired;
+  upgradeBanner.classList.toggle("hidden", !req);
+  if (!req) return;
+  upgradeText.textContent = req.message;
+  upgradeLink.href = req.upgradeUrl;
 }
 
 function renderSignedOut(state: BackgroundStateSnapshot): void {
@@ -380,6 +396,7 @@ function renderEncryption(state: BackgroundStateSnapshot): void {
 function renderState(state: BackgroundStateSnapshot): void {
   currentState = state;
   showError(state.lastError);
+  renderUpgradeRequired(state);
   renderConnection(state);
   manageDevicePollTimer(!state.session && Boolean(state.pendingDeviceLogin));
 

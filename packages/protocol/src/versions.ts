@@ -1,0 +1,293 @@
+/**
+ * Chrome Web Store release registry, semver helpers, and minimum-extension-version ratchet.
+ *
+ * Every Chrome Web Store release ever deployed is recorded in `CWS_RELEASE_HISTORY` along with
+ * its wire profile so back-compat tests exercise all supported releases and ratchet tests verify
+ * that versions below `DEFAULT_MIN_EXTENSION_VERSION` (or a higher configured floor) receive a
+ * clean Upgrade Required response.
+ */
+
+export const EXTENSION_ID = "bckkdkglbcghhkppcpdigcpgjccdggig" as const;
+
+export const EXTENSION_STORE_URL =
+  `https://chromewebstore.google.com/detail/${EXTENSION_ID}` as const;
+
+/**
+ * Application-defined WebSocket close code (RFC 6455 range 4000–4999) mirroring HTTP 426
+ * Upgrade Required. Sent right after an `upgrade_required` frame so extensions can distinguish
+ * a version ratchet rejection from transient network drops and stop reconnecting.
+ */
+export const WS_CLOSE_UPGRADE_REQUIRED = 4426 as const;
+
+/**
+ * Default minimum Chrome extension version accepted by the backend.
+ *
+ * Ratchet rule: only raise this floor when intentionally dropping support for older CWS
+ * releases. Pre-0.3.0 releases (`0.1.0`, `0.2.0`) predated the `@bouncer/client` token-mode
+ * cutover and are permanently below the floor.
+ */
+export const DEFAULT_MIN_EXTENSION_VERSION = "0.3.0" as const;
+
+export interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+}
+
+const SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+export function parseSemver(version: string): ParsedSemver | null {
+  const match = SEMVER_PATTERN.exec(version.trim());
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+  };
+}
+
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa) throw new Error(`Invalid semver: ${JSON.stringify(a)}`);
+  if (!pb) throw new Error(`Invalid semver: ${JSON.stringify(b)}`);
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  return pa.patch - pb.patch;
+}
+
+export function isSemverAtLeast(version: string, minimum: string): boolean {
+  const parsed = parseSemver(version);
+  const minParsed = parseSemver(minimum);
+  if (!parsed || !minParsed) return false;
+  if (parsed.major !== minParsed.major) return parsed.major > minParsed.major;
+  if (parsed.minor !== minParsed.minor) return parsed.minor > minParsed.minor;
+  return parsed.patch >= minParsed.patch;
+}
+
+export type ExtensionWsAuthMode = "legacy-token" | "session-token" | "access-token";
+
+export interface CwsReleaseProfile {
+  /** Exact `manifest.json` version shipped to Chrome Web Store. */
+  version: string;
+  /** Git commit that cut this release. */
+  commit: string;
+  /** Query parameter used on `/ws` for a fresh sign-in on this release. */
+  wsAuthParam: "token" | "session_token" | "access_token";
+  /** Whether the release passes `&browser=<uuid>` on `/ws`. */
+  sendsBrowserId: boolean;
+  /** Whether the release passes `&v=<manifest.version>` on `/ws`. */
+  sendsVersionParam: boolean;
+  /** Whether the release expects short `<prefix><base32(tabId)>` share IDs and `connected.browserPrefix`. */
+  supportsShortShareIds: boolean;
+  /** Whether the release implements manual `lp2` PQ E2EE relay (`tabs:clear_plaintext`, `relay:*`). */
+  supportsManualE2ee: boolean;
+  /** Whether the release implements zero-pairing Bouncer Device Certificates (`peer:announce`). */
+  supportsDeviceCertE2ee: boolean;
+  /** Whether the release recognizes the `browser_done` command. */
+  supportsBrowserDone: boolean;
+}
+
+/**
+ * Chronological record of every loopin extension release deployed to the Chrome Web Store.
+ * Add a new entry whenever a new version is published to CWS.
+ */
+export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
+  {
+    version: "0.1.0",
+    commit: "c807803",
+    wsAuthParam: "token",
+    sendsBrowserId: false,
+    sendsVersionParam: false,
+    supportsShortShareIds: false,
+    supportsManualE2ee: false,
+    supportsDeviceCertE2ee: false,
+    supportsBrowserDone: false,
+  },
+  {
+    version: "0.2.0",
+    commit: "2998a2d",
+    wsAuthParam: "token",
+    sendsBrowserId: true,
+    sendsVersionParam: false,
+    supportsShortShareIds: true,
+    supportsManualE2ee: false,
+    supportsDeviceCertE2ee: false,
+    supportsBrowserDone: false,
+  },
+  {
+    version: "0.3.0",
+    commit: "3ba0838",
+    wsAuthParam: "session_token",
+    sendsBrowserId: true,
+    sendsVersionParam: false,
+    supportsShortShareIds: true,
+    supportsManualE2ee: false,
+    supportsDeviceCertE2ee: false,
+    supportsBrowserDone: false,
+  },
+  {
+    version: "0.4.0",
+    commit: "47d25f6",
+    wsAuthParam: "session_token",
+    sendsBrowserId: true,
+    sendsVersionParam: false,
+    supportsShortShareIds: true,
+    supportsManualE2ee: true,
+    supportsDeviceCertE2ee: false,
+    supportsBrowserDone: false,
+  },
+  {
+    version: "0.5.0",
+    commit: "3921249",
+    wsAuthParam: "session_token",
+    sendsBrowserId: true,
+    sendsVersionParam: false,
+    supportsShortShareIds: true,
+    supportsManualE2ee: true,
+    supportsDeviceCertE2ee: false,
+    supportsBrowserDone: false,
+  },
+  {
+    version: "0.5.1",
+    commit: "9bb19cc",
+    wsAuthParam: "session_token",
+    sendsBrowserId: true,
+    sendsVersionParam: false,
+    supportsShortShareIds: true,
+    supportsManualE2ee: true,
+    supportsDeviceCertE2ee: false,
+    supportsBrowserDone: false,
+  },
+  {
+    version: "0.6.0",
+    commit: "ac88eca",
+    wsAuthParam: "access_token",
+    sendsBrowserId: true,
+    sendsVersionParam: false,
+    supportsShortShareIds: true,
+    supportsManualE2ee: true,
+    supportsDeviceCertE2ee: true,
+    supportsBrowserDone: false,
+  },
+  {
+    version: "0.6.1",
+    commit: "a74e84e",
+    wsAuthParam: "access_token",
+    sendsBrowserId: true,
+    sendsVersionParam: false,
+    supportsShortShareIds: true,
+    supportsManualE2ee: true,
+    supportsDeviceCertE2ee: true,
+    supportsBrowserDone: false,
+  },
+  {
+    version: "0.7.0",
+    commit: "7392a7d",
+    wsAuthParam: "access_token",
+    sendsBrowserId: true,
+    sendsVersionParam: false,
+    supportsShortShareIds: true,
+    supportsManualE2ee: true,
+    supportsDeviceCertE2ee: true,
+    supportsBrowserDone: true,
+  },
+] as const;
+
+export interface ExtensionVersionCheckInput {
+  /** Value of the `?v=` query param if sent by the extension. */
+  reportedVersion?: string | null;
+  /** How the extension authenticated `/ws` (used to infer a safe lower bound for unversioned CWS builds `<= 0.7.0`). */
+  wsAuthMode: ExtensionWsAuthMode;
+  /** Whether `?browser=<uuid>` was included (distinguishes `0.1.0` from `0.2.0`). */
+  hasBrowserId?: boolean;
+  /** Configured ratchet floor (defaults to `DEFAULT_MIN_EXTENSION_VERSION`). */
+  minVersion?: string;
+}
+
+export type ExtensionVersionCheckResult =
+  | {
+      ok: true;
+      /** Exact reported version when `explicit` is true, or conservative inferred lower bound for unversioned `<= 0.7.0` builds. */
+      effectiveVersion: string;
+      explicit: boolean;
+    }
+  | {
+      ok: false;
+      minVersion: string;
+      currentVersion?: string;
+      message: string;
+      upgradeUrl: string;
+    };
+
+function buildUpgradeMessage(minVersion: string, currentVersion?: string): string {
+  const currentPart = currentVersion ? ` (v${currentVersion})` : "";
+  return `Your loopin Chrome extension${currentPart} is out of date. Update to v${minVersion} or newer in Chrome to continue.`;
+}
+
+/**
+ * Checks an incoming `/ws` extension connection against the minimum-version ratchet.
+ *
+ * Deployed CWS versions `0.1.0` through `0.7.0` did not send `?v=`. When `?v=` is absent,
+ * we infer the highest version lower-bound guaranteed by the wire handshake:
+ * - `?token=` without `?browser=` -> `0.1.0`
+ * - `?token=` with `?browser=` -> `0.2.0`
+ * - `?session_token=bws1...` -> guaranteed `>= 0.3.0` (could be `0.3.0`–`0.7.0`)
+ * - `?access_token=...` -> guaranteed `>= 0.6.0` (could be `0.6.0`–`0.7.0`)
+ *
+ * Thus raising `minVersion` to `"0.6.0"` cleanly rejects unversioned `0.3.0`–`0.5.1` builds
+ * while keeping `0.6.0`–`0.7.0` working; raising `minVersion` above `"0.6.0"` requires explicit
+ * `?v=` reporting.
+ */
+export function checkExtensionVersion(
+  input: ExtensionVersionCheckInput,
+): ExtensionVersionCheckResult {
+  const minVersion =
+    input.minVersion && parseSemver(input.minVersion)
+      ? input.minVersion.trim()
+      : DEFAULT_MIN_EXTENSION_VERSION;
+
+  const rawReported = input.reportedVersion?.trim();
+  if (rawReported) {
+    if (!parseSemver(rawReported)) {
+      return {
+        ok: false,
+        minVersion,
+        currentVersion: rawReported,
+        message: buildUpgradeMessage(minVersion),
+        upgradeUrl: EXTENSION_STORE_URL,
+      };
+    }
+    if (!isSemverAtLeast(rawReported, minVersion)) {
+      return {
+        ok: false,
+        minVersion,
+        currentVersion: rawReported,
+        message: buildUpgradeMessage(minVersion, rawReported),
+        upgradeUrl: EXTENSION_STORE_URL,
+      };
+    }
+    return { ok: true, effectiveVersion: rawReported, explicit: true };
+  }
+
+  let inferredMin: string;
+  if (input.wsAuthMode === "legacy-token") {
+    inferredMin = input.hasBrowserId ? "0.2.0" : "0.1.0";
+  } else if (input.wsAuthMode === "access-token") {
+    inferredMin = "0.6.0";
+  } else {
+    inferredMin = "0.3.0";
+  }
+
+  if (!isSemverAtLeast(inferredMin, minVersion)) {
+    return {
+      ok: false,
+      minVersion,
+      currentVersion: inferredMin,
+      message: buildUpgradeMessage(minVersion, inferredMin),
+      upgradeUrl: EXTENSION_STORE_URL,
+    };
+  }
+
+  return { ok: true, effectiveVersion: inferredMin, explicit: false };
+}

@@ -201,6 +201,7 @@ export type TabCommandResult = z.infer<typeof TabCommandResultSchema>;
 export const CommandErrorCodeSchema = z.enum([
   "ACTIVE_TAB_REQUIRED",
   "E2EE_REQUIRED",
+  "UPGRADE_REQUIRED",
   "RESTRICTED_URL",
   "TAB_NOT_FOUND",
   "ELEMENT_NOT_FOUND",

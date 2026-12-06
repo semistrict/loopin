@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  typecheck-and-build:
+    name: Typecheck & Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: |
+          if ! command -v pnpm >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local/bin"
+            corepack enable --install-directory "$HOME/.local/bin" pnpm
+            export PATH="$HOME/.local/bin:$PATH"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+          pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Build
+        run: pnpm build
+
+  test-protocol:
+    name: Test Protocol & MCP Tools
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: |
+          if ! command -v pnpm >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local/bin"
+            corepack enable --install-directory "$HOME/.local/bin" pnpm
+            export PATH="$HOME/.local/bin:$PATH"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+          pnpm install --frozen-lockfile
+      - name: Run protocol and mcp-tools tests
+        run: pnpm --filter @loopin/protocol --filter @loopin/mcp-tools test
+
+  test-backend:
+    name: Test Backend & CWS Back-Compat
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: |
+          if ! command -v pnpm >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local/bin"
+            corepack enable --install-directory "$HOME/.local/bin" pnpm
+            export PATH="$HOME/.local/bin:$PATH"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+          pnpm install --frozen-lockfile
+      - name: Run backend tests
+        run: pnpm --filter @loopin/backend test
+
+  test-extension:
+    name: Test Extension
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: |
+          if ! command -v pnpm >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local/bin"
+            corepack enable --install-directory "$HOME/.local/bin" pnpm
+            export PATH="$HOME/.local/bin:$PATH"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+          pnpm install --frozen-lockfile
+      - name: Ensure Playwright Chromium shell
+        run: |
+          if sudo -n true 2>/dev/null; then
+            pnpm --filter @loopin/extension exec playwright-core install --with-deps --only-shell chromium
+          else
+            pnpm --filter @loopin/extension exec playwright-core install --only-shell chromium
+          fi
+      - name: Run extension tests
+        run: pnpm --filter @loopin/extension test
+
+  test-cli:
+    name: Test CLI
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: |
+          if ! command -v pnpm >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local/bin"
+            corepack enable --install-directory "$HOME/.local/bin" pnpm
+            export PATH="$HOME/.local/bin:$PATH"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+          pnpm install --frozen-lockfile
+      - name: Run CLI tests
+        run: pnpm --filter @loopin/cli test

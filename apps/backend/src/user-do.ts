@@ -4,6 +4,7 @@ import {
   ExtensionToServerMessageSchema,
   TabCommandResultSchema,
   formatTabShareId,
+  isSemverAtLeast,
   parseTabShareId,
   TabCommandSchema,
   type AttachedTab,
@@ -25,6 +26,23 @@ interface SocketAttachment {
   browserPrefix: string;
   connectedAt: number;
   deviceCert?: string;
+  extensionVersion?: string;
+  extensionVersionExplicit?: boolean;
+}
+
+/**
+ * Returns true when the connected extension is definitely older than 0.7.0 (before `browser_done`
+ * existed, so dispatching `browser_done` would be silently dropped by the extension's Zod schema
+ * and hang until `COMMAND_TIMEOUT`).
+ */
+function isKnownPreBrowserDoneExtension(att: SocketAttachment | null): boolean {
+  if (!att?.extensionVersion) return false;
+  if (att.extensionVersionExplicit) {
+    return !isSemverAtLeast(att.extensionVersion, "0.7.0");
+  }
+  // Unversioned `session_token` connections without a Bouncer device cert are pre-0.6.0
+  // (`0.3.0`–`0.5.1`), which cannot parse `browser_done`.
+  return !isSemverAtLeast(att.extensionVersion, "0.6.0") && !att.deviceCert;
 }
 
 interface PendingWaiter {
@@ -182,11 +200,15 @@ export class UserDO extends DurableObject<Env> {
     const now = Date.now();
     // Extensions predating browser IDs get a prefix per connection.
     const browserId = request.headers.get("x-loopin-browser-id") ?? `conn:${connectionId}`;
+    const extensionVersion = request.headers.get("x-loopin-extension-version") ?? undefined;
+    const extensionVersionExplicit =
+      request.headers.get("x-loopin-extension-version-explicit") === "1";
     const attachment: SocketAttachment = {
       connectionId,
       userSub,
       browserPrefix: this.assignBrowserPrefix(browserId, now),
       connectedAt: now,
+      ...(extensionVersion ? { extensionVersion, extensionVersionExplicit } : {}),
     };
 
     this.ctx.acceptWebSocket(server, ["extension", `conn:${connectionId}`]);
@@ -450,6 +472,25 @@ export class UserDO extends DurableObject<Env> {
         {
           code: "EXTENSION_OFFLINE",
           message: "The browser connection owning this tab is offline.",
+        },
+        now,
+      );
+    }
+
+    const socketAttachment = extensionSocket.deserializeAttachment() as SocketAttachment | null;
+    if (
+      request.command.type === "browser_done" &&
+      isKnownPreBrowserDoneExtension(socketAttachment)
+    ) {
+      return this.persistImmediateFailure(
+        commandId,
+        targetTab.tab_key,
+        targetTab.tab_id,
+        request.command,
+        {
+          code: "UPGRADE_REQUIRED",
+          message:
+            "browser_done requires loopin Chrome extension v0.7.0 or newer. Ask the user to update the loopin extension.",
         },
         now,
       );
