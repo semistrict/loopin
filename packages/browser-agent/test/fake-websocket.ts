@@ -1,3 +1,16 @@
+/**
+ * The `close` event a real `WebSocket` dispatches, carrying the `code` and `reason` the agent reads.
+ * Built on `Event` because `CloseEvent` is only a Node global from Node 23 on.
+ */
+class FakeCloseEvent extends Event {
+  constructor(
+    readonly code: number,
+    readonly reason: string,
+  ) {
+    super("close");
+  }
+}
+
 /** A `WebSocket` stand-in the test opens, feeds and closes by hand. */
 export class FakeWebSocket extends EventTarget {
   static readonly CONNECTING = 0;
@@ -41,7 +54,7 @@ export class FakeWebSocket extends EventTarget {
 
   serverCloses(code: number, reason = ""): void {
     this.readyState = FakeWebSocket.CLOSED;
-    this.dispatchEvent(new CloseEvent("close", { code, reason }));
+    this.dispatchEvent(new FakeCloseEvent(code, reason));
   }
 
   serverSends(message: unknown): void {
