@@ -433,6 +433,20 @@ describe("loopin MCP server & per-user UserDO", () => {
     const tabDocText = await tabDocRes.text();
     expect(tabDocText).toContain(`tab=${chromeShareId}`);
     expect(tabDocText).toContain("npx -y mcporter call");
+    expect(tabDocText).toContain(`${env.BOUNCER_ORIGIN}/skill.md`);
+
+    // GET /skill.md serves the full agent guide so repeated /tab/<id> links stay concise
+    const skillRes = await handler.fetch!(
+      new Request(`http://127.0.0.1:8787/skill.md`),
+      env,
+      ctx,
+    );
+    expect(skillRes.status).toBe(200);
+    expect(skillRes.headers.get("content-type")).toContain("text/markdown");
+    const skillText = await skillRes.text();
+    expect(skillText).toContain("Same-origin navigations keep access automatically");
+    expect(skillText).toContain("Stop");
+    expect(skillText).toContain("ACTIVE_TAB_REQUIRED");
 
     for (const invalid of ["not-a-valid-id", "01m93gnm95f0ervcmmmmpcmnh4"]) {
       const invalidTabDocRes = await handler.fetch!(

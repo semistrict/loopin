@@ -1,1 +1,1 @@
-export const PAGE_RUNTIME_VERSION = 4;
+export const PAGE_RUNTIME_VERSION = 5;

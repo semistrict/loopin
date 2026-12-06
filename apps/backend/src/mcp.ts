@@ -292,7 +292,7 @@ function createLoopinMcpServer(
     {
       title: "Navigate to a URL",
       description:
-        "Navigate the shared tab to an http(s) URL (note: navigation revokes activeTab until the user clicks loopin once)",
+        "Navigate the shared tab to an http(s) URL (same-origin navigations keep activeTab access and return a fresh snapshot; cross-origin navigations revoke activeTab until the user clicks loopin once)",
       inputSchema: {
         url: z.string().url().describe("The http(s) URL to navigate to"),
       },

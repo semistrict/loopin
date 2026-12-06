@@ -1,4 +1,5 @@
 import { formatTabShareId } from "@loopin/protocol";
+import { formatRelativeAge, getRecentActivityKind } from "./activity";
 import {
   buildEncryptedTabShareCommand,
   buildEncryptedTabShareMessage,
@@ -171,8 +172,21 @@ function statusSub(target: HTMLElement, host: string, entry: LocalAttachedTab | 
     return;
   }
   const status = document.createElement("span");
-  status.className = entry.activeTabGranted ? "status-live" : "status-paused";
-  status.textContent = entry.activeTabGranted ? "Live" : "Paused";
+  if (!entry.activeTabGranted) {
+    status.className = "status-paused";
+    status.textContent = "Paused";
+  } else {
+    const now = Date.now();
+    const recent = getRecentActivityKind(entry.activity, now);
+    if (recent) {
+      const ago = formatRelativeAge(now - recent.at);
+      status.className = recent.kind === "mutation" ? "status-mutation" : "status-query";
+      status.textContent = `${recent.kind === "mutation" ? "Mutated" : "Queried"} ${ago}`;
+    } else {
+      status.className = "status-live";
+      status.textContent = "Live";
+    }
+  }
   target.replaceChildren(status, ` · ${host}`);
 }
 
@@ -215,7 +229,7 @@ function renderCurrentTab(state: BackgroundStateSnapshot): void {
 
   if (!entry) {
     currentHint.textContent =
-      "Switch on to let your agent see and use this tab. Navigating away pauses access.";
+      "Switch on to let your agent see and use this tab. Stays active on this site; switching sites pauses access.";
   } else if (entry.activeTabGranted) {
     const shareId = shareIdFor(state, entry);
     if (!shareId) {
@@ -227,8 +241,8 @@ function renderCurrentTab(state: BackgroundStateSnapshot): void {
     }
     copyBtn.disabled = !shareId;
     currentHint.textContent = state.e2eeOnly
-      ? "End-to-end encrypted via paired CLI. Cloudflare cannot read tab data."
-      : "Paste the link into your agent. Navigating away pauses access.";
+      ? "End-to-end encrypted via paired CLI. Stays active on this site; switching sites pauses access."
+      : "Paste the link into your agent. Stays active on this site; switching sites pauses access.";
   } else {
     const resume = document.createElement("button");
     resume.type = "button";
@@ -236,7 +250,7 @@ function renderCurrentTab(state: BackgroundStateSnapshot): void {
     resume.textContent = "Resume";
     resume.addEventListener("click", () => act(attachActiveTab));
     currentSub.append(" · ", resume);
-    currentHint.textContent = "This tab navigated, so access was paused.";
+    currentHint.textContent = "This tab switched sites, so access was paused.";
   }
 }
 

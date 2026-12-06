@@ -17,6 +17,15 @@ import {
 } from "@loopin/protocol";
 import { BouncerError, BouncerTokenClient, type TokenSession } from "@bouncer/client/token";
 import {
+  classifyCommand,
+  getGlobalVisualState,
+  getRecentActivityKind,
+  getTabVisualState,
+  nextActivityExpiryDelayMs,
+  recordCommandActivity,
+  type InFlightActivity,
+} from "./activity";
+import {
   BACKEND_URL,
   detectBrowserName,
   getOrCreateBrowserId,
@@ -35,7 +44,8 @@ import {
   type PendingDeviceLogin,
   type TabDescriptor,
 } from "./storage";
-import { executeTabCommand } from "./tab-actions";
+import { clearPageOverlay, executeTabCommand, syncPageRecentActivity } from "./tab-actions";
+import { applyToolbarIcon } from "./toolbar-icon";
 
 export type WsConnectionStatus = "disconnected" | "connecting" | "connected";
 
@@ -47,6 +57,7 @@ export type PopupToBackgroundRequest =
   | { type: "tab_attach"; tab: TabDescriptor }
   | { type: "tab_detach"; tabId: number }
   | { type: "tab_detach_all" }
+  | { type: "tab_detach_self" }
   | { type: "set_e2ee_only"; enabled: boolean }
   | { type: "pair_start" }
   | { type: "pair_cancel" }
@@ -70,9 +81,11 @@ export interface BackgroundStateSnapshot
   activePairing: ActivePairingSnapshot | null;
 }
 
+const DEFAULT_ACTION_TITLE = "loopin — Control Active Tab";
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const RECONNECT_BASE_MS = 1_500;
 const RECONNECT_MAX_MS = 30_000;
+const PULSE_INTERVAL_MS = 450;
 /** Refresh this long before the session's `refreshAt`, after which the backend stops trusting it. */
 const SESSION_REFRESH_MARGIN_MS = 60_000;
 const PAIRING_TTL_MS = 5 * 60_000;
@@ -122,6 +135,11 @@ function shouldKeepConnected(state: ExtensionStorageState): boolean {
   );
 }
 
+const inFlightByTab = new Map<number, InFlightActivity>();
+let pulseTimer: ReturnType<typeof setInterval> | null = null;
+let pulsePhase = 0;
+let activityExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+
 function toWsUrl(token: string, browserId: string): string {
   const url = new URL(`${BACKEND_URL}/ws`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -151,9 +169,45 @@ function clearTimers(): void {
   }
 }
 
+function stopPulseTimer(): void {
+  if (pulseTimer !== null) {
+    clearInterval(pulseTimer);
+    pulseTimer = null;
+  }
+}
+
+function syncPulseTimer(): void {
+  if (inFlightByTab.size > 0) {
+    if (pulseTimer === null) {
+      pulseTimer = setInterval(() => {
+        pulsePhase = (pulsePhase + 1) % 2;
+        void updateBadges();
+      }, PULSE_INTERVAL_MS);
+    }
+  } else {
+    stopPulseTimer();
+    pulsePhase = 0;
+  }
+}
+
+function scheduleActivityExpiry(tabs: LocalAttachedTab[], now: number): void {
+  if (activityExpiryTimer !== null) {
+    clearTimeout(activityExpiryTimer);
+    activityExpiryTimer = null;
+  }
+  const delayMs = nextActivityExpiryDelayMs(tabs, now);
+  if (delayMs === null) return;
+  activityExpiryTimer = setTimeout(() => {
+    activityExpiryTimer = null;
+    void updateBadges();
+  }, Math.min(delayMs + 100, 24 * 60 * 60 * 1000));
+}
+
 async function clearTabBadge(tabId: number): Promise<void> {
   try {
     await chrome.action.setBadgeText({ tabId, text: "" });
+    await chrome.action.setTitle({ tabId, title: DEFAULT_ACTION_TITLE });
+    await applyToolbarIcon(tabId, null, 0);
   } catch {
     // Tab may already be closed
   }
@@ -173,43 +227,53 @@ function tabAttachedMessage(tab: LocalAttachedTab): ExtensionToServerMessage {
   };
 }
 
+async function setBadgeTextColorSafe(tabId: number | undefined, color: string): Promise<void> {
+  if (typeof chrome.action.setBadgeTextColor !== "function") return;
+  try {
+    await chrome.action.setBadgeTextColor(tabId !== undefined ? { tabId, color } : { color });
+  } catch {
+    // Ignore unsupported or closed tab
+  }
+}
+
 async function updateBadges(): Promise<void> {
   const { attachedTabs } = await readStorageState();
+  const now = Date.now();
+
   if (attachedTabs.length === 0) {
+    if (activityExpiryTimer !== null) {
+      clearTimeout(activityExpiryTimer);
+      activityExpiryTimer = null;
+    }
     await chrome.action.setBadgeText({ text: "" });
+    await chrome.action.setTitle({ title: DEFAULT_ACTION_TITLE });
+    await applyToolbarIcon(undefined, null, 0);
     return;
   }
 
-  const anyPaused = attachedTabs.some((t) => !t.activeTabGranted);
-  if (anyPaused) {
-    await chrome.action.setBadgeText({ text: "!" });
-    await chrome.action.setBadgeBackgroundColor({ color: "#d97706" });
-  } else if (wsStatus === "connected") {
-    await chrome.action.setBadgeText({
-      text: attachedTabs.length > 1 ? String(attachedTabs.length) : "ON",
-    });
-    await chrome.action.setBadgeBackgroundColor({ color: "#16a34a" });
-  } else {
-    await chrome.action.setBadgeText({ text: "..." });
-    await chrome.action.setBadgeBackgroundColor({ color: "#64748b" });
+  const globalState = getGlobalVisualState(attachedTabs, wsStatus, inFlightByTab, now);
+  if (globalState) {
+    await chrome.action.setBadgeText({ text: globalState.badgeText });
+    await chrome.action.setBadgeBackgroundColor({ color: globalState.badgeColor });
+    await setBadgeTextColorSafe(undefined, "#ffffff");
+    await chrome.action.setTitle({ title: globalState.title });
+    await applyToolbarIcon(undefined, globalState.dot, pulsePhase);
   }
 
   for (const tab of attachedTabs) {
+    const tabState = getTabVisualState(tab, wsStatus, inFlightByTab.get(tab.tabId), now);
     try {
-      if (!tab.activeTabGranted) {
-        await chrome.action.setBadgeText({ tabId: tab.tabId, text: "!" });
-        await chrome.action.setBadgeBackgroundColor({ tabId: tab.tabId, color: "#d97706" });
-      } else if (wsStatus === "connected") {
-        await chrome.action.setBadgeText({ tabId: tab.tabId, text: "ON" });
-        await chrome.action.setBadgeBackgroundColor({ tabId: tab.tabId, color: "#16a34a" });
-      } else {
-        await chrome.action.setBadgeText({ tabId: tab.tabId, text: "..." });
-        await chrome.action.setBadgeBackgroundColor({ tabId: tab.tabId, color: "#64748b" });
-      }
+      await chrome.action.setBadgeText({ tabId: tab.tabId, text: tabState.badgeText });
+      await chrome.action.setBadgeBackgroundColor({ tabId: tab.tabId, color: tabState.badgeColor });
+      await setBadgeTextColorSafe(tab.tabId, "#ffffff");
+      await chrome.action.setTitle({ tabId: tab.tabId, title: tabState.title });
+      await applyToolbarIcon(tab.tabId, tabState.dot, pulsePhase);
     } catch {
       // Tab may no longer exist
     }
   }
+
+  scheduleActivityExpiry(attachedTabs, now);
 }
 
 async function getValidSession(): Promise<TokenSession | null> {
@@ -300,6 +364,7 @@ async function ensureWebSocketConnected(): Promise<void> {
       if (socket.readyState === WebSocket.OPEN) {
         socket.send("ping");
       }
+      void updateBadges();
     }, HEARTBEAT_INTERVAL_MS);
 
     void (async () => {
@@ -361,41 +426,89 @@ async function ensureWebSocketConnected(): Promise<void> {
   });
 }
 
-async function applyTabCommandOutcome(
+async function updateTabRecord(
   tabId: number,
-  attachedTabs: LocalAttachedTab[],
-  outcome: Awaited<ReturnType<typeof executeTabCommand>>,
-): Promise<void> {
-  const target = attachedTabs.find((t) => t.tabId === tabId);
-  if (!target) return;
+  updater: (tab: LocalAttachedTab) => LocalAttachedTab,
+): Promise<LocalAttachedTab | null> {
+  const { attachedTabs } = await readStorageState();
+  let updated: LocalAttachedTab | null = null;
+  const next = attachedTabs.map((t) => {
+    if (t.tabId !== tabId) return t;
+    updated = updater(t);
+    return updated;
+  });
+  if (updated) {
+    await saveAttachedTabs(next);
+  }
+  return updated;
+}
 
+async function runTrackedTabCommand(
+  tabId: number,
+  windowId: number | undefined,
+  command: Parameters<typeof executeTabCommand>[2],
+): Promise<Awaited<ReturnType<typeof executeTabCommand>>> {
+  const { kind, label } = classifyCommand(command);
+  const now = Date.now();
+
+  const existingInFlight = inFlightByTab.get(tabId);
+  inFlightByTab.set(tabId, {
+    count: (existingInFlight?.count ?? 0) + 1,
+    kind: existingInFlight?.kind === "mutation" ? "mutation" : kind,
+    label,
+    startedAt: now,
+  });
+  syncPulseTimer();
+
+  await updateTabRecord(tabId, (tab) => ({
+    ...tab,
+    activity: recordCommandActivity(tab.activity, kind, label, now),
+  }));
+  await updateBadges();
+
+  let outcome: Awaited<ReturnType<typeof executeTabCommand>>;
+  try {
+    outcome = await executeTabCommand(tabId, windowId, command);
+  } finally {
+    const current = inFlightByTab.get(tabId);
+    if (current) {
+      if (current.count <= 1) inFlightByTab.delete(tabId);
+      else inFlightByTab.set(tabId, { ...current, count: current.count - 1 });
+    }
+    syncPulseTimer();
+  }
+
+  const completedAt = Date.now();
   if (outcome.ok) {
     if (outcome.result.type === "navigated") {
-      const nextUrl = outcome.result.url;
-      const next = attachedTabs.map((t) =>
-        t.tabId === tabId
-          ? { ...t, url: nextUrl ?? t.url, activeTabGranted: false }
-          : t,
-      );
-      await saveAttachedTabs(next);
-      await updateBadges();
+      const navUrl = outcome.result.url;
+      await updateTabRecord(tabId, (t) => ({
+        ...t,
+        url: navUrl ?? t.url,
+        activeTabGranted: false,
+        activity: recordCommandActivity(t.activity, kind, label, completedAt),
+      }));
     } else if (outcome.result.type === "snapshot") {
       const snap = outcome.result;
-      const next = attachedTabs.map((t) =>
-        t.tabId === tabId ? { ...t, url: snap.url, title: snap.title } : t,
-      );
-      await saveAttachedTabs(next);
+      await updateTabRecord(tabId, (t) => ({
+        ...t,
+        url: snap.url,
+        title: snap.title,
+        activeTabGranted: true,
+        activity: recordCommandActivity(t.activity, kind, label, completedAt),
+      }));
+    } else {
+      await updateTabRecord(tabId, (t) => ({
+        ...t,
+        activity: recordCommandActivity(t.activity, kind, label, completedAt),
+      }));
     }
-    return;
+  } else if (outcome.error.code === "ACTIVE_TAB_REQUIRED") {
+    await updateTabRecord(tabId, (t) => ({ ...t, activeTabGranted: false }));
   }
 
-  if (outcome.error.code === "ACTIVE_TAB_REQUIRED") {
-    const next = attachedTabs.map((t) =>
-      t.tabId === tabId ? { ...t, activeTabGranted: false } : t,
-    );
-    await saveAttachedTabs(next);
-    await updateBadges();
-  }
+  await updateBadges();
+  return outcome;
 }
 
 async function handleIncomingCommand(
@@ -419,8 +532,7 @@ async function handleIncomingCommand(
   }
 
   const target = state.attachedTabs.find((t) => t.tabId === tabId);
-  const outcome = await executeTabCommand(tabId, target?.windowId, command);
-  await applyTabCommandOutcome(tabId, state.attachedTabs, outcome);
+  const outcome = await runTrackedTabCommand(tabId, target?.windowId, command);
 
   if (outcome.ok) {
     sendWsMessage({
@@ -438,6 +550,26 @@ async function handleIncomingCommand(
     ok: false,
     error: outcome.error,
   });
+}
+
+async function detachTabById(tabId: number, clearOverlay = true): Promise<void> {
+  const storage = await readStorageState();
+  const hadTab = storage.attachedTabs.some((t) => t.tabId === tabId);
+  inFlightByTab.delete(tabId);
+  syncPulseTimer();
+
+  if (hadTab) {
+    const next = storage.attachedTabs.filter((t) => t.tabId !== tabId);
+    await saveAttachedTabs(next);
+    if (!storage.e2eeOnly) {
+      sendWsMessage({ type: "tab:detached", tabId });
+    }
+  }
+  if (clearOverlay) {
+    void clearPageOverlay(tabId);
+  }
+  await clearTabBadge(tabId);
+  await updateBadges();
 }
 
 // -----------------------------------------------------------------------------
@@ -668,8 +800,7 @@ async function executeEncryptedRpc(
     };
   }
 
-  const outcome = await executeTabCommand(target.tabId, target.windowId, rpc.command);
-  await applyTabCommandOutcome(target.tabId, state.attachedTabs, outcome);
+  const outcome = await runTrackedTabCommand(target.tabId, target.windowId, rpc.command);
 
   if (outcome.ok) {
     return {
@@ -779,6 +910,8 @@ async function startDeviceLogin(): Promise<PendingDeviceLogin> {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
+    inFlightByTab.delete(tabId);
+    syncPulseTimer();
     const state = await readStorageState();
     if (!state.attachedTabs.some((t) => t.tabId === tabId)) return;
 
@@ -791,33 +924,62 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   })();
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   void (async () => {
     const state = await readStorageState();
     const target = state.attachedTabs.find((t) => t.tabId === tabId);
-    if (!target) return;
+    if (!target || !target.activeTabGranted) return;
 
-    if (changeInfo.status === "loading" && target.activeTabGranted) {
-      const next = state.attachedTabs.map((t) =>
-        t.tabId === tabId
-          ? { ...t, url: changeInfo.url ?? t.url, activeTabGranted: false }
-          : t,
-      );
-      await saveAttachedTabs(next);
-      if (!state.e2eeOnly) {
-        sendWsMessage({
-          type: "tab:grant_revoked",
-          tabId,
-          reason: "tab_navigated",
-        });
+    // Chrome keeps `activeTab` across same-origin navigations and only revokes it on
+    // cross-origin navigations (or chrome:// pages). With zero host/`tabs` permissions,
+    // Chrome exposes `tab.url` only while the grant is still live.
+    if (changeInfo.status === "complete") {
+      if (!tab.url) {
+        await updateTabRecord(tabId, (t) => ({ ...t, activeTabGranted: false }));
+        if (!state.e2eeOnly) {
+          sendWsMessage({
+            type: "tab:grant_revoked",
+            tabId,
+            reason: "cross_origin_navigation",
+          });
+        }
+        await updateBadges();
+        return;
       }
-      await updateBadges();
+
+      const recent = getRecentActivityKind(target.activity, Date.now());
+      if (recent) {
+        void syncPageRecentActivity(tabId, recent.kind, recent.at, target.activity?.lastCommandLabel);
+      }
+    }
+
+    if (
+      tab.url &&
+      (changeInfo.url !== undefined ||
+        changeInfo.title !== undefined ||
+        changeInfo.favIconUrl !== undefined ||
+        changeInfo.status === "complete")
+    ) {
+      const nextUrl = tab.url ?? target.url;
+      const nextTitle = tab.title ?? target.title;
+      const nextFavIcon = tab.favIconUrl ?? target.favIconUrl;
+      if (nextUrl !== target.url || nextTitle !== target.title || nextFavIcon !== target.favIconUrl) {
+        const updated = await updateTabRecord(tabId, (t) => ({
+          ...t,
+          url: nextUrl,
+          title: nextTitle,
+          favIconUrl: nextFavIcon,
+        }));
+        if (updated && !state.e2eeOnly) {
+          sendWsMessage(tabAttachedMessage(updated));
+        }
+      }
     }
   })();
 });
 
 // -----------------------------------------------------------------------------
-// Popup RPC Message Handler
+// Popup & On-Page Stop RPC Message Handler
 // -----------------------------------------------------------------------------
 
 async function buildStateSnapshot(): Promise<BackgroundStateSnapshot> {
@@ -856,7 +1018,10 @@ async function buildStateSnapshot(): Promise<BackgroundStateSnapshot> {
   };
 }
 
-async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<unknown> {
+async function handlePopupRequest(
+  request: PopupToBackgroundRequest,
+  sender: chrome.runtime.MessageSender,
+): Promise<unknown> {
   switch (request.type) {
     case "get_state": {
       const storage = await readStorageState();
@@ -883,6 +1048,8 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
 
     case "auth_logout": {
       stopDevicePolling();
+      inFlightByTab.clear();
+      syncPulseTimer();
       const storage = await readStorageState();
       if (storage.session) {
         try {
@@ -892,6 +1059,7 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
         }
       }
       for (const tab of storage.attachedTabs) {
+        void clearPageOverlay(tab.tabId);
         await clearTabBadge(tab.tabId);
       }
       disconnectWebSocket();
@@ -912,7 +1080,12 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
       }
 
       const existingIdx = storage.attachedTabs.findIndex((t) => t.tabId === request.tab.tabId);
-      const attached: LocalAttachedTab = { ...request.tab, activeTabGranted: true };
+      const existing = existingIdx >= 0 ? storage.attachedTabs[existingIdx] : undefined;
+      const attached: LocalAttachedTab = {
+        ...request.tab,
+        activeTabGranted: true,
+        activity: existing?.activity,
+      };
       const next =
         existingIdx >= 0
           ? storage.attachedTabs.map((t, i) => (i === existingIdx ? attached : t))
@@ -928,23 +1101,27 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
     }
 
     case "tab_detach": {
-      const storage = await readStorageState();
-      const next = storage.attachedTabs.filter((t) => t.tabId !== request.tabId);
-      await saveAttachedTabs(next);
-      if (!storage.e2eeOnly) {
-        sendWsMessage({ type: "tab:detached", tabId: request.tabId });
-      }
-      await clearTabBadge(request.tabId);
-      await updateBadges();
+      await detachTabById(request.tabId, true);
       return buildStateSnapshot();
     }
 
+    case "tab_detach_self": {
+      const senderTabId = sender.tab?.id;
+      if (senderTabId !== undefined) {
+        await detachTabById(senderTabId, false);
+      }
+      return { ok: true };
+    }
+
     case "tab_detach_all": {
+      inFlightByTab.clear();
+      syncPulseTimer();
       const storage = await readStorageState();
       for (const tab of storage.attachedTabs) {
         if (!storage.e2eeOnly) {
           sendWsMessage({ type: "tab:detached", tabId: tab.tabId });
         }
+        void clearPageOverlay(tab.tabId);
         await clearTabBadge(tab.tabId);
       }
       await saveAttachedTabs([]);
@@ -1004,8 +1181,8 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
   }
 }
 
-chrome.runtime.onMessage.addListener((message: PopupToBackgroundRequest, _sender, sendResponse) => {
-  void handlePopupRequest(message)
+chrome.runtime.onMessage.addListener((message: PopupToBackgroundRequest, sender, sendResponse) => {
+  void handlePopupRequest(message, sender)
     .then((data) => sendResponse({ ok: true, data }))
     .catch((err) =>
       sendResponse({

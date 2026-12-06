@@ -4,6 +4,7 @@ import {
   generateBrowserIdentity,
   type BrowserIdentity,
 } from "@loopin/protocol";
+import type { TabActivity } from "./activity";
 
 /** What the popup knows about a tab when the user shares it. */
 export interface TabDescriptor {
@@ -17,6 +18,8 @@ export interface TabDescriptor {
 
 export interface LocalAttachedTab extends TabDescriptor {
   activeTabGranted: boolean;
+  /** Local-only recent agent command timestamps for toolbar/popup indicators. */
+  activity?: TabActivity;
 }
 
 export interface PendingDeviceLogin extends TokenDeviceLogin {

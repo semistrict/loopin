@@ -16,6 +16,8 @@
   --success-text: #1f8f45;
   --warning: #ff9f0a;
   --warning-text: #b25f00;
+  --query-text: #2563eb;
+  --mutation-text: #7c3aed;
   --danger: #e5352b;
   --danger-surface: rgba(255, 59, 48, 0.1);
   --switch-off: #e3e3e8;
@@ -43,6 +45,8 @@
     --success-text: #4cd964;
     --warning: #ff9f0a;
     --warning-text: #ffb340;
+    --query-text: #60a5fa;
+    --mutation-text: #a78bfa;
     --danger: #ff6961;
     --danger-surface: rgba(255, 69, 58, 0.14);
     --switch-off: #3a3a3d;
@@ -311,6 +315,16 @@ button.row-text:hover .row-title {
 
 .status-paused {
   color: var(--warning-text);
+  font-weight: 500;
+}
+
+.status-query {
+  color: var(--query-text);
+  font-weight: 500;
+}
+
+.status-mutation {
+  color: var(--mutation-text);
   font-weight: 500;
 }
 

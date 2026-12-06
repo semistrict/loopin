@@ -340,4 +340,49 @@ describe("popup", () => {
 
     await page.close();
   });
+
+  it("shows recent query and mutation activity in tab subtitles", async () => {
+    const now = Date.now();
+    const page = await openPopup(
+      {
+        activeTab: ACTIVE_TAB,
+        state: snapshot({
+          attachedTabs: [
+            {
+              tabId: 11,
+              windowId: 1,
+              url: ACTIVE_TAB.url,
+              title: ACTIVE_TAB.title,
+              activeTabGranted: true,
+              activity: {
+                lastMutationAt: now - 15_000,
+                lastCommandAt: now - 15_000,
+                lastCommandKind: "mutation",
+                lastCommandLabel: 'Clicking "Generate token"',
+              },
+            },
+            {
+              ...STRIPE,
+              activity: {
+                lastQueryAt: now - 5_000,
+                lastCommandAt: now - 5_000,
+                lastCommandKind: "query",
+                lastCommandLabel: "Reading page",
+              },
+            },
+          ],
+        }),
+      },
+      "light",
+      "activity",
+    );
+
+    expect(await page.locator("#current-sub").textContent()).toMatch(/^Mutated \d+s ago · app\.acme\.dev$/);
+    expect(await page.locator("#current-sub .status-mutation").count()).toBe(1);
+    expect(await page.locator("#others-list .row-sub").first().textContent()).toBe(
+      "Queried just now · dashboard.stripe.com",
+    );
+    expect(await page.locator("#others-list .status-query").count()).toBe(1);
+    await page.close();
+  });
 });

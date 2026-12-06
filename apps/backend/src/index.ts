@@ -3,7 +3,7 @@ import { RelaySendRequestSchema, formatTabShareId, parseTabShareId } from "@loop
 import { createBouncerClient, mcpResourceUri } from "./auth";
 import { renderLandingHtml, renderPrivacyHtml } from "./landing";
 import { handleMcpRequest } from "./mcp";
-import { renderTabInstructionsMarkdown } from "./tab-instructions";
+import { renderLoopinSkillMarkdown, renderTabInstructionsMarkdown } from "./tab-instructions";
 
 export { UserDO } from "./user-do";
 
@@ -107,6 +107,17 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
             headers: {
               "Content-Type": "text/html; charset=utf-8",
               "Cache-Control": "public, max-age=60",
+            },
+          });
+        }
+
+        if ((request.method === "GET" || request.method === "HEAD") && pathname === "/skill.md") {
+          const body = renderLoopinSkillMarkdown(env.BOUNCER_ORIGIN);
+          return new Response(request.method === "HEAD" ? null : body, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/markdown; charset=utf-8",
+              "Cache-Control": "public, max-age=300",
             },
           });
         }
