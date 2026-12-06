@@ -13,4 +13,13 @@ describe("agent instructions", () => {
       "https://loopin.semistrict.com/tab/k3v",
     );
   });
+
+  it("appends ?e2ee=1 when encrypted CLI-only mode is enabled", () => {
+    expect(buildTabShareUrl("https://loopin.semistrict.com/", "k3v", { e2eeOnly: true })).toBe(
+      "https://loopin.semistrict.com/tab/k3v?e2ee=1",
+    );
+    expect(buildTabShareMessage("https://loopin.semistrict.com/", "k3v", { e2eeOnly: true })).toBe(
+      "User has shared tab https://loopin.semistrict.com/tab/k3v?e2ee=1",
+    );
+  });
 });

@@ -436,6 +436,22 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect(tabDocText).toContain(`loopin snapshot --tab ${chromeShareId}`);
     expect(tabDocText).toContain(`${env.BOUNCER_ORIGIN}/skill.md`);
 
+    // GET /tab/<shareId>?e2ee=1 presents only the CLI option and hides all mention of MCP
+    const e2eeTabDocRes = await handler.fetch!(
+      new Request(`http://127.0.0.1:8787/tab/${chromeShareId}?e2ee=1`),
+      env,
+      ctx,
+    );
+    expect(e2eeTabDocRes.status).toBe(200);
+    expect(e2eeTabDocRes.headers.get("content-type")).toContain("text/markdown");
+    const e2eeTabDocText = await e2eeTabDocRes.text();
+    expect(e2eeTabDocText).toContain(`loopin snapshot --tab ${chromeShareId}`);
+    expect(e2eeTabDocText).toContain("loopin login");
+    expect(e2eeTabDocText).toContain(`${env.BOUNCER_ORIGIN}/skill.md?e2ee=1`);
+    expect(e2eeTabDocText).not.toMatch(/\bmcp\b/i);
+    expect(e2eeTabDocText).not.toMatch(/mcporter/i);
+    expect(e2eeTabDocText).not.toContain("/mcp");
+
     // GET /skill.md serves the full agent guide so repeated /tab/<id> links stay concise
     const skillRes = await handler.fetch!(
       new Request(`http://127.0.0.1:8787/skill.md`),
@@ -452,6 +468,24 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect(skillText).toContain("Same-origin navigations keep access automatically");
     expect(skillText).toContain("Stop");
     expect(skillText).toContain("ACTIVE_TAB_REQUIRED");
+
+    // GET /skill.md?e2ee=1 presents only the CLI guide and hides all mention of MCP
+    const e2eeSkillRes = await handler.fetch!(
+      new Request(`http://127.0.0.1:8787/skill.md?e2ee=1`),
+      env,
+      ctx,
+    );
+    expect(e2eeSkillRes.status).toBe(200);
+    expect(e2eeSkillRes.headers.get("content-type")).toContain("text/markdown");
+    const e2eeSkillText = await e2eeSkillRes.text();
+    expect(e2eeSkillText).toContain("loopin login");
+    expect(e2eeSkillText).toContain("loopin snapshot --tab <shareId>");
+    expect(e2eeSkillText).toContain("Same-origin navigations keep access automatically");
+    expect(e2eeSkillText).toContain("Stop");
+    expect(e2eeSkillText).toContain("ACTIVE_TAB_REQUIRED");
+    expect(e2eeSkillText).not.toMatch(/\bmcp\b/i);
+    expect(e2eeSkillText).not.toMatch(/mcporter/i);
+    expect(e2eeSkillText).not.toContain("/mcp");
 
     for (const invalid of ["not-a-valid-id", "01m93gnm95f0ervcmmmmpcmnh4"]) {
       const invalidTabDocRes = await handler.fetch!(

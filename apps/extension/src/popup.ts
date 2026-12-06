@@ -1,11 +1,6 @@
 import { formatTabShareId } from "@loopin/protocol";
 import { formatRelativeAge, getRecentActivityKind } from "./activity";
-import {
-  buildEncryptedTabShareCommand,
-  buildEncryptedTabShareMessage,
-  buildTabShareMessage,
-  buildTabShareUrl,
-} from "./agent-instructions";
+import { buildTabShareMessage, buildTabShareUrl } from "./agent-instructions";
 import type { BackgroundStateSnapshot, PopupToBackgroundRequest } from "./background";
 import type { LocalAttachedTab, PairedCliClient, TabDescriptor } from "./storage";
 import { formatHost, isScriptableUrl, monogramFor } from "./tab-display";
@@ -58,11 +53,12 @@ const shareUrl = el<HTMLElement>("share-url");
 const copyBtn = el<HTMLButtonElement>("copy-btn");
 const currentHint = el<HTMLParagraphElement>("current-hint");
 
-const others = el<HTMLDivElement>("others");
+const others = el<HTMLDetailsElement>("others");
 const othersLabel = el<HTMLSpanElement>("others-label");
 const othersList = el<HTMLUListElement>("others-list");
 const stopAllBtn = el<HTMLButtonElement>("stop-all-btn");
 
+const e2eeSummaryTag = el<HTMLSpanElement>("e2ee-summary-tag");
 const e2eeSwitch = el<HTMLButtonElement>("e2ee-switch");
 const e2eeSub = el<HTMLDivElement>("e2ee-sub");
 const certSub = el<HTMLDivElement>("cert-sub");
@@ -89,7 +85,6 @@ let currentState: BackgroundStateSnapshot | null = null;
 let currentActiveTab: chrome.tabs.Tab | null = null;
 let devicePollTimer: ReturnType<typeof setInterval> | null = null;
 let autoRegrantAttempted = false;
-let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 let pairCopyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
 // -----------------------------------------------------------------------------
@@ -242,16 +237,15 @@ function renderCurrentTab(state: BackgroundStateSnapshot): void {
       "Switch on to let your agent see and use this tab. Stays active on this site; switching sites pauses access.";
   } else if (entry.activeTabGranted) {
     const shareId = shareIdFor(state, entry);
-    if (!shareId) {
-      shareUrl.textContent = "Connecting…";
-    } else if (state.e2eeOnly) {
-      shareUrl.textContent = buildEncryptedTabShareCommand(shareId);
-    } else {
-      shareUrl.textContent = buildTabShareUrl(state.backendUrl, shareId).replace(/^https?:\/\//, "");
-    }
+    shareUrl.textContent = shareId
+      ? buildTabShareUrl(state.backendUrl, shareId, { e2eeOnly: state.e2eeOnly }).replace(
+          /^https?:\/\//,
+          "",
+        )
+      : "Connecting…";
     copyBtn.disabled = !shareId;
     currentHint.textContent = state.e2eeOnly
-      ? "End-to-end encrypted via paired CLI. Stays active on this site; switching sites pauses access."
+      ? "Paste the link into your agent. End-to-end encrypted via CLI; stays active on this site."
       : "Paste the link into your agent. Stays active on this site; switching sites pauses access.";
   } else {
     const resume = document.createElement("button");
@@ -353,6 +347,7 @@ function renderEncryption(state: BackgroundStateSnapshot): void {
     newDeviceText.textContent = `${unseenDevices.length} new Bouncer-certified devices connected`;
   }
 
+  e2eeSummaryTag.textContent = state.e2eeOnly ? "CLI only · PQ" : "PQ · ML-KEM-1024";
   e2eeSwitch.setAttribute("aria-checked", String(state.e2eeOnly));
   e2eeSub.textContent = state.e2eeOnly
     ? "Hosted MCP blocked · relay is blind"
@@ -455,7 +450,11 @@ loginBtn.addEventListener("click", () => {
 
 cancelDeviceBtn.addEventListener("click", () => act(() => sendBg({ type: "auth_cancel_device" })));
 logoutBtn.addEventListener("click", () => act(() => sendBg({ type: "auth_logout" })));
-stopAllBtn.addEventListener("click", () => act(() => sendBg({ type: "tab_detach_all" })));
+stopAllBtn.addEventListener("click", (event) => {
+  event.preventDefault();
+  event.stopPropagation();
+  act(() => sendBg({ type: "tab_detach_all" }));
+});
 
 currentSwitch.addEventListener("click", () => {
   const tabId = currentActiveTab?.id;
@@ -502,20 +501,15 @@ copyBtn.addEventListener("click", () => {
   const entry = currentState?.attachedTabs.find((t) => t.tabId === currentActiveTab?.id);
   const shareId = currentState && entry ? shareIdFor(currentState, entry) : null;
   if (!currentState || !shareId) return;
-  const text = currentState.e2eeOnly
-    ? buildEncryptedTabShareMessage(shareId)
-    : buildTabShareMessage(currentState.backendUrl, shareId);
+  const text = buildTabShareMessage(currentState.backendUrl, shareId, {
+    e2eeOnly: currentState.e2eeOnly,
+  });
   void navigator.clipboard
     .writeText(text)
     .then(() => {
       copyBtn.textContent = "Copied";
       copyBtn.toggleAttribute("data-copied", true);
-      if (copyResetTimer) clearTimeout(copyResetTimer);
-      copyResetTimer = setTimeout(() => {
-        copyBtn.textContent = COPY_LABEL;
-        copyBtn.toggleAttribute("data-copied", false);
-        copyResetTimer = null;
-      }, 1_500);
+      window.close();
     })
     .catch((err: unknown) => showError(err instanceof Error ? err.message : String(err)));
 });

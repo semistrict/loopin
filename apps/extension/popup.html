@@ -75,19 +75,25 @@
         </div>
         <p id="current-hint" class="hint"></p>
 
-        <div id="others" class="hidden">
-          <div class="section-label">
-            <span id="others-label">Other shared tabs</span>
+        <details id="others" class="collapsible hidden">
+          <summary id="others-summary" class="section-label collapsible-summary">
+            <span class="summary-title">
+              <span class="chevron" aria-hidden="true"></span>
+              <span id="others-label">Other shared tabs</span>
+            </span>
             <button id="stop-all-btn" class="label-action" type="button">Stop all</button>
-          </div>
+          </summary>
           <ul id="others-list" class="group list"></ul>
-        </div>
+        </details>
 
-        <div id="e2ee-section" class="e2ee-section">
-          <div class="section-label">
-            <span>End-to-end encryption</span>
-            <span class="suite-tag">PQ · ML-KEM-1024</span>
-          </div>
+        <details id="e2ee-section" class="collapsible e2ee-section">
+          <summary id="e2ee-summary" class="section-label collapsible-summary">
+            <span class="summary-title">
+              <span class="chevron" aria-hidden="true"></span>
+              <span>End-to-end encryption</span>
+            </span>
+            <span id="e2ee-summary-tag" class="suite-tag">PQ · ML-KEM-1024</span>
+          </summary>
           <div class="group">
             <div class="row">
               <div class="row-text">
@@ -122,7 +128,7 @@
             </div>
             <ul id="paired-list" class="list paired-list hidden"></ul>
           </div>
-        </div>
+        </details>
 
         <footer class="foot">
           <span id="browser-label"></span>

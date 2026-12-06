@@ -99,10 +99,15 @@ function installChromeStub(scenario: Scenario): void {
   const w = window as unknown as {
     __requests: unknown[];
     __clipboard: string[];
+    __closeCount: number;
     chrome: unknown;
   };
   w.__requests = [];
   w.__clipboard = [];
+  w.__closeCount = 0;
+  window.close = () => {
+    w.__closeCount += 1;
+  };
   w.chrome = {
     runtime: {
       sendMessage: async (request: { type: string }) => {
@@ -197,8 +202,25 @@ describe("popup", () => {
     expect(await page.locator("#current-switch").getAttribute("aria-checked")).toBe("true");
     expect(await page.locator("#share-url").textContent()).toBe(`loopin.example.com/tab/${SHARE_ID}`);
     expect(await page.locator("#conn-label").textContent()).toBe("Connected");
+    expect(await page.locator("#e2ee-section").getAttribute("open")).toBeNull();
+    expect(await page.locator("#e2ee-switch").isVisible()).toBe(false);
+    expect(await page.locator("#others").getAttribute("open")).toBeNull();
+    expect(await page.locator("#others-list").isVisible()).toBe(false);
 
     expect(await page.locator("#others-label").textContent()).toBe("Other shared tabs · 2");
+
+    // Clicking "Stop all" inside the summary triggers detach_all without expanding #others
+    await page.locator("#stop-all-btn").click();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __requests: unknown[] }).__requests.at(-1)))
+      .toEqual({ type: "tab_detach_all" });
+    expect(await page.locator("#others").getAttribute("open")).toBeNull();
+
+    // Expanding #others reveals the other shared tabs
+    await page.locator("#others-label").click();
+    expect(await page.locator("#others").getAttribute("open")).not.toBeNull();
+    expect(await page.locator("#others-list").isVisible()).toBe(true);
+
     const rows = page.locator("#others-list .row");
     expect(await rows.locator(".row-title").allTextContents()).toEqual([
       "Payments – Stripe Dashboard",
@@ -217,6 +239,7 @@ describe("popup", () => {
     expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
       `User has shared tab ${BACKEND}/tab/${SHARE_ID}`,
     ]);
+    expect(await page.evaluate(() => (window as unknown as { __closeCount: number }).__closeCount)).toBe(1);
 
     await rows.nth(1).locator(".switch").click();
     await expect
@@ -319,19 +342,27 @@ describe("popup", () => {
       "e2ee-mode",
     );
 
+    expect(await page.locator("#share-url").textContent()).toBe(`loopin.example.com/tab/${SHARE_ID}?e2ee=1`);
+    expect(await page.locator("#e2ee-section").getAttribute("open")).toBeNull();
+    expect(await page.locator("#e2ee-summary-tag").textContent()).toBe("CLI only · PQ");
+    expect(await page.locator("#e2ee-switch").isVisible()).toBe(false);
+
+    await page.locator("#copy-btn").click();
+    expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
+      `User has shared tab ${BACKEND}/tab/${SHARE_ID}?e2ee=1`,
+    ]);
+    expect(await page.evaluate(() => (window as unknown as { __closeCount: number }).__closeCount)).toBe(1);
+
+    await page.locator("#e2ee-summary").click();
+    expect(await page.locator("#e2ee-section").getAttribute("open")).not.toBeNull();
+    expect(await page.locator("#e2ee-switch").isVisible()).toBe(true);
     expect(await page.locator("#e2ee-switch").getAttribute("aria-checked")).toBe("true");
     expect(await page.locator("#e2ee-sub").textContent()).toBe("Hosted MCP blocked · relay is blind");
-    expect(await page.locator("#share-url").textContent()).toBe(`loopin snapshot --tab ${SHARE_ID}`);
     expect(await page.locator("#pair-cmd").textContent()).toBe("loopin pair lp2.k.testkeyid.testsecret");
     expect(await page.locator("#pair-sub").textContent()).toBe("1 manually paired CLI");
     expect(await page.locator("#cert-sub").textContent()).toBe("Certified · 3f9a-1c07-b2e4-90dd-5a61");
     expect(await page.locator("#paired-list .row-title").textContent()).toBe("macbook-pro");
     expect(await page.locator("#paired-list .paired-fp").textContent()).toBe("1122-3344-5566-7788");
-
-    await page.locator("#copy-btn").click();
-    expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
-      `User has shared encrypted tab ${SHARE_ID} (run: loopin snapshot --tab ${SHARE_ID})`,
-    ]);
 
     await page.locator("#pair-copy-btn").click();
     expect(

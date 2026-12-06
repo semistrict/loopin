@@ -153,9 +153,53 @@ a:focus-visible {
   color: var(--text-tertiary);
 }
 
-#others .section-label,
-.e2ee-section .section-label {
+.collapsible .section-label {
   padding-top: 14px;
+}
+
+.collapsible-summary {
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  align-items: center;
+  border-radius: 6px;
+}
+
+.collapsible-summary::-webkit-details-marker {
+  display: none;
+}
+
+.collapsible-summary:hover {
+  color: var(--text-secondary);
+}
+
+.collapsible-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.collapsible-summary .chevron {
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+  margin-left: 1px;
+}
+
+.collapsible[open] .collapsible-summary .chevron {
+  transform: rotate(45deg);
+}
+
+.collapsible:not([open]) .collapsible-summary {
+  padding-bottom: 2px;
 }
 
 .suite-tag {

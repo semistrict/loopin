@@ -1,5 +1,51 @@
-export function renderTabInstructionsMarkdown(origin: string, shareId: string): string {
+export interface TabInstructionsOptions {
+  e2eeOnly?: boolean;
+}
+
+export function isE2eeOnlyQuery(searchParams: URLSearchParams): boolean {
+  const e2ee = searchParams.get("e2ee");
+  if (e2ee !== null) {
+    const norm = e2ee.toLowerCase();
+    return norm === "" || norm === "1" || norm === "true" || norm === "only";
+  }
+  const cli = searchParams.get("cli");
+  if (cli !== null) {
+    const norm = cli.toLowerCase();
+    return norm === "" || norm === "1" || norm === "true" || norm === "only";
+  }
+  const mode = searchParams.get("mode")?.toLowerCase();
+  return mode === "e2ee" || mode === "cli";
+}
+
+export function renderTabInstructionsMarkdown(
+  origin: string,
+  shareId: string,
+  options: TabInstructionsOptions = {},
+): string {
   const base = origin.replace(/\/+$/, "");
+
+  if (options.e2eeOnly) {
+    const skillUrl = `${base}/skill.md?e2ee=1`;
+    return [
+      "# loopin shared browser tab",
+      "",
+      `The user shared an end-to-end encrypted browser tab with you via loopin (tab ID: \`${shareId}\`).`,
+      "",
+      "## Quick start",
+      "",
+      "Use the open-source post-quantum end-to-end encrypted `loopin` CLI (Cloudflare acts strictly as a blind ciphertext relay):",
+      "",
+      `- **Inspect & select this tab:** \`loopin snapshot --tab ${shareId}\``,
+      `- **Not signed in yet?** Run \`loopin login\` (confirm the displayed code and device fingerprint on Bouncer), then run \`loopin snapshot --tab ${shareId}\`.`,
+      "",
+      "## Extension behavior & full guide",
+      "",
+      `- **Read once per session**: [${skillUrl}](${skillUrl}) — covers \`loopin\` CLI commands, post-quantum end-to-end encryption, same-origin permission persistence, on-page visual cursor & top bar (with user Stop button), and toolbar activity badges.`,
+      "- Quick reminders: same-origin navigations keep access automatically (only switching origins returns `ACTIVE_TAB_REQUIRED`); pass clear `--element` descriptions because they appear live on the user's screen.",
+      "",
+    ].join("\n");
+  }
+
   const mcpUrl = `${base}/mcp`;
   const skillUrl = `${base}/skill.md`;
 
@@ -27,8 +73,60 @@ export function renderTabInstructionsMarkdown(origin: string, shareId: string): 
   ].join("\n");
 }
 
-export function renderLoopinSkillMarkdown(origin: string): string {
+export function renderLoopinSkillMarkdown(
+  origin: string,
+  options: TabInstructionsOptions = {},
+): string {
   const base = origin.replace(/\/+$/, "");
+
+  if (options.e2eeOnly) {
+    return [
+      "---",
+      "name: loopin",
+      "description: Control a user-shared browser tab via the post-quantum end-to-end encrypted loopin CLI with activeTab permissions and live visual feedback.",
+      "---",
+      "",
+      "# loopin Agent Guide",
+      "",
+      "loopin lets an AI agent inspect and drive browser tabs the user explicitly shares via the loopin Chrome extension using the open-source post-quantum end-to-end encrypted `loopin` CLI. All commands, URLs, titles, snapshots, and screenshots are encrypted end-to-end (`ML-KEM-1024 + P-384`, `ML-DSA-87`, `HKDF-SHA-384`, `AES-256-GCM`) so Cloudflare acts strictly as a blind ciphertext relay.",
+      "",
+      "## Setup & CLI commands",
+      "",
+      "- **One-time setup (zero manual pairing via Bouncer Device Certificates):**",
+      "  - Sign in: `loopin login` (confirm the displayed code and device fingerprint on Bouncer). Bouncer certifies your CLI's post-quantum keys automatically; no `loopin pair` step is needed once both your browser and CLI are signed in.",
+      "  - Optional offline fallback: run `loopin pair lp2....` using a pairing token from the extension popup. Manage or revoke devices anytime under **Your devices** on Bouncer.",
+      "- **Commands:**",
+      "  - List shared tabs: `loopin tabs`",
+      "  - Snapshot & select a tab: `loopin snapshot --tab <shareId>` (supports `--interactive` and `--include <pattern>`)",
+      "  - Interact: `loopin click <ref> --element \"<label>\"`, `loopin type <ref> \"<text>\" --element \"<label>\"`, `loopin hover <ref> --element \"<label>\"`, `loopin select-option <ref> <values...> --element \"<label>\"`, `loopin drag <startRef> <endRef>`, `loopin press <key>`, `loopin navigate <url>`, `loopin back`, `loopin forward`, `loopin screenshot --out <file>`, `loopin wait`, `loopin eval \"<fn>\"`",
+      "",
+      "## Permission model (`activeTab`, zero host permissions)",
+      "",
+      "loopin uses Chrome's `activeTab` permission with strictly zero host permissions:",
+      "",
+      "- **Same-origin navigations keep access automatically.** Clicking links, submitting forms, or running `loopin navigate` / `loopin back` / `loopin forward` within the same origin (for example across pages under `https://github.com/settings/...`) preserves `activeTab`. loopin waits for the page load to settle and returns a fresh snapshot directly — do **not** ask the user to click the extension again.",
+      "- **Cross-origin navigations revoke `activeTab`.** Jumping to a different origin (including redirects through an external SSO/OAuth domain) causes Chrome to revoke the grant. The command returns a `navigated` note or `ACTIVE_TAB_REQUIRED`; ask the user to click the loopin toolbar icon once on that tab to resume.",
+      "- **Restricted pages** (`chrome://`, Chrome Web Store, etc.) cannot be scripted (`RESTRICTED_URL`).",
+      "",
+      "## What the user sees while you work",
+      "",
+      "Every command you run produces visible feedback on the user's browser so they stay in the loop:",
+      "",
+      "- **On-page autonomous cursor & glow:** A colored cursor glides across the page to targeted elements, highlights the element, plays click ripples, and shows a subtle viewport edge glow while a command executes (blue for read/query commands, violet for mutations).",
+      "- **Clear `--element` labels matter:** The `--element` description you pass to `loopin click`, `loopin type`, `loopin hover`, `loopin select-option`, `loopin drag`, and `loopin eval` is displayed directly next to the cursor and in the floating top pill. Keep it short and human-readable (e.g. `Generate token`, `Expiration dropdown`).",
+      "- **Floating top status bar & Stop button:** A compact pill at the top of the page shows your live or recent activity (for 3 minutes after a query or mutation) alongside a **Stop** button. If the user clicks **Stop**, the tab detaches immediately and subsequent commands fail with `TAB_NOT_FOUND` — respect that and do not ask to reconnect unless they want to continue.",
+      "- **Chrome toolbar badge:** The loopin toolbar icon reflects live and recent activity (last 3 minutes): blue `QRY` for queries (`loopin snapshot`, `loopin screenshot`, `loopin wait`, `loopin hover`), violet `ACT`/`MUT` for mutations (`loopin click`, `loopin type`, `loopin select-option`, `loopin drag`, `loopin press`, `loopin navigate`, `loopin eval`), green `ON` when idle, and amber `!` when paused after a cross-origin navigation.",
+      "",
+      "## Best practices",
+      "",
+      "- Prefer `loopin snapshot` (optionally with `--interactive` or `--include <pattern>`) over `loopin screenshot` for reading state and locating `ref`s.",
+      "- `loopin screenshot` temporarily hides the loopin overlay during capture so screenshots stay clean.",
+      "- Avoid unnecessary mutations when a read-only command suffices — mutations flip both the on-page bar and toolbar badge to violet for 3 minutes.",
+      "- Never ask the user to bypass passkeys, 2FA, or sudo prompts automatically; pause and let the user complete sensitive confirmations themselves.",
+      "",
+    ].join("\n");
+  }
+
   const mcpUrl = `${base}/mcp`;
 
   return [

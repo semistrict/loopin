@@ -3,7 +3,11 @@ import { RelaySendRequestSchema, formatTabShareId, parseTabShareId } from "@loop
 import { createBouncerClient, mcpResourceUri } from "./auth";
 import { renderLandingHtml, renderPrivacyHtml } from "./landing";
 import { handleMcpRequest } from "./mcp";
-import { renderLoopinSkillMarkdown, renderTabInstructionsMarkdown } from "./tab-instructions";
+import {
+  isE2eeOnlyQuery,
+  renderLoopinSkillMarkdown,
+  renderTabInstructionsMarkdown,
+} from "./tab-instructions";
 
 export { UserDO } from "./user-do";
 
@@ -156,7 +160,8 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         }
 
         if ((request.method === "GET" || request.method === "HEAD") && pathname === "/skill.md") {
-          const body = renderLoopinSkillMarkdown(env.BOUNCER_ORIGIN);
+          const e2eeOnly = isE2eeOnlyQuery(url.searchParams);
+          const body = renderLoopinSkillMarkdown(env.BOUNCER_ORIGIN, { e2eeOnly });
           return new Response(request.method === "HEAD" ? null : body, {
             status: 200,
             headers: {
@@ -176,7 +181,8 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
             });
           }
           const shareId = formatTabShareId(ref.browserPrefix, ref.tabId);
-          const body = renderTabInstructionsMarkdown(env.BOUNCER_ORIGIN, shareId);
+          const e2eeOnly = isE2eeOnlyQuery(url.searchParams);
+          const body = renderTabInstructionsMarkdown(env.BOUNCER_ORIGIN, shareId, { e2eeOnly });
           return new Response(request.method === "HEAD" ? null : body, {
             status: 200,
             headers: {
