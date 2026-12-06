@@ -1,6 +1,5 @@
 import { ServerToExtensionMessageSchema, type ExtensionToServerMessage } from "@loopin/protocol";
-import { BouncerError } from "@bouncer/client";
-import { BouncerTokenClient, type TokenSession } from "@bouncer/client/token";
+import { BouncerError, BouncerTokenClient, type TokenSession } from "@bouncer/client/token";
 import {
   BACKEND_URL,
   detectBrowserName,
