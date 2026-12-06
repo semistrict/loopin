@@ -12,7 +12,9 @@
   ],
   "vars": {
     "BOUNCER_ISSUER": "https://bouncer.semistrict.com",
-    "BOUNCER_ORIGIN": "https://loopin.semistrict.com"
+    "BOUNCER_ORIGIN": "https://loopin.semistrict.com",
+    // Comma-separated origins allowed to call the /auth routes cross-origin (the published extension).
+    "EXTENSION_ORIGINS": "chrome-extension://bckkdkglbcghhkppcpdigcpgjccdggig"
   },
   "secrets": {
     "required": ["BOUNCER_ORIGIN_SEED"]

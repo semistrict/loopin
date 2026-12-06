@@ -63,18 +63,20 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
       const url = new URL(request.url);
       const { pathname } = url;
 
-      if (request.method === "OPTIONS") {
-        return new Response(null, { status: 204, headers: corsHeaders(request) });
-      }
-
       const bouncer = createBouncerClient(env, { fetch: deps.fetchImpl, cache });
 
       try {
-        // bouncer.json, MCP protected resource metadata, and the extension's /auth/* routes. The
-        // SDK throws on every request when the origin key is unusable, so a misconfigured deploy
-        // fails loudly instead of publishing a document Bouncer would reject.
+        // bouncer.json, MCP protected resource metadata, and the extension's /auth/* routes. These
+        // fail (500) when the origin seed is unusable rather than publish a document Bouncer
+        // would reject.
         const handled = await bouncer.handleRequest(request);
-        if (handled) return withCors(request, handled);
+        if (handled) return handled;
+
+        // Preflights for loopin's own routes (/mcp from browser-based MCP clients); the SDK
+        // answers those for its routes from `corsOrigins`.
+        if (request.method === "OPTIONS") {
+          return new Response(null, { status: 204, headers: corsHeaders(request) });
+        }
 
         if ((request.method === "GET" || request.method === "HEAD") && pathname === "/") {
           const html = renderLandingHtml(env.BOUNCER_ORIGIN);

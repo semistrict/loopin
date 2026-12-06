@@ -1,4 +1,4 @@
-import type { BouncerSession, DeviceStart } from "./bouncer-session";
+import type { TokenDeviceLogin, TokenSession } from "@bouncer/client/token";
 
 /** What the popup knows about a tab when the user shares it. */
 export interface TabDescriptor {
@@ -14,12 +14,12 @@ export interface LocalAttachedTab extends TabDescriptor {
   activeTabGranted: boolean;
 }
 
-export interface PendingDeviceLogin extends DeviceStart {
+export interface PendingDeviceLogin extends TokenDeviceLogin {
   startedAt: number;
 }
 
 export interface ExtensionStorageState {
-  session: BouncerSession | null;
+  session: TokenSession | null;
   pendingDeviceLogin: PendingDeviceLogin | null;
   attachedTabs: LocalAttachedTab[];
   /** Share ID prefix the server assigned this browser for the signed-in user. */
@@ -87,7 +87,7 @@ export async function readStorageState(): Promise<ExtensionStorageState> {
   }
 
   return {
-    session: (raw[STORAGE_KEYS.session] as BouncerSession | undefined) ?? null,
+    session: (raw[STORAGE_KEYS.session] as TokenSession | undefined) ?? null,
     pendingDeviceLogin:
       (raw[STORAGE_KEYS.pendingDeviceLogin] as PendingDeviceLogin | undefined) ?? null,
     attachedTabs,
@@ -113,7 +113,7 @@ export async function saveBrowserPrefix(prefix: string | null): Promise<void> {
   await chrome.storage.local.set({ [STORAGE_KEYS.browserPrefix]: prefix });
 }
 
-export async function saveSession(session: BouncerSession | null): Promise<void> {
+export async function saveSession(session: TokenSession | null): Promise<void> {
   if (!session) {
     await chrome.storage.local.remove(STORAGE_KEYS.session);
     return;

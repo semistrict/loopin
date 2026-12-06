@@ -19,7 +19,8 @@ import {
 
 const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
-const EXTENSION_ORIGIN = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+/** The published extension, the only origin in `EXTENSION_ORIGINS`. */
+const EXTENSION_ORIGIN = "chrome-extension://bckkdkglbcghhkppcpdigcpgjccdggig";
 
 describe("/.well-known/bouncer.json", () => {
   it("publishes loopin's ML-DSA-65 key and its policy sealed to Bouncer, without auth", async () => {
@@ -63,15 +64,19 @@ describe("/.well-known/bouncer.json", () => {
     expect(await res.text()).toBe("");
   });
 
-  it("fails every request when the origin seed secret is missing", async () => {
+  it("fails bouncer.json and sign-in when the origin seed secret is missing", async () => {
     const bouncer = await createTestBouncerIdentity();
     const handler = createAppHandler({ fetchImpl: bouncer.mockFetch });
     const brokenEnv = { ...env, BOUNCER_ORIGIN_SEED: "" };
 
-    for (const path of ["/.well-known/bouncer.json", "/health"]) {
-      const res = await handler.fetch!(new Request(`${env.BOUNCER_ORIGIN}${path}`), brokenEnv, ctx);
-      expect(res.status).toBe(500);
-    }
+    const wellKnown = await handler.fetch!(
+      new Request(`${env.BOUNCER_ORIGIN}/.well-known/bouncer.json`),
+      brokenEnv,
+      ctx,
+    );
+    expect(wellKnown.status).toBe(500);
+    const start = await handler.fetch!(postJson("/auth/device/start", {}), brokenEnv, ctx);
+    expect(start.status).toBe(500);
   });
 });
 
@@ -94,6 +99,42 @@ describe("MCP protected resource metadata", () => {
 });
 
 describe("extension token-mode session", () => {
+  it("answers CORS preflights for the published extension only", async () => {
+    const bouncer = await createTestBouncerIdentity();
+    const handler = createAppHandler({ fetchImpl: bouncer.mockFetch });
+    const preflight = (origin: string) =>
+      handler.fetch!(
+        new Request(`${env.BOUNCER_ORIGIN}/auth/refresh`, {
+          method: "OPTIONS",
+          headers: {
+            Origin: origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization",
+          },
+        }),
+        env,
+        ctx,
+      );
+
+    const allowed = await preflight(EXTENSION_ORIGIN);
+    expect(allowed.status).toBe(204);
+    expect(allowed.headers.get("Access-Control-Allow-Origin")).toBe(EXTENSION_ORIGIN);
+    expect(allowed.headers.get("Access-Control-Allow-Headers")).toBe("Authorization, Content-Type");
+
+    const other = await preflight("chrome-extension://abcdefghijklmnopabcdefghijklmnop");
+    expect(other.headers.get("Access-Control-Allow-Origin")).toBeNull();
+  });
+
+  it("serves no cookie sign-in routes", async () => {
+    const bouncer = await createTestBouncerIdentity();
+    const handler = createAppHandler({ fetchImpl: bouncer.mockFetch });
+
+    for (const path of ["/auth/login", "/auth/callback"]) {
+      const res = await handler.fetch!(new Request(`${env.BOUNCER_ORIGIN}${path}`), env, ctx);
+      expect(res.status).toBe(404);
+    }
+  });
+
   it("signs in through device login as loopin's native client, with CORS for the extension", async () => {
     const bouncer = await createTestBouncerIdentity();
     const handler = createAppHandler({ fetchImpl: bouncer.mockFetch });

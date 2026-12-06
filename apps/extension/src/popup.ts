@@ -171,8 +171,8 @@ function renderSignedOut(state: BackgroundStateSnapshot): void {
   welcomeState.classList.toggle("hidden", Boolean(pending));
   deviceState.classList.toggle("hidden", !pending);
   if (pending) {
-    deviceCode.textContent = pending.user_code;
-    deviceLink.href = pending.verification_uri_complete;
+    deviceCode.textContent = pending.userCode;
+    deviceLink.href = pending.verificationUriComplete;
   }
 }
 

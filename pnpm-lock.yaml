@@ -48,15 +48,15 @@ importers:
 
   apps/extension:
     dependencies:
+      '@bouncer/client':
+        specifier: file:/tmp/loopin-bouncer-client/bouncer-client-0.5.0.tgz
+        version: file:../../../../../../tmp/loopin-bouncer-client/bouncer-client-0.5.0.tgz
       '@loopin/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
       acorn:
         specifier: ^8.19.0
         version: 8.19.0
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
     devDependencies:
       '@types/chrome':
         specifier: ^0.0.312
@@ -96,7 +96,7 @@ importers:
 packages:
 
   '@bouncer/client@file:../../../../../../tmp/loopin-bouncer-client/bouncer-client-0.5.0.tgz':
-    resolution: {integrity: sha512-MVYaiykbyCv6zH0XXwtnogswWAngWwkL6vuxrqNgignFOJfF0xBX8JGDi/HI6T+x9sVDMLCcX0awC9hXnWpgyA==, tarball: file:../../../../../../tmp/loopin-bouncer-client/bouncer-client-0.5.0.tgz}
+    resolution: {integrity: sha512-+g3/Cst8CSMCOkRNLRqdm/SGWzxwgREMmFPBoO10J65nnzznR6NTreqqLV0W8hPmCrz/nmsDpZyknHuM8AbuBg==, tarball: file:../../../../../../tmp/loopin-bouncer-client/bouncer-client-0.5.0.tgz}
     version: 0.5.0
 
   '@cloudflare/kv-asset-handler@0.5.1':

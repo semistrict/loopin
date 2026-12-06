@@ -1,6 +1,6 @@
 import { ServerToExtensionMessageSchema, type ExtensionToServerMessage } from "@loopin/protocol";
-import * as bouncerSession from "./bouncer-session";
-import type { BouncerSession } from "./bouncer-session";
+import { BouncerError } from "@bouncer/client";
+import { BouncerTokenClient, type TokenSession } from "@bouncer/client/token";
 import {
   BACKEND_URL,
   detectBrowserName,
@@ -43,6 +43,17 @@ const RECONNECT_MAX_MS = 30_000;
 const SESSION_REFRESH_MARGIN_MS = 60_000;
 
 const BROWSER_NAME = detectBrowserName();
+
+/** loopin's backend serves the Bouncer SDK's token-mode routes (device login, refresh, logout). */
+const bouncer = new BouncerTokenClient({ appOrigin: BACKEND_URL });
+
+/**
+ * Whether Bouncer (through loopin's backend) refused the request for good: a denied, expired, or
+ * ended login or session. Network failures and 5xx answers are worth retrying instead.
+ */
+function isRefusal(err: unknown): boolean {
+  return err instanceof BouncerError && err.status !== undefined && err.status < 500;
+}
 
 let ws: WebSocket | null = null;
 let wsStatus: WsConnectionStatus = "disconnected";
@@ -139,7 +150,7 @@ async function updateBadges(): Promise<void> {
   }
 }
 
-async function getValidSession(): Promise<BouncerSession | null> {
+async function getValidSession(): Promise<TokenSession | null> {
   const state = await readStorageState();
   const session = state.session;
   if (!session) return null;
@@ -149,15 +160,17 @@ async function getValidSession(): Promise<BouncerSession | null> {
   }
 
   try {
-    const refreshed = await bouncerSession.refreshSession(session.token);
+    const refreshed = await bouncer.refresh(session.token);
     await saveSession(refreshed);
-    if (!refreshed) {
-      // Bouncer refused the session (revoked, or from before a Bouncer upgrade): sign in again.
-      lastError = "Your loopin session has ended. Please sign in again.";
-    }
     return refreshed;
-  } catch {
-    lastError = "Unable to refresh your session. Please check your connection.";
+  } catch (err) {
+    if (isRefusal(err)) {
+      // Bouncer refused the session (revoked, or from before a Bouncer upgrade): sign in again.
+      await saveSession(null);
+      lastError = "Your loopin session has ended. Please sign in again.";
+    } else {
+      lastError = "Unable to refresh your session. Please check your connection.";
+    }
     return null;
   }
 }
@@ -359,7 +372,7 @@ async function runDevicePollStep(): Promise<void> {
     return;
   }
 
-  if (Date.now() > pending.startedAt + pending.expires_in * 1000) {
+  if (Date.now() > pending.startedAt + pending.expiresIn * 1000) {
     await savePendingDeviceLogin(null);
     lastError = "Sign-in code expired. Please try again.";
     stopDevicePolling();
@@ -369,7 +382,10 @@ async function runDevicePollStep(): Promise<void> {
   let nextDelayMs = Math.max(2, pending.interval) * 1000;
 
   try {
-    const poll = await bouncerSession.pollDeviceLogin(pending.device_token, pending.interval);
+    const poll = await bouncer.pollDeviceLoginOnce({
+      deviceToken: pending.deviceToken,
+      interval: pending.interval,
+    });
     if (poll.status === "approved") {
       await saveSession(poll.session);
       await savePendingDeviceLogin(null);
@@ -378,18 +394,18 @@ async function runDevicePollStep(): Promise<void> {
       await ensureWebSocketConnected();
       return;
     }
-    if (poll.status === "failed") {
-      lastError = poll.message;
-      await savePendingDeviceLogin(null);
-      stopDevicePolling();
-      return;
-    }
     if (poll.interval !== pending.interval) {
       // Bouncer asked to slow down: keep the longer interval for every later poll.
       await savePendingDeviceLogin({ ...pending, interval: poll.interval });
       nextDelayMs = Math.max(2, poll.interval) * 1000;
     }
-  } catch {
+  } catch (err) {
+    if (isRefusal(err)) {
+      lastError = err instanceof Error ? err.message : "Sign-in failed. Please try again.";
+      await savePendingDeviceLogin(null);
+      stopDevicePolling();
+      return;
+    }
     lastError = "Unable to complete sign-in. Retrying...";
   }
 
@@ -398,14 +414,14 @@ async function runDevicePollStep(): Promise<void> {
 
 async function startDeviceLogin(): Promise<PendingDeviceLogin> {
   const pending: PendingDeviceLogin = {
-    ...(await bouncerSession.startDeviceLogin()),
+    ...(await bouncer.startDeviceLogin()),
     startedAt: Date.now(),
   };
 
   await savePendingDeviceLogin(pending);
   lastError = null;
 
-  await chrome.tabs.create({ url: pending.verification_uri_complete });
+  await chrome.tabs.create({ url: pending.verificationUriComplete });
 
   devicePollingActive = true;
   scheduleNextDevicePoll(Math.max(2, pending.interval) * 1000);
@@ -497,7 +513,7 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
       const storage = await readStorageState();
       if (storage.session) {
         try {
-          await bouncerSession.logout(storage.session.token);
+          await bouncer.logout(storage.session.token);
         } catch {
           // Best-effort remote revocation
         }
