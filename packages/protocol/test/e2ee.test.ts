@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  BrowserIdentitySchema,
+  CliIdentitySchema,
   PQ_PAIR_SUITE,
   PQ_RPC_SUITE,
   formatKeyFingerprint,
@@ -21,6 +23,9 @@ import {
 describe("loopin post-quantum hybrid E2EE (ML-KEM-1024+P-384 + ML-DSA-87 + AES-256-GCM)", () => {
   it("round-trips compact lp2 pairing tokens directly and inside a pasted command", async () => {
     const browser = await generateBrowserIdentity();
+    const cli = await generateCliIdentity();
+    expect(BrowserIdentitySchema.parse(browser)).toEqual(browser);
+    expect(CliIdentitySchema.parse(cli)).toEqual(cli);
     const secret = generatePairingSecret();
     const token = formatPairingToken({
       browserPrefix: "k",

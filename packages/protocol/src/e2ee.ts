@@ -88,7 +88,8 @@ export const BrowserIdentitySchema = z.object({
   suite: z.literal(PQ_RPC_SUITE),
   keyId: z.string().min(40).max(64),
   kemPublicKey: z.string().min(100),
-  kemSecretKey: z.string().min(100),
+  /** 32-byte ML-KEM-1024+P-384 hybrid root seed (43 chars base64url). */
+  kemSecretKey: z.string().min(40),
   signPublicKey: z.string().min(100),
   signSecretKey: z.string().min(100),
 });

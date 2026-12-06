@@ -154,14 +154,24 @@ export async function getOrCreateBrowserId(): Promise<string> {
   return created;
 }
 
+let pendingBrowserIdentity: Promise<BrowserIdentity> | null = null;
+
 /** Long-term post-quantum identity (ML-KEM-1024+P-384 + ML-DSA-87), persisted locally only. */
 export async function getOrCreateBrowserIdentity(): Promise<BrowserIdentity> {
-  const raw = await chrome.storage.local.get(STORAGE_KEYS.e2eeIdentity);
-  const parsed = BrowserIdentitySchema.safeParse(raw[STORAGE_KEYS.e2eeIdentity]);
-  if (parsed.success) return parsed.data;
-  const created = await generateBrowserIdentity();
-  await chrome.storage.local.set({ [STORAGE_KEYS.e2eeIdentity]: created });
-  return created;
+  if (pendingBrowserIdentity) return pendingBrowserIdentity;
+  pendingBrowserIdentity = (async () => {
+    const raw = await chrome.storage.local.get(STORAGE_KEYS.e2eeIdentity);
+    const parsed = BrowserIdentitySchema.safeParse(raw[STORAGE_KEYS.e2eeIdentity]);
+    if (parsed.success) return parsed.data;
+    const created = await generateBrowserIdentity();
+    await chrome.storage.local.set({ [STORAGE_KEYS.e2eeIdentity]: created });
+    return created;
+  })();
+  try {
+    return await pendingBrowserIdentity;
+  } finally {
+    pendingBrowserIdentity = null;
+  }
 }
 
 export async function saveBrowserPrefix(prefix: string | null): Promise<void> {
