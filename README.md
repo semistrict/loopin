@@ -37,13 +37,13 @@ pnpm test
    pnpm dev:backend
    ```
 
-2. Build (or watch) the Chrome extension:
+2. Build the Chrome extension into `~/.loopin/extension`, one directory for every checkout and worktree:
 
    ```bash
-   pnpm dev:extension
+   pnpm install:extension
    ```
 
-3. Load `apps/extension/dist` as an unpacked extension at `chrome://extensions`. The manifest's `key` gives it the published extension's ID wherever the directory is: the one origin the backend's `/auth` routes answer (`EXTENSION_ORIGINS`).
+3. Load `~/.loopin/extension` once as an unpacked extension at `chrome://extensions`. To update it, run the command again from any worktree and reload loopin there. The manifest's `key` gives the build the published extension's ID wherever its directory is: the one origin the backend's `/auth` routes answer (`EXTENSION_ORIGINS`). `pnpm dev:extension` watches into `apps/extension/dist` instead, for a build you load from the worktree you are working in.
 4. Open the loopin popup on any webpage, click **Sign in**, then switch on **This tab**.
 5. Click **Copy** and paste the short share link (e.g. `https://loopin.semistrict.com/tab/k3v`) into your agent. The link serves agent instructions; its ID is this browser's one-character prefix plus the Chrome tab ID in base32.
 

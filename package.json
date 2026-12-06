@@ -10,6 +10,7 @@
     "dev:backend": "pnpm --filter @loopin/backend dev",
     "dev:extension": "pnpm --filter @loopin/extension dev",
     "build": "pnpm -r build",
+    "install:extension": "pnpm --filter @loopin/extension run install:local",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "deploy:backend": "pnpm --filter @loopin/backend run deploy",
