@@ -433,6 +433,7 @@ describe("loopin MCP server & per-user UserDO", () => {
     const tabDocText = await tabDocRes.text();
     expect(tabDocText).toContain(`tab=${chromeShareId}`);
     expect(tabDocText).toContain("npx -y mcporter call");
+    expect(tabDocText).toContain(`loopin snapshot --tab ${chromeShareId}`);
     expect(tabDocText).toContain(`${env.BOUNCER_ORIGIN}/skill.md`);
 
     // GET /skill.md serves the full agent guide so repeated /tab/<id> links stay concise
@@ -444,6 +445,10 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect(skillRes.status).toBe(200);
     expect(skillRes.headers.get("content-type")).toContain("text/markdown");
     const skillText = await skillRes.text();
+    expect(skillText).toContain("Stick with what is already set up");
+    expect(skillText).toContain("loopin pair");
+    expect(skillText).toContain("loopin mcp");
+    expect(skillText).toContain("E2EE_REQUIRED");
     expect(skillText).toContain("Same-origin navigations keep access automatically");
     expect(skillText).toContain("Stop");
     expect(skillText).toContain("ACTIVE_TAB_REQUIRED");
