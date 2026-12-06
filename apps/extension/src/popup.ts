@@ -39,10 +39,16 @@ const welcomeState = el<HTMLDivElement>("welcome-state");
 const deviceState = el<HTMLDivElement>("device-state");
 const loginBtn = el<HTMLButtonElement>("login-btn");
 const deviceCode = el<HTMLDivElement>("device-code");
+const deviceFpWrap = el<HTMLDivElement>("device-fp-wrap");
+const deviceFingerprint = el<HTMLElement>("device-fingerprint");
 const deviceLink = el<HTMLAnchorElement>("device-link");
 const cancelDeviceBtn = el<HTMLButtonElement>("cancel-device-btn");
 
 const viewSignedIn = el<HTMLElement>("view-signed-in");
+const newDeviceBanner = el<HTMLDivElement>("new-device-banner");
+const newDeviceText = el<HTMLDivElement>("new-device-text");
+const newDeviceBouncerLink = el<HTMLAnchorElement>("new-device-bouncer-link");
+const dismissDeviceBtn = el<HTMLButtonElement>("dismiss-device-btn");
 const currentIcon = el<HTMLSpanElement>("current-icon");
 const currentTitle = el<HTMLDivElement>("current-title");
 const currentSub = el<HTMLDivElement>("current-sub");
@@ -59,6 +65,8 @@ const stopAllBtn = el<HTMLButtonElement>("stop-all-btn");
 
 const e2eeSwitch = el<HTMLButtonElement>("e2ee-switch");
 const e2eeSub = el<HTMLDivElement>("e2ee-sub");
+const certSub = el<HTMLDivElement>("cert-sub");
+const manageDevicesLink = el<HTMLAnchorElement>("manage-devices-link");
 const pairSub = el<HTMLDivElement>("pair-sub");
 const pairBtn = el<HTMLButtonElement>("pair-btn");
 const pairPanel = el<HTMLDivElement>("pair-panel");
@@ -203,6 +211,8 @@ function renderSignedOut(state: BackgroundStateSnapshot): void {
   if (pending) {
     deviceCode.textContent = pending.userCode;
     deviceLink.href = pending.verificationUriComplete;
+    deviceFpWrap.classList.toggle("hidden", !pending.deviceFingerprint);
+    deviceFingerprint.textContent = pending.deviceFingerprint ?? "";
   }
 }
 
@@ -330,16 +340,35 @@ function renderPairedClient(client: PairedCliClient): HTMLLIElement {
 }
 
 function renderEncryption(state: BackgroundStateSnapshot): void {
+  const bouncerHome = `${state.bouncerIssuer.replace(/\/+$/, "")}/`;
+  manageDevicesLink.href = bouncerHome;
+  newDeviceBouncerLink.href = bouncerHome;
+
+  const unseenDevices = state.knownCertifiedDevices.filter((d) => d.unseen);
+  newDeviceBanner.classList.toggle("hidden", unseenDevices.length === 0);
+  if (unseenDevices.length === 1) {
+    const dev = unseenDevices[0]!;
+    newDeviceText.textContent = `New device connected: ${dev.name} (${dev.fingerprint})`;
+  } else if (unseenDevices.length > 1) {
+    newDeviceText.textContent = `${unseenDevices.length} new Bouncer-certified devices connected`;
+  }
+
   e2eeSwitch.setAttribute("aria-checked", String(state.e2eeOnly));
   e2eeSub.textContent = state.e2eeOnly
     ? "Hosted MCP blocked · relay is blind"
     : "Hosted MCP + encrypted CLI";
 
+  certSub.textContent = state.deviceCertified
+    ? state.browserFingerprint
+      ? `Certified · ${state.browserFingerprint}`
+      : "Certified · zero-pairing E2EE active"
+    : "Sign out & back in for zero-pairing E2EE";
+
   const count = state.pairedClients.length;
   pairSub.textContent =
     count === 0
-      ? "No paired CLIs"
-      : `${count} paired CLI${count === 1 ? "" : "s"}`;
+      ? "Optional offline fallback"
+      : `${count} manually paired CLI${count === 1 ? "" : "s"}`;
 
   const pairing = state.activePairing;
   pairPanel.classList.toggle("hidden", !pairing);
@@ -445,6 +474,10 @@ pairBtn.addEventListener("click", () => {
 
 pairCancelBtn.addEventListener("click", () => {
   act(() => sendBg({ type: "pair_cancel" }));
+});
+
+dismissDeviceBtn.addEventListener("click", () => {
+  act(() => sendBg({ type: "dismiss_device_notices" }));
 });
 
 pairCopyBtn.addEventListener("click", () => {

@@ -123,16 +123,16 @@ export async function createTestBouncerIdentity(
   const opaqueTokens = new Map<string, Record<string, unknown>>();
   const introspectionRequests: Array<{ authorization: string | null; form: URLSearchParams }> = [];
 
-  /** Mints an opaque `bat_` access token for `sub`, issued for loopin's MCP resource. */
-  function issueOpaqueAccessToken(sub: string): string {
+  /** Mints an opaque `bat_` access token for `sub` (defaults to loopin's MCP resource). */
+  function issueOpaqueAccessToken(sub: string, aud = `${env.BOUNCER_ORIGIN}/mcp`): string {
     const nowSec = Math.floor(Date.now() / 1000);
     const token = `bat_${crypto.randomUUID()}`;
     opaqueTokens.set(token, {
       iss: env.BOUNCER_ISSUER,
-      aud: `${env.BOUNCER_ORIGIN}/mcp`,
+      aud,
       sub,
-      client_id: "dcr_test_client",
-      scope: "openid",
+      client_id: aud === env.BOUNCER_ORIGIN ? env.BOUNCER_ORIGIN : "dcr_test_client",
+      scope: "openid offline_access",
       actor_type: "user",
       role: "member",
       roles: ["member"],

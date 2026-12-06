@@ -22,6 +22,7 @@ export default defineConfig({
       external: [
         ...nodeBuiltins,
         "@bouncer/client",
+        "@bouncer/client/device",
         "@bouncer/client/token",
         "@modelcontextprotocol/sdk",
         /^@modelcontextprotocol\/sdk\//,

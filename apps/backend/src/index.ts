@@ -1,4 +1,4 @@
-import { BouncerError, createBouncerClientCache } from "@bouncer/client";
+import { BouncerError, createBouncerClientCache, type BouncerClient } from "@bouncer/client";
 import { RelaySendRequestSchema, formatTabShareId, parseTabShareId } from "@loopin/protocol";
 import { createBouncerClient, mcpResourceUri } from "./auth";
 import { renderLandingHtml, renderPrivacyHtml } from "./landing";
@@ -51,6 +51,50 @@ function withCors(request: Request, response: Response): Response {
     statusText: response.statusText,
     headers,
   });
+}
+
+function extractBearerOrQueryToken(request: Request, allowQueryToken: boolean): string | null {
+  const authHeader = request.headers.get("Authorization");
+  if (authHeader) {
+    const match = authHeader.match(/^Bearer\s+(\S+)$/i);
+    if (match?.[1]) return match[1];
+  }
+  if (allowQueryToken) {
+    const url = new URL(request.url);
+    return url.searchParams.get("access_token") ?? url.searchParams.get("session_token");
+  }
+  return null;
+}
+
+/**
+ * Authenticates `/ws` and `/relay/*` requests from either:
+ * 1. Direct `BouncerDeviceClient` native access tokens (`bat_...` / JWT for `aud = origin`), or
+ * 2. Legacy web-layer token-mode sessions (`bws1....`).
+ */
+async function authenticateDeviceOrSession(
+  bouncer: BouncerClient,
+  request: Request,
+  options: { allowQueryToken?: boolean } = {},
+): Promise<{ sub: string } | null> {
+  const token = extractBearerOrQueryToken(request, options.allowQueryToken ?? false);
+  if (!token) return null;
+
+  if (token.startsWith("bws1.")) {
+    const { user } = await bouncer.getSession(request, {
+      allowQueryToken: options.allowQueryToken,
+    });
+    return user ? { sub: user.sub } : null;
+  }
+
+  try {
+    const claims = await bouncer.verifyAccessToken(token);
+    return claims.sub ? { sub: claims.sub } : null;
+  } catch (err) {
+    if (err instanceof BouncerError) {
+      return null;
+    }
+    throw err;
+  }
 }
 
 export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): ExportedHandler<Env> {
@@ -167,7 +211,7 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         // End-to-End Encrypted Dumb Relay Endpoints (CLI <-> Extension)
         // ---------------------------------------------------------------------
         if (request.method === "GET" && pathname === "/relay/peers") {
-          const { user } = await bouncer.getSession(request);
+          const user = await authenticateDeviceOrSession(bouncer, request);
           if (!user) {
             return jsonResponse(
               request,
@@ -181,7 +225,7 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         }
 
         if (request.method === "POST" && pathname === "/relay/send") {
-          const { user } = await bouncer.getSession(request);
+          const user = await authenticateDeviceOrSession(bouncer, request);
           if (!user) {
             return jsonResponse(
               request,
@@ -215,10 +259,12 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         }
 
         // ---------------------------------------------------------------------
-        // Extension WebSocket Endpoint (token-mode Bouncer session -> Per-User UserDO)
+        // Extension WebSocket Endpoint (Bouncer Device Token or Session -> UserDO)
         // ---------------------------------------------------------------------
         if (request.method === "GET" && pathname === "/ws") {
-          const { user } = await bouncer.getSession(request, { allowQueryToken: true });
+          const user = await authenticateDeviceOrSession(bouncer, request, {
+            allowQueryToken: true,
+          });
           if (!user) {
             return jsonResponse(
               request,

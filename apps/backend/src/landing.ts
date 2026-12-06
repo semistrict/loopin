@@ -231,15 +231,13 @@ export function renderLandingHtml(origin: string): string {
         <p>
           Every command and response is encrypted end-to-end with post-quantum
           <code>ML-KEM-1024 + P-384</code>, <code>ML-DSA-87</code>, <code>HKDF-SHA-384</code>, and
-          <code>AES-256-GCM</code> after a one-time out-of-band pairing code.
+          <code>AES-256-GCM</code>. Bouncer certifies each device’s public keys when you sign in—so
+          there’s zero manual pairing, and you can revoke any device anytime under
+          <strong>Your devices</strong> on Bouncer.
         </p>
         <div class="code-row">
           <code id="cli-login">loopin login</code>
           <button type="button" data-copy="cli-login">Copy</button>
-        </div>
-        <div class="code-row">
-          <code id="cli-pair">loopin pair &lt;code-from-extension-popup&gt;</code>
-          <button type="button" data-copy="cli-pair">Copy</button>
         </div>
         <div class="code-row">
           <code id="cli-mcp">claude mcp add loopin -- loopin mcp</code>

@@ -52,11 +52,18 @@ const FIGMA_BROKEN_ICON = {
 function snapshot(overrides: Partial<BackgroundStateSnapshot>): BackgroundStateSnapshot {
   return {
     backendUrl: BACKEND,
+    bouncerIssuer: "https://bouncer.example.com",
     mcpUrl: `${BACKEND}/mcp`,
     browserName: "Chrome",
     session: {
-      token: "bws1.session",
-      refreshAt: Math.floor(Date.now() / 1000) + 300,
+      kind: "device",
+      accessToken: "bat_test",
+      refreshToken: "brt_test",
+      expiresAt: Date.now() + 300_000,
+      deviceCert: "mock.device.cert",
+      deviceId: "dev_browser_1",
+      deviceCertExp: Math.floor(Date.now() / 1000) + 86400,
+      fingerprint: "3f9a-1c07-b2e4-90dd-5a61",
       user: {
         sub: "u1",
         role: "member",
@@ -72,7 +79,9 @@ function snapshot(overrides: Partial<BackgroundStateSnapshot>): BackgroundStateS
     browserPrefix: BROWSER_PREFIX,
     e2eeOnly: false,
     pairedClients: [],
-    browserFingerprint: "A1B2-C3D4-E5F6-0718",
+    knownCertifiedDevices: [],
+    deviceCertified: true,
+    browserFingerprint: "3f9a-1c07-b2e4-90dd-5a61",
     activePairing: null,
     wsStatus: "connected",
     lastError: null,
@@ -314,7 +323,8 @@ describe("popup", () => {
     expect(await page.locator("#e2ee-sub").textContent()).toBe("Hosted MCP blocked · relay is blind");
     expect(await page.locator("#share-url").textContent()).toBe(`loopin snapshot --tab ${SHARE_ID}`);
     expect(await page.locator("#pair-cmd").textContent()).toBe("loopin pair lp2.k.testkeyid.testsecret");
-    expect(await page.locator("#pair-sub").textContent()).toBe("1 paired CLI");
+    expect(await page.locator("#pair-sub").textContent()).toBe("1 manually paired CLI");
+    expect(await page.locator("#cert-sub").textContent()).toBe("Certified · 3f9a-1c07-b2e4-90dd-5a61");
     expect(await page.locator("#paired-list .row-title").textContent()).toBe("macbook-pro");
     expect(await page.locator("#paired-list .paired-fp").textContent()).toBe("1122-3344-5566-7788");
 
@@ -384,5 +394,65 @@ describe("popup", () => {
     );
     expect(await page.locator("#others-list .status-query").count()).toBe(1);
     await page.close();
+  });
+
+  it("shows device fingerprint during login and new Bouncer-certified device notices", async () => {
+    const loginPage = await openPopup(
+      {
+        activeTab: ACTIVE_TAB,
+        state: snapshot({
+          session: null,
+          wsStatus: "disconnected",
+          pendingDeviceLogin: {
+            deviceCode: "dc_1",
+            userCode: "ABCD-EFGH",
+            verificationUri: "https://bouncer.example.com/device",
+            verificationUriComplete: "https://bouncer.example.com/device?code=ABCD-EFGH",
+            expiresIn: 600,
+            interval: 5,
+            deviceFingerprint: "3f9a-1c07-b2e4-90dd-5a61",
+            startedAt: Date.now(),
+          },
+        }),
+      },
+      "light",
+      "device-login-fp",
+    );
+    expect(await loginPage.locator("#device-code").textContent()).toBe("ABCD-EFGH");
+    expect(await loginPage.locator("#device-fingerprint").textContent()).toBe(
+      "3f9a-1c07-b2e4-90dd-5a61",
+    );
+    await loginPage.close();
+
+    const noticePage = await openPopup(
+      {
+        activeTab: ACTIVE_TAB,
+        state: snapshot({
+          knownCertifiedDevices: [
+            {
+              deviceId: "dev_cli_new",
+              name: "dev-vps",
+              fingerprint: "aaaa-bbbb-cccc-dddd-eeee",
+              firstSeenAt: Date.now(),
+              lastSeenAt: Date.now(),
+              unseen: true,
+            },
+          ],
+        }),
+      },
+      "dark",
+      "new-device-notice",
+    );
+    expect(await noticePage.locator("#new-device-banner").isVisible()).toBe(true);
+    expect(await noticePage.locator("#new-device-text").textContent()).toBe(
+      "New device connected: dev-vps (aaaa-bbbb-cccc-dddd-eeee)",
+    );
+    await noticePage.locator("#dismiss-device-btn").click();
+    await expect
+      .poll(() =>
+        noticePage.evaluate(() => (window as unknown as { __requests: unknown[] }).__requests.at(-1)),
+      )
+      .toEqual({ type: "dismiss_device_notices" });
+    await noticePage.close();
   });
 });

@@ -81,6 +81,10 @@ export const ExtensionToServerMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("tabs:clear_plaintext"),
   }),
   z.object({
+    type: z.literal("peer:announce"),
+    deviceCert: z.string().min(40),
+  }),
+  z.object({
     type: z.literal("relay:response"),
     envelope: EncryptedEnvelopeSchema,
   }),

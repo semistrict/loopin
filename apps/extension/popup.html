@@ -32,8 +32,12 @@
 
         <div id="device-state" class="group intro hidden">
           <h1 class="intro-title">Approve sign-in</h1>
-          <p class="intro-text">Confirm this code in the Bouncer tab that just opened.</p>
+          <p class="intro-text">Confirm this code and device fingerprint in the Bouncer tab.</p>
           <div id="device-code" class="device-code">----</div>
+          <div id="device-fp-wrap" class="device-fp-wrap hidden">
+            <span class="device-fp-label">Device fingerprint</span>
+            <code id="device-fingerprint" class="device-fp"></code>
+          </div>
           <div class="btn-row">
             <a id="device-link" class="btn btn-primary" target="_blank" rel="noreferrer">Open Bouncer</a>
             <button id="cancel-device-btn" class="btn btn-plain" type="button">Cancel</button>
@@ -44,6 +48,16 @@
 
       <!-- Signed-in view -->
       <section id="view-signed-in" class="signed-in hidden">
+        <div id="new-device-banner" class="notice hidden" role="status">
+          <div class="notice-body">
+            <div id="new-device-text" class="notice-title"></div>
+            <div class="notice-links">
+              <a id="new-device-bouncer-link" class="inline-action" target="_blank" rel="noreferrer">Manage on Bouncer</a>
+              <button id="dismiss-device-btn" class="label-action muted" type="button">Dismiss</button>
+            </div>
+          </div>
+        </div>
+
         <div class="section-label">This tab</div>
         <div class="group">
           <div class="row">
@@ -84,8 +98,15 @@
             </div>
             <div class="row row-sep">
               <div class="row-text">
-                <div class="row-title">CLI pairing</div>
-                <div id="pair-sub" class="row-sub">No paired CLIs</div>
+                <div class="row-title">Bouncer device cert</div>
+                <div id="cert-sub" class="row-sub">Auto-trusts your Bouncer devices</div>
+              </div>
+              <a id="manage-devices-link" class="label-action muted" target="_blank" rel="noreferrer">Your devices</a>
+            </div>
+            <div class="row row-sep">
+              <div class="row-text">
+                <div class="row-title">Manual CLI pairing</div>
+                <div id="pair-sub" class="row-sub">Optional offline fallback</div>
               </div>
               <button id="pair-btn" class="btn btn-sm btn-secondary" type="button">Pair CLI</button>
             </div>

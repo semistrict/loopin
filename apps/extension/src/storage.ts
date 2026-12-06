@@ -1,4 +1,5 @@
-import type { TokenDeviceLogin, TokenSession } from "@bouncer/client/token";
+import type { BouncerUser } from "@bouncer/client/device";
+import type { TokenSession } from "@bouncer/client/token";
 import {
   BrowserIdentitySchema,
   generateBrowserIdentity,
@@ -22,11 +23,54 @@ export interface LocalAttachedTab extends TabDescriptor {
   activity?: TabActivity;
 }
 
-export interface PendingDeviceLogin extends TokenDeviceLogin {
+/** Direct-to-Bouncer keyed device session (`@bouncer/client/device`), carrying a signed `deviceCert`. */
+export interface DeviceSession {
+  kind: "device";
+  user: BouncerUser;
+  accessToken: string;
+  refreshToken: string;
+  /** Access token expiry in epoch milliseconds. */
+  expiresAt: number;
+  /** Bouncer ML-DSA-65 signed device certificate (`bouncer-device-cert+jwt`). */
+  deviceCert: string;
+  /** Bouncer-derived stable `dev_...` ID for this browser+keys. */
+  deviceId: string;
+  /** Certificate expiry in Unix seconds. */
+  deviceCertExp: number;
+  /** 80-bit JCS fingerprint shown on Bouncer's approval & "Your devices" screens. */
+  fingerprint: string;
+}
+
+export type ExtensionSession = DeviceSession | TokenSession;
+
+export function isDeviceSession(session: ExtensionSession | null | undefined): session is DeviceSession {
+  return Boolean(session && "kind" in session && session.kind === "device");
+}
+
+export interface PendingDeviceLogin {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  verificationUriComplete: string;
+  expiresIn: number;
+  interval: number;
+  /** JCS fingerprint matching Bouncer's `/device` approval confirmation prompt. */
+  deviceFingerprint: string;
   startedAt: number;
 }
 
-/** A paired CLI authorized to send post-quantum E2EE commands to this browser. */
+/** A Bouncer-certified CLI device that has connected to this browser over zero-pairing PQ E2EE. */
+export interface KnownCertifiedDevice {
+  deviceId: string;
+  name: string;
+  fingerprint: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  /** True until the user dismisses the "New device connected" notice in the popup. */
+  unseen: boolean;
+}
+
+/** A manually paired CLI (`lp2` out-of-band pairing fallback). */
 export interface PairedCliClient {
   keyId: string;
   signPublicKey: string;
@@ -44,7 +88,7 @@ export interface PendingPairing {
 }
 
 export interface ExtensionStorageState {
-  session: TokenSession | null;
+  session: ExtensionSession | null;
   pendingDeviceLogin: PendingDeviceLogin | null;
   attachedTabs: LocalAttachedTab[];
   /** Share ID prefix the server assigned this browser for the signed-in user. */
@@ -52,12 +96,19 @@ export interface ExtensionStorageState {
   /** When true, refuses plaintext hosted MCP commands and never sends tab metadata to Cloudflare. */
   e2eeOnly: boolean;
   pairedClients: PairedCliClient[];
+  knownCertifiedDevices: KnownCertifiedDevice[];
   pendingPairing: PendingPairing | null;
 }
 
-export const BACKEND_URL = (
-  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
-    ?.VITE_BACKEND_URL || "https://loopin.semistrict.com"
+const envVars = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
+
+export const BACKEND_URL = (envVars?.VITE_BACKEND_URL || "https://loopin.semistrict.com").replace(
+  /\/+$/,
+  "",
+);
+
+export const BOUNCER_ISSUER = (
+  envVars?.VITE_BOUNCER_ISSUER || "https://bouncer.semistrict.com"
 ).replace(/\/+$/, "");
 
 const STORAGE_KEYS = {
@@ -72,6 +123,7 @@ const STORAGE_KEYS = {
   e2eeIdentity: "loopin_e2ee_identity",
   e2eeOnly: "loopin_e2ee_only",
   pairedClients: "loopin_paired_clients",
+  knownCertifiedDevices: "loopin_known_certified_devices",
   pendingPairing: "loopin_pending_pairing",
 } as const;
 
@@ -106,6 +158,7 @@ export async function readStorageState(): Promise<ExtensionStorageState> {
     STORAGE_KEYS.browserPrefix,
     STORAGE_KEYS.e2eeOnly,
     STORAGE_KEYS.pairedClients,
+    STORAGE_KEYS.knownCertifiedDevices,
     STORAGE_KEYS.pendingPairing,
   ]);
 
@@ -128,18 +181,30 @@ export async function readStorageState(): Promise<ExtensionStorageState> {
     await chrome.storage.local.remove(STORAGE_KEYS.pendingPairing);
   }
 
+  // Drop old token-mode pendingDeviceLogin entries that lack `deviceCode`
+  let pendingDeviceLogin =
+    (raw[STORAGE_KEYS.pendingDeviceLogin] as PendingDeviceLogin | undefined) ?? null;
+  if (pendingDeviceLogin && typeof pendingDeviceLogin.deviceCode !== "string") {
+    pendingDeviceLogin = null;
+    await chrome.storage.local.remove(STORAGE_KEYS.pendingDeviceLogin);
+  }
+
   const pairedClients = Array.isArray(raw[STORAGE_KEYS.pairedClients])
     ? (raw[STORAGE_KEYS.pairedClients] as PairedCliClient[])
     : [];
 
+  const knownCertifiedDevices = Array.isArray(raw[STORAGE_KEYS.knownCertifiedDevices])
+    ? (raw[STORAGE_KEYS.knownCertifiedDevices] as KnownCertifiedDevice[])
+    : [];
+
   return {
-    session: (raw[STORAGE_KEYS.session] as TokenSession | undefined) ?? null,
-    pendingDeviceLogin:
-      (raw[STORAGE_KEYS.pendingDeviceLogin] as PendingDeviceLogin | undefined) ?? null,
+    session: (raw[STORAGE_KEYS.session] as ExtensionSession | undefined) ?? null,
+    pendingDeviceLogin,
     attachedTabs,
     browserPrefix: (raw[STORAGE_KEYS.browserPrefix] as string | undefined) ?? null,
     e2eeOnly: raw[STORAGE_KEYS.e2eeOnly] === true,
     pairedClients,
+    knownCertifiedDevices,
     pendingPairing,
   };
 }
@@ -182,7 +247,7 @@ export async function saveBrowserPrefix(prefix: string | null): Promise<void> {
   await chrome.storage.local.set({ [STORAGE_KEYS.browserPrefix]: prefix });
 }
 
-export async function saveSession(session: TokenSession | null): Promise<void> {
+export async function saveSession(session: ExtensionSession | null): Promise<void> {
   if (!session) {
     await chrome.storage.local.remove(STORAGE_KEYS.session);
     return;
@@ -216,6 +281,14 @@ export async function savePairedClients(clients: PairedCliClient[]): Promise<voi
     return;
   }
   await chrome.storage.local.set({ [STORAGE_KEYS.pairedClients]: clients });
+}
+
+export async function saveKnownCertifiedDevices(devices: KnownCertifiedDevice[]): Promise<void> {
+  if (devices.length === 0) {
+    await chrome.storage.local.remove(STORAGE_KEYS.knownCertifiedDevices);
+    return;
+  }
+  await chrome.storage.local.set({ [STORAGE_KEYS.knownCertifiedDevices]: devices });
 }
 
 export async function savePendingPairing(pending: PendingPairing | null): Promise<void> {

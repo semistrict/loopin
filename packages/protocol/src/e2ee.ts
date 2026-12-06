@@ -1,3 +1,4 @@
+import type { DeviceKeys, VerifiedDeviceCert } from "@bouncer/client/device";
 import { ml_kem1024_p384 } from "@noble/post-quantum/hybrid.js";
 import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { z } from "zod";
@@ -16,6 +17,8 @@ import { isBrowserPrefix } from "./ids";
 export const E2EE_PROTOCOL_VERSION = 2 as const;
 export const PQ_RPC_SUITE = "MLKEM1024-P384+MLDSA87+AES256GCM" as const;
 export const PQ_PAIR_SUITE = "PQ-PSK256+MLDSA87+AES256GCM" as const;
+export const PQ_KEM_ALG = "ML-KEM-1024+P-384" as const;
+export const PQ_SIG_ALG = "ML-DSA-87" as const;
 
 const PROTOCOL_DOMAIN = "loopin-pq-e2ee-v2";
 const REQUEST_KEY_INFO = "loopin:pq:request";
@@ -122,6 +125,12 @@ export const EncryptedEnvelopeSchema = z.object({
   envelopeId: z.string().min(8).max(128),
   /** Sender's SHA-384-derived 256-bit keyId (base64url). */
   senderKeyId: z.string().min(40).max(64),
+  /** Optional Bouncer device_id of the sender (bound into KDF, AAD, and ML-DSA-87 signature). */
+  senderDeviceId: z.string().min(4).max(128).optional(),
+  /** Optional Bouncer device_id of the intended recipient (bound into KDF, AAD, and signature). */
+  recipientDeviceId: z.string().min(4).max(128).optional(),
+  /** Optional Bouncer-signed device certificate (bouncer-device-cert+jwt) for zero-pairing auth. */
+  senderCert: z.string().min(40).optional(),
   /** ML-KEM-1024 + P-384 hybrid ciphertext (present on rpc:request). */
   kemCiphertext: z.string().min(100).optional(),
   /** 12-byte AES-256-GCM nonce (base64url). */
@@ -182,6 +191,116 @@ export async function generateCliIdentity(): Promise<CliIdentity> {
     keyId,
     signPublicKey,
     signSecretKey,
+  };
+}
+
+/** Builds the Bouncer `device_keys` bundle certified for a browser extension install. */
+export function buildBrowserDeviceKeys(identity: BrowserIdentity): DeviceKeys {
+  return {
+    suite: PQ_RPC_SUITE,
+    key_id: identity.keyId,
+    sig: { alg: PQ_SIG_ALG, pub: identity.signPublicKey },
+    kem: { alg: PQ_KEM_ALG, pub: identity.kemPublicKey },
+  };
+}
+
+/** Builds the Bouncer `device_keys` bundle certified for a CLI install. */
+export function buildCliDeviceKeys(identity: CliIdentity): DeviceKeys {
+  return {
+    suite: PQ_RPC_SUITE,
+    key_id: identity.keyId,
+    sig: { alg: PQ_SIG_ALG, pub: identity.signPublicKey },
+  };
+}
+
+export interface CertifiedBrowserPeer {
+  deviceId: string;
+  deviceName: string;
+  fingerprint: string;
+  keyId: string;
+  kemPublicKey: string;
+  signPublicKey: string;
+  iat: number;
+  exp: number;
+}
+
+export interface CertifiedCliPeer {
+  deviceId: string;
+  deviceName: string;
+  fingerprint: string;
+  keyId: string;
+  signPublicKey: string;
+  iat: number;
+  exp: number;
+}
+
+/**
+ * Validates loopin's suite, ML-DSA-87 signing key, ML-KEM-1024+P-384 KEM key, and SHA-384
+ * key_id commitment inside a Bouncer-verified browser device certificate.
+ */
+export async function extractCertifiedBrowserPeer(
+  cert: VerifiedDeviceCert,
+): Promise<CertifiedBrowserPeer> {
+  const { deviceKeys } = cert;
+  if (deviceKeys.suite !== PQ_RPC_SUITE) {
+    throw new Error(`Unsupported browser E2EE suite: ${deviceKeys.suite}`);
+  }
+  if (deviceKeys.sig.alg !== PQ_SIG_ALG) {
+    throw new Error(`Unsupported browser signing algorithm: ${deviceKeys.sig.alg}`);
+  }
+  const kemRaw = deviceKeys.kem;
+  if (
+    !kemRaw ||
+    typeof kemRaw !== "object" ||
+    Array.isArray(kemRaw) ||
+    kemRaw.alg !== PQ_KEM_ALG ||
+    typeof kemRaw.pub !== "string"
+  ) {
+    throw new Error(`Browser device cert missing valid ${PQ_KEM_ALG} KEM key`);
+  }
+  decodeFixedBytes(deviceKeys.sig.pub, DSA_PUBLIC_KEY_BYTES, "ML-DSA-87 public key");
+  decodeFixedBytes(kemRaw.pub, KEM_PUBLIC_KEY_BYTES, "ML-KEM-1024+P-384 public key");
+  const expectedKeyId = await computeBrowserKeyId(kemRaw.pub, deviceKeys.sig.pub);
+  if (expectedKeyId !== deviceKeys.key_id) {
+    throw new Error("Browser device cert key_id does not match certified PQ public keys");
+  }
+  return {
+    deviceId: cert.deviceId,
+    deviceName: cert.deviceName ?? "Browser",
+    fingerprint: cert.fingerprint,
+    keyId: deviceKeys.key_id,
+    kemPublicKey: kemRaw.pub,
+    signPublicKey: deviceKeys.sig.pub,
+    iat: cert.iat,
+    exp: cert.exp,
+  };
+}
+
+/**
+ * Validates loopin's suite, ML-DSA-87 signing key, and SHA-384 key_id commitment inside a
+ * Bouncer-verified CLI device certificate.
+ */
+export async function extractCertifiedCliPeer(cert: VerifiedDeviceCert): Promise<CertifiedCliPeer> {
+  const { deviceKeys } = cert;
+  if (deviceKeys.suite !== PQ_RPC_SUITE) {
+    throw new Error(`Unsupported CLI E2EE suite: ${deviceKeys.suite}`);
+  }
+  if (deviceKeys.sig.alg !== PQ_SIG_ALG) {
+    throw new Error(`Unsupported CLI signing algorithm: ${deviceKeys.sig.alg}`);
+  }
+  decodeFixedBytes(deviceKeys.sig.pub, DSA_PUBLIC_KEY_BYTES, "ML-DSA-87 public key");
+  const expectedKeyId = await computeCliKeyId(deviceKeys.sig.pub);
+  if (expectedKeyId !== deviceKeys.key_id) {
+    throw new Error("CLI device cert key_id does not match certified ML-DSA-87 public key");
+  }
+  return {
+    deviceId: cert.deviceId,
+    deviceName: cert.deviceName ?? "CLI",
+    fingerprint: cert.fingerprint,
+    keyId: deviceKeys.key_id,
+    signPublicKey: deviceKeys.sig.pub,
+    iat: cert.iat,
+    exp: cert.exp,
   };
 }
 
@@ -247,8 +366,19 @@ async function deriveDirectionalKeys(params: {
   envelopeId: string;
   initiatorKeyId: string;
   responderKeyId: string;
+  initiatorDeviceId?: string;
+  responderDeviceId?: string;
   bindingBytes?: Uint8Array;
 }): Promise<{ requestKey: CryptoKey; responseKey: CryptoKey }> {
+  const deviceBinding =
+    params.initiatorDeviceId || params.responderDeviceId
+      ? concatBytes(
+          encoder.encode("|"),
+          encoder.encode(params.initiatorDeviceId ?? ""),
+          encoder.encode("|"),
+          encoder.encode(params.responderDeviceId ?? ""),
+        )
+      : new Uint8Array(0);
   const transcript = concatBytes(
     encoder.encode(PROTOCOL_DOMAIN),
     encoder.encode("|"),
@@ -258,6 +388,7 @@ async function deriveDirectionalKeys(params: {
     encoder.encode("|"),
     decodeFixedBytes(params.initiatorKeyId, KEY_ID_BYTES, "initiator keyId"),
     decodeFixedBytes(params.responderKeyId, KEY_ID_BYTES, "responder keyId"),
+    deviceBinding,
     params.bindingBytes ?? new Uint8Array(0),
   );
   const salt = await sha384(transcript);
@@ -301,19 +432,23 @@ function buildAad(params: {
   envelopeId: string;
   senderKeyId: string;
   recipientKeyId: string;
+  senderDeviceId?: string;
+  recipientDeviceId?: string;
   kemCiphertextHashB64u?: string;
 }): Uint8Array {
-  return encoder.encode(
-    JSON.stringify([
-      E2EE_PROTOCOL_VERSION,
-      params.suite,
-      params.kind,
-      params.envelopeId,
-      params.senderKeyId,
-      params.recipientKeyId,
-      params.kemCiphertextHashB64u ?? "",
-    ]),
-  );
+  const fields: unknown[] = [
+    E2EE_PROTOCOL_VERSION,
+    params.suite,
+    params.kind,
+    params.envelopeId,
+    params.senderKeyId,
+    params.recipientKeyId,
+    params.kemCiphertextHashB64u ?? "",
+  ];
+  if (params.senderDeviceId || params.recipientDeviceId) {
+    fields.push(params.senderDeviceId ?? "", params.recipientDeviceId ?? "");
+  }
+  return encoder.encode(JSON.stringify(fields));
 }
 
 function buildSignatureInput(aad: Uint8Array, iv: Uint8Array, ciphertext: Uint8Array): Uint8Array {
@@ -725,6 +860,9 @@ export async function sealRpcRequestEnvelope<T>(params: {
   cliIdentity: CliIdentity;
   browserKeyId: string;
   browserKemPublicKey: string;
+  senderDeviceId?: string;
+  recipientDeviceId?: string;
+  senderCert?: string;
   payload: T;
   now?: number;
 }): Promise<SealedRpcRequestResult> {
@@ -746,6 +884,8 @@ export async function sealRpcRequestEnvelope<T>(params: {
     envelopeId,
     initiatorKeyId: params.cliIdentity.keyId,
     responderKeyId: params.browserKeyId,
+    initiatorDeviceId: params.senderDeviceId,
+    responderDeviceId: params.recipientDeviceId,
     bindingBytes: kemCiphertextBytes,
   });
 
@@ -757,6 +897,8 @@ export async function sealRpcRequestEnvelope<T>(params: {
     envelopeId,
     senderKeyId: params.cliIdentity.keyId,
     recipientKeyId: params.browserKeyId,
+    senderDeviceId: params.senderDeviceId,
+    recipientDeviceId: params.recipientDeviceId,
     kemCiphertextHashB64u,
   });
 
@@ -785,6 +927,9 @@ export async function sealRpcRequestEnvelope<T>(params: {
       kind: "rpc:request",
       envelopeId,
       senderKeyId: params.cliIdentity.keyId,
+      ...(params.senderDeviceId ? { senderDeviceId: params.senderDeviceId } : {}),
+      ...(params.recipientDeviceId ? { recipientDeviceId: params.recipientDeviceId } : {}),
+      ...(params.senderCert ? { senderCert: params.senderCert } : {}),
       kemCiphertext: base64UrlEncode(kemCiphertextBytes),
       iv: base64UrlEncode(iv),
       ciphertext: base64UrlEncode(ciphertext),
@@ -800,6 +945,8 @@ export async function openRpcRequestEnvelope<T>(params: {
   browserIdentity: BrowserIdentity;
   cliSignPublicKey: string;
   expectedSenderKeyId: string;
+  expectedSenderDeviceId?: string;
+  expectedRecipientDeviceId?: string;
   now?: number;
   maxClockSkewMs?: number;
 }): Promise<{
@@ -814,6 +961,18 @@ export async function openRpcRequestEnvelope<T>(params: {
   }
   if (envelope.senderKeyId !== params.expectedSenderKeyId) {
     throw new Error("rpc:request senderKeyId mismatch");
+  }
+  if (
+    params.expectedSenderDeviceId !== undefined &&
+    envelope.senderDeviceId !== params.expectedSenderDeviceId
+  ) {
+    throw new Error("rpc:request senderDeviceId mismatch");
+  }
+  if (
+    params.expectedRecipientDeviceId !== undefined &&
+    envelope.recipientDeviceId !== params.expectedRecipientDeviceId
+  ) {
+    throw new Error("rpc:request recipientDeviceId mismatch");
   }
   if (!envelope.kemCiphertext || !envelope.signature) {
     throw new Error("rpc:request missing kemCiphertext or signature");
@@ -840,6 +999,8 @@ export async function openRpcRequestEnvelope<T>(params: {
     envelopeId: envelope.envelopeId,
     senderKeyId: envelope.senderKeyId,
     recipientKeyId: params.browserIdentity.keyId,
+    senderDeviceId: envelope.senderDeviceId,
+    recipientDeviceId: envelope.recipientDeviceId,
     kemCiphertextHashB64u,
   });
 
@@ -859,6 +1020,8 @@ export async function openRpcRequestEnvelope<T>(params: {
     envelopeId: envelope.envelopeId,
     initiatorKeyId: envelope.senderKeyId,
     responderKeyId: params.browserIdentity.keyId,
+    initiatorDeviceId: envelope.senderDeviceId,
+    responderDeviceId: envelope.recipientDeviceId,
     bindingBytes: kemCiphertextBytes,
   });
 
@@ -889,6 +1052,8 @@ export async function sealRpcResponseEnvelope<T>(params: {
   envelopeId: string;
   browserIdentity: BrowserIdentity;
   cliKeyId: string;
+  senderDeviceId?: string;
+  recipientDeviceId?: string;
   kemCiphertextHashB64u: string;
   responseKey: CryptoKey;
   payload: T;
@@ -903,6 +1068,8 @@ export async function sealRpcResponseEnvelope<T>(params: {
     envelopeId: params.envelopeId,
     senderKeyId: params.browserIdentity.keyId,
     recipientKeyId: params.cliKeyId,
+    senderDeviceId: params.senderDeviceId,
+    recipientDeviceId: params.recipientDeviceId,
     kemCiphertextHashB64u: params.kemCiphertextHashB64u,
   });
 
@@ -929,6 +1096,8 @@ export async function sealRpcResponseEnvelope<T>(params: {
     kind: "rpc:response",
     envelopeId: params.envelopeId,
     senderKeyId: params.browserIdentity.keyId,
+    ...(params.senderDeviceId ? { senderDeviceId: params.senderDeviceId } : {}),
+    ...(params.recipientDeviceId ? { recipientDeviceId: params.recipientDeviceId } : {}),
     iv: base64UrlEncode(iv),
     ciphertext: base64UrlEncode(ciphertext),
     signature: base64UrlEncode(signature),
@@ -941,6 +1110,8 @@ export async function openRpcResponseEnvelope<T>(params: {
   expectedBrowserKeyId: string;
   browserSignPublicKey: string;
   cliKeyId: string;
+  expectedSenderDeviceId?: string;
+  expectedRecipientDeviceId?: string;
   kemCiphertextHashB64u: string;
   responseKey: CryptoKey;
   now?: number;
@@ -955,6 +1126,18 @@ export async function openRpcResponseEnvelope<T>(params: {
   }
   if (envelope.senderKeyId !== params.expectedBrowserKeyId) {
     throw new Error("rpc:response senderKeyId mismatch");
+  }
+  if (
+    params.expectedSenderDeviceId !== undefined &&
+    envelope.senderDeviceId !== params.expectedSenderDeviceId
+  ) {
+    throw new Error("rpc:response senderDeviceId mismatch");
+  }
+  if (
+    params.expectedRecipientDeviceId !== undefined &&
+    envelope.recipientDeviceId !== params.expectedRecipientDeviceId
+  ) {
+    throw new Error("rpc:response recipientDeviceId mismatch");
   }
   if (!envelope.signature) {
     throw new Error("rpc:response missing ML-DSA-87 signature");
@@ -975,6 +1158,8 @@ export async function openRpcResponseEnvelope<T>(params: {
     envelopeId: envelope.envelopeId,
     senderKeyId: params.expectedBrowserKeyId,
     recipientKeyId: params.cliKeyId,
+    senderDeviceId: envelope.senderDeviceId,
+    recipientDeviceId: envelope.recipientDeviceId,
     kemCiphertextHashB64u: params.kemCiphertextHashB64u,
   });
 

@@ -4,6 +4,10 @@ import {
   CliIdentitySchema,
   PQ_PAIR_SUITE,
   PQ_RPC_SUITE,
+  buildBrowserDeviceKeys,
+  buildCliDeviceKeys,
+  extractCertifiedBrowserPeer,
+  extractCertifiedCliPeer,
   formatKeyFingerprint,
   formatPairingToken,
   generateBrowserIdentity,
@@ -218,5 +222,110 @@ describe("loopin post-quantum hybrid E2EE (ML-KEM-1024+P-384 + ML-DSA-87 + AES-2
         expectedSenderKeyId: cli.keyId,
       }),
     ).rejects.toThrow(/clock skew/);
+  });
+
+  it("validates Bouncer certified device_keys bundles and binds sender/recipient device_ids", async () => {
+    const browser = await generateBrowserIdentity();
+    const cli = await generateCliIdentity();
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const browserPeer = await extractCertifiedBrowserPeer({
+      sub: "usr_1",
+      clientId: "https://loopin.semistrict.com",
+      deviceId: "dev_browser_1234567890",
+      deviceName: "Chrome",
+      deviceKeys: buildBrowserDeviceKeys(browser),
+      fingerprint: "1111-2222-3333-4444-5555",
+      privateApp: false,
+      iat: nowSec,
+      exp: nowSec + 86400,
+    });
+    expect(browserPeer.kemPublicKey).toBe(browser.kemPublicKey);
+    expect(browserPeer.signPublicKey).toBe(browser.signPublicKey);
+
+    const cliPeer = await extractCertifiedCliPeer({
+      sub: "usr_1",
+      clientId: "https://loopin.semistrict.com",
+      deviceId: "dev_cli_0987654321",
+      deviceName: "macbook",
+      deviceKeys: buildCliDeviceKeys(cli),
+      fingerprint: "aaaa-bbbb-cccc-dddd-eeee",
+      privateApp: false,
+      iat: nowSec,
+      exp: nowSec + 86400,
+    });
+    expect(cliPeer.signPublicKey).toBe(cli.signPublicKey);
+
+    // Tampered key_id inside certified bundle is rejected
+    await expect(
+      extractCertifiedBrowserPeer({
+        sub: "usr_1",
+        clientId: "https://loopin.semistrict.com",
+        deviceId: "dev_bad",
+        deviceName: "Bad",
+        deviceKeys: { ...buildBrowserDeviceKeys(browser), key_id: cli.keyId },
+        fingerprint: "1111-2222-3333-4444-5555",
+        privateApp: false,
+        iat: nowSec,
+        exp: nowSec + 86400,
+      }),
+    ).rejects.toThrow(/key_id/);
+
+    // Device IDs are cryptographically bound into both request and response transcripts
+    const sealedReq = await sealRpcRequestEnvelope({
+      cliIdentity: cli,
+      browserKeyId: browserPeer.keyId,
+      browserKemPublicKey: browserPeer.kemPublicKey,
+      senderDeviceId: cliPeer.deviceId,
+      recipientDeviceId: browserPeer.deviceId,
+      senderCert: "mock.device.cert.token.value.that.is.long.enough",
+      payload: { type: "tabs:list" },
+    });
+
+    // Wrong expectedRecipientDeviceId rejected
+    await expect(
+      openRpcRequestEnvelope({
+        envelope: sealedReq.envelope,
+        browserIdentity: browser,
+        cliSignPublicKey: cliPeer.signPublicKey,
+        expectedSenderKeyId: cliPeer.keyId,
+        expectedSenderDeviceId: cliPeer.deviceId,
+        expectedRecipientDeviceId: "dev_other_browser",
+      }),
+    ).rejects.toThrow(/recipientDeviceId/);
+
+    const openedReq = await openRpcRequestEnvelope<{ type: string }>({
+      envelope: sealedReq.envelope,
+      browserIdentity: browser,
+      cliSignPublicKey: cliPeer.signPublicKey,
+      expectedSenderKeyId: cliPeer.keyId,
+      expectedSenderDeviceId: cliPeer.deviceId,
+      expectedRecipientDeviceId: browserPeer.deviceId,
+    });
+    expect(openedReq.payload).toEqual({ type: "tabs:list" });
+
+    const sealedRes = await sealRpcResponseEnvelope({
+      envelopeId: sealedReq.envelope.envelopeId,
+      browserIdentity: browser,
+      cliKeyId: cliPeer.keyId,
+      senderDeviceId: browserPeer.deviceId,
+      recipientDeviceId: cliPeer.deviceId,
+      kemCiphertextHashB64u: openedReq.kemCiphertextHashB64u,
+      responseKey: openedReq.responseKey,
+      payload: { type: "tabs:list", tabs: [] },
+    });
+
+    const openedRes = await openRpcResponseEnvelope<{ type: string }>({
+      envelope: sealedRes,
+      expectedEnvelopeId: sealedReq.envelope.envelopeId,
+      expectedBrowserKeyId: browserPeer.keyId,
+      browserSignPublicKey: browserPeer.signPublicKey,
+      cliKeyId: cliPeer.keyId,
+      expectedSenderDeviceId: browserPeer.deviceId,
+      expectedRecipientDeviceId: cliPeer.deviceId,
+      kemCiphertextHashB64u: sealedReq.kemCiphertextHashB64u,
+      responseKey: sealedReq.responseKey,
+    });
+    expect(openedRes.payload.type).toBe("tabs:list");
   });
 });

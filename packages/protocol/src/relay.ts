@@ -7,6 +7,8 @@ export const RelayErrorCodeSchema = z.enum([
   "PEER_DISCONNECTED",
   "RELAY_TIMEOUT",
   "UNPAIRED_CLIENT",
+  "CERT_EXPIRED",
+  "CERT_INVALID",
   "PAIRING_NOT_ACTIVE",
   "PAIRING_EXPIRED",
   "DECRYPTION_FAILED",
@@ -86,6 +88,8 @@ export type EncryptedRpcResponse = z.infer<typeof EncryptedRpcResponseSchema>;
 export const RelayPeerInfoSchema = z.object({
   browserPrefix: z.string().length(1),
   connectionId: z.string().min(1),
+  /** Bouncer-signed device certificate (bouncer-device-cert+jwt) announced by the browser. */
+  deviceCert: z.string().min(40).optional(),
 });
 
 export type RelayPeerInfo = z.infer<typeof RelayPeerInfoSchema>;

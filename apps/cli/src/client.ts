@@ -1,9 +1,19 @@
 import { hostname } from "node:os";
-import { BouncerError, BouncerTokenClient, type TokenSession } from "@bouncer/client/token";
+import {
+  BouncerDeviceClient,
+  BouncerError,
+  deviceKeysFingerprint,
+  mlDsaDeviceProofSigner,
+  type BouncerAuthResult,
+} from "@bouncer/client/device";
+import { BouncerTokenClient } from "@bouncer/client/token";
 import {
   EncryptedRpcResponseSchema,
   RelayPeersResponseSchema,
   RelaySendResponseSchema,
+  base64UrlDecode,
+  buildCliDeviceKeys,
+  extractCertifiedBrowserPeer,
   formatKeyFingerprint,
   openPairAckEnvelope,
   openRpcResponseEnvelope,
@@ -21,14 +31,33 @@ import {
   type TabCommand,
   type TabCommandResult,
 } from "@loopin/protocol";
-import type { ConfigStore, PairedBrowser } from "./config";
+import {
+  isCliDeviceSession,
+  type CliDeviceSession,
+  type CliSession,
+  type ConfigStore,
+  type PairedBrowser,
+} from "./config";
 
 const SESSION_REFRESH_MARGIN_MS = 60_000;
+const CERT_REFRESH_MARGIN_MS = 60 * 60_000;
 
 export interface ListedTab extends EncryptedTabInfo {
   index: number;
   browserPrefix: string;
   browserName: string;
+}
+
+export interface ResolvedBrowserPeer {
+  authMode: "bouncer-cert" | "manual-pair";
+  browserPrefix: string;
+  browserName: string;
+  browserKeyId: string;
+  browserKemPublicKey: string;
+  browserSignPublicKey: string;
+  fingerprint: string;
+  browserDeviceId?: string;
+  certExp?: number;
 }
 
 export interface TabsListOutcome {
@@ -55,17 +84,39 @@ export type ExecuteCommandOutcome =
 export interface LoopinRelayClientOptions {
   store: ConfigStore;
   origin?: string;
+  issuer?: string;
   fetchImpl?: typeof fetch;
+}
+
+function authResultToCliDeviceSession(result: BouncerAuthResult): CliDeviceSession {
+  if (!result.deviceCert || !result.device || !result.refreshToken) {
+    throw new Error("Bouncer response missing device certificate or refresh token");
+  }
+  return {
+    kind: "device",
+    user: result.user,
+    accessToken: result.accessToken,
+    refreshToken: result.refreshToken,
+    expiresAt: Date.now() + result.expiresIn * 1000,
+    deviceCert: result.deviceCert,
+    deviceId: result.device.deviceId,
+    deviceCertExp: result.device.exp,
+    fingerprint: result.device.fingerprint,
+  };
 }
 
 export class LoopinRelayClient {
   private readonly store: ConfigStore;
   private readonly originOverride?: string;
+  private readonly issuerOverride?: string;
   private readonly fetchImpl: typeof fetch;
+  private cachedDeviceBouncer: BouncerDeviceClient | null = null;
+  private cachedDeviceBouncerKey = "";
 
   constructor(options: LoopinRelayClientOptions) {
     this.store = options.store;
     this.originOverride = options.origin?.replace(/\/+$/, "");
+    this.issuerOverride = options.issuer?.replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -73,28 +124,69 @@ export class LoopinRelayClient {
     return this.originOverride ?? this.store.load().origin;
   }
 
-  private bouncer(): BouncerTokenClient {
+  getIssuer(): string {
+    return this.issuerOverride ?? this.store.load().issuer;
+  }
+
+  private deviceBouncer(): BouncerDeviceClient {
+    const key = `${this.getOrigin()}|${this.getIssuer()}`;
+    if (!this.cachedDeviceBouncer || this.cachedDeviceBouncerKey !== key) {
+      this.cachedDeviceBouncer = new BouncerDeviceClient({
+        clientId: this.getOrigin(),
+        issuer: this.getIssuer(),
+        fetch: this.fetchImpl,
+      });
+      this.cachedDeviceBouncerKey = key;
+    }
+    return this.cachedDeviceBouncer;
+  }
+
+  private legacyTokenBouncer(): BouncerTokenClient {
     return new BouncerTokenClient({
       appOrigin: this.getOrigin(),
       fetch: this.fetchImpl,
     });
   }
 
-  async login(onDeviceCode: (info: { userCode: string; verificationUriComplete: string }) => void): Promise<TokenSession> {
-    const client = this.bouncer();
-    const start = await client.startDeviceLogin();
+  async login(
+    onDeviceCode: (info: {
+      userCode: string;
+      verificationUriComplete: string;
+      deviceFingerprint: string;
+    }) => void,
+    cliName?: string,
+  ): Promise<CliDeviceSession> {
+    const identity = await this.store.getOrCreateIdentity();
+    const deviceKeys = buildCliDeviceKeys(identity);
+    const label = (cliName?.trim() || hostname() || "loopin-cli").slice(0, 128);
+    const bouncer = this.deviceBouncer();
+
+    const start = await bouncer.startDeviceLogin({
+      deviceName: label,
+      deviceKeys,
+      signDeviceProof: mlDsaDeviceProofSigner("ML-DSA-87", base64UrlDecode(identity.signSecretKey)),
+    });
+    const deviceFingerprint = start.device_fingerprint ?? (await deviceKeysFingerprint(deviceKeys));
+
     onDeviceCode({
-      userCode: start.userCode,
-      verificationUriComplete: start.verificationUriComplete,
+      userCode: start.user_code,
+      verificationUriComplete: start.verification_uri_complete,
+      deviceFingerprint,
     });
-    const session = await client.pollDeviceLogin({
-      deviceToken: start.deviceToken,
-      interval: start.interval,
+
+    const auth = await bouncer.pollDeviceLogin({
+      deviceCode: start.device_code,
+      intervalSec: start.interval,
+      deviceKeys,
     });
+    const session = authResultToCliDeviceSession(auth);
     const cfg = this.store.load();
-    this.store.save({ ...cfg, origin: this.getOrigin(), session });
-    // Ensure post-quantum identity exists immediately on login.
-    await this.store.getOrCreateIdentity();
+    this.store.save({
+      ...cfg,
+      origin: this.getOrigin(),
+      issuer: this.getIssuer(),
+      session,
+    });
     return session;
   }
 
@@ -102,7 +194,11 @@ export class LoopinRelayClient {
     const cfg = this.store.load();
     if (cfg.session) {
       try {
-        await this.bouncer().logout(cfg.session.token);
+        if (isCliDeviceSession(cfg.session)) {
+          await this.deviceBouncer().revoke(cfg.session.refreshToken);
+        } else {
+          await this.legacyTokenBouncer().logout(cfg.session.token);
+        }
       } catch {
         // Best-effort remote revocation
       }
@@ -110,17 +206,45 @@ export class LoopinRelayClient {
     this.store.save({ ...cfg, session: null });
   }
 
-  async ensureValidSession(): Promise<TokenSession> {
+  async ensureValidSession(forceRefresh = false): Promise<CliSession> {
     const cfg = this.store.load();
     const session = cfg.session;
     if (!session) {
       throw new Error("Not signed in. Run 'loopin login' first.");
     }
-    if (session.refreshAt * 1000 - Date.now() > SESSION_REFRESH_MARGIN_MS) {
+
+    if (isCliDeviceSession(session)) {
+      const accessFresh = session.expiresAt - Date.now() > SESSION_REFRESH_MARGIN_MS;
+      const certFresh = session.deviceCertExp * 1000 - Date.now() > CERT_REFRESH_MARGIN_MS;
+      if (!forceRefresh && accessFresh && certFresh) {
+        return session;
+      }
+
+      try {
+        const identity = await this.store.getOrCreateIdentity();
+        const deviceKeys = buildCliDeviceKeys(identity);
+        const refreshed = await this.deviceBouncer().refresh({
+          refreshToken: session.refreshToken,
+          deviceKeys,
+        });
+        const nextSession = authResultToCliDeviceSession(refreshed);
+        this.store.save({ ...cfg, session: nextSession });
+        return nextSession;
+      } catch (err) {
+        if (err instanceof BouncerError && err.status !== undefined && err.status < 500) {
+          this.store.save({ ...cfg, session: null });
+          throw new Error("Your loopin device session expired or was revoked. Run 'loopin login' again.");
+        }
+        throw err;
+      }
+    }
+
+    // Legacy pre-0.6.0 TokenSession
+    if (!forceRefresh && session.refreshAt * 1000 - Date.now() > SESSION_REFRESH_MARGIN_MS) {
       return session;
     }
     try {
-      const refreshed = await this.bouncer().refresh(session.token);
+      const refreshed = await this.legacyTokenBouncer().refresh(session.token);
       this.store.save({ ...cfg, session: refreshed });
       return refreshed;
     } catch (err) {
@@ -132,12 +256,16 @@ export class LoopinRelayClient {
     }
   }
 
+  private bearerFor(session: CliSession): string {
+    return isCliDeviceSession(session) ? session.accessToken : session.token;
+  }
+
   async listOnlinePeers(): Promise<RelayPeerInfo[]> {
     const session = await this.ensureValidSession();
     const res = await this.fetchImpl(`${this.getOrigin()}/relay/peers`, {
       method: "GET",
       headers: {
-        Authorization: `Bearer ${session.token}`,
+        Authorization: `Bearer ${this.bearerFor(session)}`,
       },
     });
     if (res.status === 401) {
@@ -150,6 +278,66 @@ export class LoopinRelayClient {
     return parsed.peers;
   }
 
+  /**
+   * Resolves all online browsers usable by this CLI:
+   * 1. Zero-pairing Bouncer-certified browsers (verifying `peer.deviceCert` offline with `expectedSub`),
+   * 2. Manually paired browsers (`lp2` out-of-band pairing fallback).
+   */
+  async resolveOnlineBrowsers(): Promise<{
+    onlinePeers: RelayPeerInfo[];
+    browsers: Map<string, ResolvedBrowserPeer>;
+    unpairedOnlinePrefixes: string[];
+  }> {
+    const session = await this.ensureValidSession();
+    const cfg = this.store.load();
+    const onlinePeers = await this.listOnlinePeers();
+    const browsers = new Map<string, ResolvedBrowserPeer>();
+    const unpairedOnlinePrefixes: string[] = [];
+
+    for (const peer of onlinePeers) {
+      if (peer.deviceCert && isCliDeviceSession(session)) {
+        try {
+          const verified = await this.deviceBouncer().verifyDeviceCert(peer.deviceCert, {
+            expectedSub: session.user.sub,
+          });
+          const certified = await extractCertifiedBrowserPeer(verified);
+          browsers.set(peer.browserPrefix, {
+            authMode: "bouncer-cert",
+            browserPrefix: peer.browserPrefix,
+            browserName: certified.deviceName,
+            browserKeyId: certified.keyId,
+            browserKemPublicKey: certified.kemPublicKey,
+            browserSignPublicKey: certified.signPublicKey,
+            fingerprint: certified.fingerprint,
+            browserDeviceId: certified.deviceId,
+            certExp: certified.exp,
+          });
+          continue;
+        } catch {
+          // Fall through to manual pairing if cert verification failed
+        }
+      }
+
+      const manual = cfg.pairedBrowsers[peer.browserPrefix];
+      if (manual) {
+        browsers.set(peer.browserPrefix, {
+          authMode: "manual-pair",
+          browserPrefix: manual.browserPrefix,
+          browserName: manual.browserName,
+          browserKeyId: manual.browserKeyId,
+          browserKemPublicKey: manual.browserKemPublicKey,
+          browserSignPublicKey: manual.browserSignPublicKey,
+          fingerprint: manual.fingerprint,
+        });
+        continue;
+      }
+
+      unpairedOnlinePrefixes.push(peer.browserPrefix);
+    }
+
+    return { onlinePeers, browsers, unpairedOnlinePrefixes };
+  }
+
   private async sendRelayEnvelope(
     browserPrefix: string,
     envelope: EncryptedEnvelope,
@@ -159,7 +347,7 @@ export class LoopinRelayClient {
     const res = await this.fetchImpl(`${this.getOrigin()}/relay/send`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${session.token}`,
+        Authorization: `Bearer ${this.bearerFor(session)}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ browserPrefix, envelope, timeoutMs }),
@@ -243,20 +431,56 @@ export class LoopinRelayClient {
   }
 
   private async sendEncryptedRpc(
-    browser: PairedBrowser,
+    browser: ResolvedBrowserPeer,
     payload: EncryptedRpcRequest,
     timeoutMs?: number,
+    allowCertRetry = true,
   ): Promise<EncryptedRpcResponse> {
+    // Re-check peer cert expiry before encrypting new data (Bouncer security requirement #2).
+    let activeBrowser = browser;
+    if (
+      activeBrowser.authMode === "bouncer-cert" &&
+      activeBrowser.certExp !== undefined &&
+      activeBrowser.certExp * 1000 <= Date.now()
+    ) {
+      const refreshed = await this.resolveOnlineBrowsers();
+      const updated = refreshed.browsers.get(activeBrowser.browserPrefix);
+      if (!updated) {
+        return {
+          type: "tab:command:error",
+          error: {
+            code: "EXTENSION_OFFLINE",
+            message: `Browser '${activeBrowser.browserPrefix}' certificate expired and no fresh certificate is online.`,
+          },
+        };
+      }
+      activeBrowser = updated;
+    }
+
+    const session = await this.ensureValidSession();
     const identity = await this.store.getOrCreateIdentity();
+
+    const useBouncerCert = activeBrowser.authMode === "bouncer-cert" && isCliDeviceSession(session);
+    const senderDeviceId = useBouncerCert ? session.deviceId : undefined;
+    const recipientDeviceId = useBouncerCert ? activeBrowser.browserDeviceId : undefined;
+    const senderCert = useBouncerCert ? session.deviceCert : undefined;
+
     const { envelope, responseKey, kemCiphertextHashB64u } = await sealRpcRequestEnvelope({
       cliIdentity: identity,
-      browserKeyId: browser.browserKeyId,
-      browserKemPublicKey: browser.browserKemPublicKey,
+      browserKeyId: activeBrowser.browserKeyId,
+      browserKemPublicKey: activeBrowser.browserKemPublicKey,
+      senderDeviceId,
+      recipientDeviceId,
+      senderCert,
       payload,
     });
 
-    const relayRes = await this.sendRelayEnvelope(browser.browserPrefix, envelope, timeoutMs);
+    const relayRes = await this.sendRelayEnvelope(activeBrowser.browserPrefix, envelope, timeoutMs);
     if (!relayRes.ok) {
+      if (relayRes.error.code === "CERT_EXPIRED" && useBouncerCert && allowCertRetry) {
+        await this.ensureValidSession(true);
+        return this.sendEncryptedRpc(activeBrowser, payload, timeoutMs, false);
+      }
       if (relayRes.error.code === "PEER_OFFLINE") {
         return {
           type: "tab:command:error",
@@ -296,9 +520,11 @@ export class LoopinRelayClient {
     const opened = await openRpcResponseEnvelope<unknown>({
       envelope: relayRes.envelope,
       expectedEnvelopeId: envelope.envelopeId,
-      expectedBrowserKeyId: browser.browserKeyId,
-      browserSignPublicKey: browser.browserSignPublicKey,
+      expectedBrowserKeyId: activeBrowser.browserKeyId,
+      browserSignPublicKey: activeBrowser.browserSignPublicKey,
       cliKeyId: identity.keyId,
+      expectedSenderDeviceId: recipientDeviceId,
+      expectedRecipientDeviceId: senderDeviceId,
       kemCiphertextHashB64u,
       responseKey,
     });
@@ -308,21 +534,11 @@ export class LoopinRelayClient {
 
   async listTabs(): Promise<TabsListOutcome> {
     const cfg = this.store.load();
-    const onlinePeers = await this.listOnlinePeers();
-    const onlinePaired: PairedBrowser[] = [];
-    const unpairedOnlinePrefixes: string[] = [];
-
-    for (const peer of onlinePeers) {
-      const paired = cfg.pairedBrowsers[peer.browserPrefix];
-      if (paired) {
-        onlinePaired.push(paired);
-      } else {
-        unpairedOnlinePrefixes.push(peer.browserPrefix);
-      }
-    }
+    const { onlinePeers, browsers, unpairedOnlinePrefixes } = await this.resolveOnlineBrowsers();
+    const onlineBrowsers = Array.from(browsers.values());
 
     const results = await Promise.all(
-      onlinePaired.map(async (browser) => {
+      onlineBrowsers.map(async (browser) => {
         const res = await this.sendEncryptedRpc(browser, { type: "tabs:list" });
         return { browser, res };
       }),
@@ -352,21 +568,24 @@ export class LoopinRelayClient {
 
     return {
       onlinePeers,
-      onlinePairedBrowsers: onlinePaired.length,
+      onlinePairedBrowsers: onlineBrowsers.length,
       unpairedOnlinePrefixes,
       currentShareId,
       tabs,
     };
   }
 
-  async selectTab(target: number | string): Promise<{
-    ok: true;
-    tab: ListedTab;
-    tabsOutcome: TabsListOutcome;
-  } | {
-    ok: false;
-    message: string;
-  }> {
+  async selectTab(target: number | string): Promise<
+    | {
+        ok: true;
+        tab: ListedTab;
+        tabsOutcome: TabsListOutcome;
+      }
+    | {
+        ok: false;
+        message: string;
+      }
+  > {
     const listed = await this.listTabs();
     let chosen: ListedTab | undefined;
 
@@ -395,7 +614,7 @@ export class LoopinRelayClient {
         message:
           listed.tabs.length === 0
             ? listed.onlinePairedBrowsers === 0
-              ? "No paired browsers are connected. Pair your browser with 'loopin pair <token>' first."
+              ? "No certified or paired browsers are connected. Sign in to loopin in Chrome (or run 'loopin pair <token>')."
               : "No shared tabs available."
             : `Tab ${JSON.stringify(target)} not found among ${listed.tabs.length} shared tab(s).`,
       };
@@ -421,7 +640,9 @@ export class LoopinRelayClient {
     options: { tab?: string; timeoutMs?: number } = {},
   ): Promise<ExecuteCommandOutcome> {
     const cfg = this.store.load();
-    let targetBrowser: PairedBrowser | undefined;
+    const { browsers } = await this.resolveOnlineBrowsers();
+
+    let targetBrowser: ResolvedBrowserPeer | undefined;
     let targetTabId: number | undefined;
     let targetTabUrl: string | undefined;
 
@@ -429,13 +650,13 @@ export class LoopinRelayClient {
       const trimmed = options.tab.trim();
       const shareRef = parseTabShareId(trimmed);
       if (shareRef) {
-        targetBrowser = cfg.pairedBrowsers[shareRef.browserPrefix];
+        targetBrowser = browsers.get(shareRef.browserPrefix);
         if (!targetBrowser) {
           return {
             ok: false,
             error: {
               code: "EXTENSION_OFFLINE",
-              message: `Browser '${shareRef.browserPrefix}' is not paired with this CLI. Run 'loopin pair <token>' from that browser's loopin popup.`,
+              message: `Browser '${shareRef.browserPrefix}' is not online with a verified Bouncer device certificate or manual pairing.`,
             },
           };
         }
@@ -451,15 +672,15 @@ export class LoopinRelayClient {
             ok: false,
             error: {
               code: "TAB_NOT_FOUND",
-              message: `Tab ${JSON.stringify(trimmed)} is not shared in any online paired browser.`,
+              message: `Tab ${JSON.stringify(trimmed)} is not shared in any online browser.`,
             },
           };
         }
-        targetBrowser = cfg.pairedBrowsers[matched.browserPrefix];
+        targetBrowser = browsers.get(matched.browserPrefix);
         targetTabId = matched.tabId;
       }
-    } else if (cfg.currentTab && cfg.pairedBrowsers[cfg.currentTab.browserPrefix]) {
-      targetBrowser = cfg.pairedBrowsers[cfg.currentTab.browserPrefix];
+    } else if (cfg.currentTab && browsers.has(cfg.currentTab.browserPrefix)) {
+      targetBrowser = browsers.get(cfg.currentTab.browserPrefix);
       targetTabId = cfg.currentTab.tabId;
     } else {
       const listed = await this.listTabs();
@@ -471,7 +692,7 @@ export class LoopinRelayClient {
               ? {
                   code: "EXTENSION_OFFLINE",
                   message:
-                    "No paired browser extension is connected. Run 'loopin pair <token>' using a pairing code from the loopin popup.",
+                    "No certified or paired browser extension is connected. Sign in to loopin in Chrome (or run 'loopin pair <token>').",
                 }
               : {
                   code: "TAB_NOT_FOUND",
@@ -481,7 +702,7 @@ export class LoopinRelayClient {
         };
       }
       const chosen = listed.tabs.find((t) => t.activeTabGranted) ?? listed.tabs[0]!;
-      targetBrowser = cfg.pairedBrowsers[chosen.browserPrefix];
+      targetBrowser = browsers.get(chosen.browserPrefix);
       targetTabId = chosen.tabId;
     }
 
@@ -490,7 +711,7 @@ export class LoopinRelayClient {
         ok: false,
         error: {
           code: "EXTENSION_OFFLINE",
-          message: "No paired browser available. Run 'loopin pair <token>' first.",
+          message: "No certified or paired browser available.",
         },
       };
     }
@@ -524,8 +745,6 @@ export class LoopinRelayClient {
     }
 
     if (rpcRes.type === "tab:command:error") {
-      // If cached currentTab is no longer shared and caller didn't explicitly pick a tab,
-      // clear currentTab and retry once against any live shared tab.
       if (!options.tab && cfg.currentTab && rpcRes.error.code === "TAB_NOT_FOUND") {
         const latest = this.store.load();
         latest.currentTab = null;

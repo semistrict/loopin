@@ -1,6 +1,9 @@
 import {
   EncryptedRpcRequestSchema,
   ServerToExtensionMessageSchema,
+  base64UrlDecode,
+  buildBrowserDeviceKeys,
+  extractCertifiedCliPeer,
   formatKeyFingerprint,
   formatPairingToken,
   formatTabShareId,
@@ -15,7 +18,14 @@ import {
   type ExtensionToServerMessage,
   type RelayErrorCode,
 } from "@loopin/protocol";
-import { BouncerError, BouncerTokenClient, type TokenSession } from "@bouncer/client/token";
+import {
+  BouncerDeviceClient,
+  BouncerError,
+  deviceKeysFingerprint,
+  mlDsaDeviceProofSigner,
+  type BouncerAuthResult,
+} from "@bouncer/client/device";
+import { BouncerTokenClient } from "@bouncer/client/token";
 import {
   classifyCommand,
   getGlobalVisualState,
@@ -27,18 +37,24 @@ import {
 } from "./activity";
 import {
   BACKEND_URL,
+  BOUNCER_ISSUER,
   detectBrowserName,
   getOrCreateBrowserId,
   getOrCreateBrowserIdentity,
+  isDeviceSession,
   readStorageState,
   saveAttachedTabs,
   saveBrowserPrefix,
   saveE2eeOnly,
+  saveKnownCertifiedDevices,
   savePairedClients,
   savePendingDeviceLogin,
   savePendingPairing,
   saveSession,
+  type DeviceSession,
+  type ExtensionSession,
   type ExtensionStorageState,
+  type KnownCertifiedDevice,
   type LocalAttachedTab,
   type PairedCliClient,
   type PendingDeviceLogin,
@@ -62,7 +78,8 @@ export type PopupToBackgroundRequest =
   | { type: "pair_start" }
   | { type: "pair_cancel" }
   | { type: "pair_revoke"; keyId: string }
-  | { type: "pair_revoke_all" };
+  | { type: "pair_revoke_all" }
+  | { type: "dismiss_device_notices" };
 
 export interface ActivePairingSnapshot {
   token: string;
@@ -73,10 +90,12 @@ export interface ActivePairingSnapshot {
 export interface BackgroundStateSnapshot
   extends Omit<ExtensionStorageState, "pendingPairing"> {
   backendUrl: string;
+  bouncerIssuer: string;
   mcpUrl: string;
   browserName: string;
   wsStatus: WsConnectionStatus;
   lastError: string | null;
+  deviceCertified: boolean;
   browserFingerprint: string | null;
   activePairing: ActivePairingSnapshot | null;
 }
@@ -86,16 +105,24 @@ const HEARTBEAT_INTERVAL_MS = 20_000;
 const RECONNECT_BASE_MS = 1_500;
 const RECONNECT_MAX_MS = 30_000;
 const PULSE_INTERVAL_MS = 450;
-/** Refresh this long before the session's `refreshAt`, after which the backend stops trusting it. */
+/** Refresh this long before the session's access token expires. */
 const SESSION_REFRESH_MARGIN_MS = 60_000;
+/** Renew the 24h Bouncer device certificate when under 1 hour remains. */
+const CERT_REFRESH_MARGIN_MS = 60 * 60_000;
 const PAIRING_TTL_MS = 5 * 60_000;
 const MAX_PAIRING_FAILURES = 5;
 const MAX_SEEN_ENVELOPES = 500;
 
 const BROWSER_NAME = detectBrowserName();
 
-/** loopin's backend serves the Bouncer SDK's token-mode routes (device login, refresh, logout). */
-const bouncer = new BouncerTokenClient({ appOrigin: BACKEND_URL });
+/** Direct-to-Bouncer keyed device client (CORS *, zero host_permissions, signs device_cert). */
+const deviceBouncer = new BouncerDeviceClient({
+  clientId: BACKEND_URL,
+  issuer: BOUNCER_ISSUER,
+});
+
+/** Legacy web-layer token client (only used to refresh/logout pre-0.6.0 TokenSessions). */
+const legacyBouncer = new BouncerTokenClient({ appOrigin: BACKEND_URL });
 
 /**
  * Whether Bouncer (through loopin's backend) refused the request for good: a denied, expired, or
@@ -128,7 +155,8 @@ function recordSeenEnvelopeId(envelopeId: string): void {
 function shouldKeepConnected(state: ExtensionStorageState): boolean {
   return Boolean(
     state.session &&
-      (state.attachedTabs.length > 0 ||
+      (isDeviceSession(state.session) ||
+        state.attachedTabs.length > 0 ||
         state.pairedClients.length > 0 ||
         state.pendingPairing !== null ||
         state.e2eeOnly),
@@ -140,10 +168,14 @@ let pulseTimer: ReturnType<typeof setInterval> | null = null;
 let pulsePhase = 0;
 let activityExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 
-function toWsUrl(token: string, browserId: string): string {
+function toWsUrl(session: ExtensionSession, browserId: string): string {
   const url = new URL(`${BACKEND_URL}/ws`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.searchParams.set("session_token", token);
+  if (isDeviceSession(session)) {
+    url.searchParams.set("access_token", session.accessToken);
+  } else {
+    url.searchParams.set("session_token", session.token);
+  }
   url.searchParams.set("browser", browserId);
   return url.toString();
 }
@@ -276,28 +308,85 @@ async function updateBadges(): Promise<void> {
   scheduleActivityExpiry(attachedTabs, now);
 }
 
-async function getValidSession(): Promise<TokenSession | null> {
-  const state = await readStorageState();
-  const session = state.session;
-  if (!session) return null;
-
-  if (session.refreshAt * 1000 - Date.now() > SESSION_REFRESH_MARGIN_MS) {
-    return session;
+function authResultToDeviceSession(result: BouncerAuthResult): DeviceSession {
+  if (!result.deviceCert || !result.device || !result.refreshToken) {
+    throw new Error("Bouncer response missing device certificate or refresh token");
   }
+  return {
+    kind: "device",
+    user: result.user,
+    accessToken: result.accessToken,
+    refreshToken: result.refreshToken,
+    expiresAt: Date.now() + result.expiresIn * 1000,
+    deviceCert: result.deviceCert,
+    deviceId: result.device.deviceId,
+    deviceCertExp: result.device.exp,
+    fingerprint: result.device.fingerprint,
+  };
+}
+
+let refreshInFlight: Promise<ExtensionSession | null> | null = null;
+
+async function getValidSession(): Promise<ExtensionSession | null> {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    const state = await readStorageState();
+    const session = state.session;
+    if (!session) return null;
+
+    if (isDeviceSession(session)) {
+      const accessFresh = session.expiresAt - Date.now() > SESSION_REFRESH_MARGIN_MS;
+      const certFresh = session.deviceCertExp * 1000 - Date.now() > CERT_REFRESH_MARGIN_MS;
+      if (accessFresh && certFresh) {
+        return session;
+      }
+
+      try {
+        const identity = await getOrCreateBrowserIdentity();
+        const deviceKeys = buildBrowserDeviceKeys(identity);
+        const refreshed = await deviceBouncer.refresh({
+          refreshToken: session.refreshToken,
+          deviceKeys,
+        });
+        const nextSession = authResultToDeviceSession(refreshed);
+        await saveSession(nextSession);
+        sendWsMessage({ type: "peer:announce", deviceCert: nextSession.deviceCert });
+        return nextSession;
+      } catch (err) {
+        if (isRefusal(err)) {
+          await saveSession(null);
+          lastError = "Your loopin device session ended. Please sign in again.";
+        } else {
+          lastError = "Unable to refresh your session. Please check your connection.";
+        }
+        return null;
+      }
+    }
+
+    // Legacy pre-0.6.0 TokenSession
+    if (session.refreshAt * 1000 - Date.now() > SESSION_REFRESH_MARGIN_MS) {
+      return session;
+    }
+
+    try {
+      const refreshed = await legacyBouncer.refresh(session.token);
+      await saveSession(refreshed);
+      return refreshed;
+    } catch (err) {
+      if (isRefusal(err)) {
+        await saveSession(null);
+        lastError = "Your loopin session has ended. Please sign in again.";
+      } else {
+        lastError = "Unable to refresh your session. Please check your connection.";
+      }
+      return null;
+    }
+  })();
 
   try {
-    const refreshed = await bouncer.refresh(session.token);
-    await saveSession(refreshed);
-    return refreshed;
-  } catch (err) {
-    if (isRefusal(err)) {
-      // Bouncer refused the session (revoked, or from before a Bouncer upgrade): sign in again.
-      await saveSession(null);
-      lastError = "Your loopin session has ended. Please sign in again.";
-    } else {
-      lastError = "Unable to refresh your session. Please check your connection.";
-    }
-    return null;
+    return await refreshInFlight;
+  } finally {
+    refreshInFlight = null;
   }
 }
 
@@ -350,7 +439,7 @@ async function ensureWebSocketConnected(): Promise<void> {
   lastError = null;
   void updateBadges();
 
-  const socket = new WebSocket(toWsUrl(validSession.token, browserId));
+  const socket = new WebSocket(toWsUrl(validSession, browserId));
   ws = socket;
 
   socket.addEventListener("open", () => {
@@ -364,11 +453,25 @@ async function ensureWebSocketConnected(): Promise<void> {
       if (socket.readyState === WebSocket.OPEN) {
         socket.send("ping");
       }
-      void updateBadges();
+      void (async () => {
+        await updateBadges();
+        const s = await readStorageState();
+        if (
+          s.session &&
+          isDeviceSession(s.session) &&
+          (s.session.deviceCertExp * 1000 - Date.now() <= CERT_REFRESH_MARGIN_MS ||
+            s.session.expiresAt - Date.now() <= SESSION_REFRESH_MARGIN_MS)
+        ) {
+          await getValidSession();
+        }
+      })();
     }, HEARTBEAT_INTERVAL_MS);
 
     void (async () => {
       const current = await readStorageState();
+      if (current.session && isDeviceSession(current.session)) {
+        sendWsMessage({ type: "peer:announce", deviceCert: current.session.deviceCert });
+      }
       if (current.e2eeOnly) {
         // Strict E2EE-only mode: never send plaintext tab metadata to Cloudflare.
         sendWsMessage({ type: "tabs:clear_plaintext" });
@@ -685,26 +788,112 @@ async function handlePairHello(envelope: EncryptedEnvelope): Promise<void> {
   sendWsMessage({ type: "relay:response", envelope: ackEnvelope });
 }
 
+async function recordCertifiedDevice(
+  deviceId: string,
+  name: string,
+  fingerprint: string,
+): Promise<void> {
+  const state = await readStorageState();
+  const now = Date.now();
+  const existing = state.knownCertifiedDevices.find((d) => d.deviceId === deviceId);
+  const next: KnownCertifiedDevice[] = existing
+    ? state.knownCertifiedDevices.map((d) =>
+        d.deviceId === deviceId ? { ...d, name, fingerprint, lastSeenAt: now } : d,
+      )
+    : [
+        ...state.knownCertifiedDevices,
+        {
+          deviceId,
+          name,
+          fingerprint,
+          firstSeenAt: now,
+          lastSeenAt: now,
+          unseen: true,
+        },
+      ];
+  await saveKnownCertifiedDevices(next);
+}
+
 async function handleEncryptedRpc(envelope: EncryptedEnvelope): Promise<void> {
   const state = await readStorageState();
-  const client = state.pairedClients.find((c) => c.keyId === envelope.senderKeyId);
-  if (!client) {
-    sendRelayError(
-      envelope.envelopeId,
-      "UNPAIRED_CLIENT",
-      "This CLI is not paired with this browser. Run 'loopin pair' using a pairing code from the loopin popup.",
-    );
-    return;
+  const browserIdentity = await getOrCreateBrowserIdentity();
+
+  let cliSignPublicKey: string;
+  let cliKeyId: string;
+  let senderDeviceId: string | undefined;
+  let recipientDeviceId: string | undefined;
+  let certifiedPeerInfo: { deviceId: string; name: string; fingerprint: string } | null = null;
+
+  if (envelope.senderCert) {
+    // Zero-pairing Bouncer Device Certificate verification (offline via Bouncer JWKS).
+    if (!state.session || !isDeviceSession(state.session)) {
+      sendRelayError(
+        envelope.envelopeId,
+        "CERT_INVALID",
+        "This browser is not signed in with a Bouncer device certificate. Sign out and sign in again in the loopin popup.",
+      );
+      return;
+    }
+
+    let cliPeer: Awaited<ReturnType<typeof extractCertifiedCliPeer>>;
+    try {
+      const verified = await deviceBouncer.verifyDeviceCert(envelope.senderCert, {
+        expectedSub: state.session.user.sub,
+      });
+      cliPeer = await extractCertifiedCliPeer(verified);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid Bouncer device certificate";
+      const code: RelayErrorCode = /expired/i.test(msg) ? "CERT_EXPIRED" : "CERT_INVALID";
+      sendRelayError(envelope.envelopeId, code, msg);
+      return;
+    }
+
+    if (
+      cliPeer.keyId !== envelope.senderKeyId ||
+      envelope.senderDeviceId !== cliPeer.deviceId ||
+      envelope.recipientDeviceId !== state.session.deviceId
+    ) {
+      sendRelayError(
+        envelope.envelopeId,
+        "CERT_INVALID",
+        "Encrypted envelope sender or recipient device_id does not match certified keys.",
+      );
+      return;
+    }
+
+    cliSignPublicKey = cliPeer.signPublicKey;
+    cliKeyId = cliPeer.keyId;
+    senderDeviceId = cliPeer.deviceId;
+    recipientDeviceId = state.session.deviceId;
+    certifiedPeerInfo = {
+      deviceId: cliPeer.deviceId,
+      name: cliPeer.deviceName,
+      fingerprint: cliPeer.fingerprint,
+    };
+  } else {
+    // Optional manual `lp2` out-of-band pairing fallback.
+    const client = state.pairedClients.find((c) => c.keyId === envelope.senderKeyId);
+    if (!client) {
+      sendRelayError(
+        envelope.envelopeId,
+        "UNPAIRED_CLIENT",
+        "This CLI is not authorized for this browser. Run 'loopin login' (with Bouncer device certificates) or 'loopin pair'.",
+      );
+      return;
+    }
+    cliSignPublicKey = client.signPublicKey;
+    cliKeyId = client.keyId;
   }
 
-  const browserIdentity = await getOrCreateBrowserIdentity();
   let opened: Awaited<ReturnType<typeof openRpcRequestEnvelope>>;
   try {
     opened = await openRpcRequestEnvelope({
       envelope,
       browserIdentity,
-      cliSignPublicKey: client.signPublicKey,
-      expectedSenderKeyId: client.keyId,
+      cliSignPublicKey,
+      expectedSenderKeyId: cliKeyId,
+      expectedSenderDeviceId: senderDeviceId,
+      expectedRecipientDeviceId: recipientDeviceId,
     });
   } catch {
     sendRelayError(
@@ -716,6 +905,14 @@ async function handleEncryptedRpc(envelope: EncryptedEnvelope): Promise<void> {
   }
 
   recordSeenEnvelopeId(envelope.envelopeId);
+
+  if (certifiedPeerInfo) {
+    await recordCertifiedDevice(
+      certifiedPeerInfo.deviceId,
+      certifiedPeerInfo.name,
+      certifiedPeerInfo.fingerprint,
+    );
+  }
 
   const parsedRpc = EncryptedRpcRequestSchema.safeParse(opened.payload);
   let rpcResponse: EncryptedRpcResponse;
@@ -735,7 +932,9 @@ async function handleEncryptedRpc(envelope: EncryptedEnvelope): Promise<void> {
   const resEnvelope = await sealRpcResponseEnvelope({
     envelopeId: envelope.envelopeId,
     browserIdentity,
-    cliKeyId: client.keyId,
+    cliKeyId,
+    senderDeviceId: recipientDeviceId,
+    recipientDeviceId: senderDeviceId,
     kemCiphertextHashB64u: opened.kemCiphertextHashB64u,
     responseKey: opened.responseKey,
     payload: rpcResponse,
@@ -858,22 +1057,26 @@ async function runDevicePollStep(): Promise<void> {
   let nextDelayMs = Math.max(2, pending.interval) * 1000;
 
   try {
-    const poll = await bouncer.pollDeviceLoginOnce({
-      deviceToken: pending.deviceToken,
-      interval: pending.interval,
+    const identity = await getOrCreateBrowserIdentity();
+    const deviceKeys = buildBrowserDeviceKeys(identity);
+    const poll = await deviceBouncer.pollDeviceLoginOnce({
+      deviceCode: pending.deviceCode,
+      intervalSec: pending.interval,
+      deviceKeys,
     });
     if (poll.status === "approved") {
-      await saveSession(poll.session);
+      const nextSession = authResultToDeviceSession(poll.result);
+      await saveSession(nextSession);
       await savePendingDeviceLogin(null);
       lastError = null;
       stopDevicePolling();
       await ensureWebSocketConnected();
       return;
     }
-    if (poll.interval !== pending.interval) {
+    if (poll.intervalSec !== pending.interval) {
       // Bouncer asked to slow down: keep the longer interval for every later poll.
-      await savePendingDeviceLogin({ ...pending, interval: poll.interval });
-      nextDelayMs = Math.max(2, poll.interval) * 1000;
+      await savePendingDeviceLogin({ ...pending, interval: poll.intervalSec });
+      nextDelayMs = Math.max(2, poll.intervalSec) * 1000;
     }
   } catch (err) {
     if (isRefusal(err)) {
@@ -889,8 +1092,22 @@ async function runDevicePollStep(): Promise<void> {
 }
 
 async function startDeviceLogin(): Promise<PendingDeviceLogin> {
+  const identity = await getOrCreateBrowserIdentity();
+  const deviceKeys = buildBrowserDeviceKeys(identity);
+  const res = await deviceBouncer.startDeviceLogin({
+    deviceName: BROWSER_NAME,
+    deviceKeys,
+    signDeviceProof: mlDsaDeviceProofSigner("ML-DSA-87", base64UrlDecode(identity.signSecretKey)),
+  });
+  const deviceFingerprint = res.device_fingerprint ?? (await deviceKeysFingerprint(deviceKeys));
   const pending: PendingDeviceLogin = {
-    ...(await bouncer.startDeviceLogin()),
+    deviceCode: res.device_code,
+    userCode: res.user_code,
+    verificationUri: res.verification_uri,
+    verificationUriComplete: res.verification_uri_complete,
+    expiresIn: res.expires_in,
+    interval: res.interval,
+    deviceFingerprint,
     startedAt: Date.now(),
   };
 
@@ -991,7 +1208,9 @@ async function buildStateSnapshot(): Promise<BackgroundStateSnapshot> {
 
   if (storage.session) {
     const identity = await getOrCreateBrowserIdentity();
-    browserFingerprint = await formatKeyFingerprint(identity.keyId);
+    browserFingerprint = isDeviceSession(storage.session)
+      ? storage.session.fingerprint
+      : await formatKeyFingerprint(identity.keyId);
     if (pendingPairing && storage.browserPrefix) {
       const token = formatPairingToken({
         browserPrefix: storage.browserPrefix,
@@ -1008,11 +1227,13 @@ async function buildStateSnapshot(): Promise<BackgroundStateSnapshot> {
 
   return {
     backendUrl: BACKEND_URL,
+    bouncerIssuer: BOUNCER_ISSUER,
     mcpUrl: `${BACKEND_URL}/mcp`,
     browserName: BROWSER_NAME,
     ...rest,
     wsStatus,
     lastError,
+    deviceCertified: isDeviceSession(storage.session),
     browserFingerprint,
     activePairing,
   };
@@ -1053,7 +1274,11 @@ async function handlePopupRequest(
       const storage = await readStorageState();
       if (storage.session) {
         try {
-          await bouncer.logout(storage.session.token);
+          if (isDeviceSession(storage.session)) {
+            await deviceBouncer.revoke(storage.session.refreshToken);
+          } else {
+            await legacyBouncer.logout(storage.session.token);
+          }
         } catch {
           // Best-effort remote revocation
         }
@@ -1067,6 +1292,7 @@ async function handlePopupRequest(
       await saveBrowserPrefix(null);
       await savePendingDeviceLogin(null);
       await savePendingPairing(null);
+      await saveKnownCertifiedDevices([]);
       await saveAttachedTabs([]);
       lastError = null;
       await updateBadges();
@@ -1176,6 +1402,13 @@ async function handlePopupRequest(
 
     case "pair_revoke_all": {
       await savePairedClients([]);
+      return buildStateSnapshot();
+    }
+
+    case "dismiss_device_notices": {
+      const storage = await readStorageState();
+      const next = storage.knownCertifiedDevices.map((d) => ({ ...d, unseen: false }));
+      await saveKnownCertifiedDevices(next);
       return buildStateSnapshot();
     }
   }

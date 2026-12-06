@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import type { BouncerUser } from "@bouncer/client/device";
 import type { TokenSession } from "@bouncer/client/token";
 import {
   CliIdentitySchema,
@@ -10,6 +11,30 @@ import {
 import { z } from "zod";
 
 export const DEFAULT_ORIGIN = "https://loopin.semistrict.com";
+export const DEFAULT_BOUNCER_ISSUER = "https://bouncer.semistrict.com";
+
+export interface CliDeviceSession {
+  kind: "device";
+  user: BouncerUser;
+  accessToken: string;
+  refreshToken: string;
+  /** Access token expiry in epoch milliseconds. */
+  expiresAt: number;
+  /** Bouncer ML-DSA-65 signed device certificate (`bouncer-device-cert+jwt`). */
+  deviceCert: string;
+  /** Bouncer-derived stable `dev_...` ID for this CLI+keys. */
+  deviceId: string;
+  /** Certificate expiry in Unix seconds. */
+  deviceCertExp: number;
+  /** 80-bit JCS fingerprint matching Bouncer's approval & "Your devices" pages. */
+  fingerprint: string;
+}
+
+export type CliSession = CliDeviceSession | TokenSession;
+
+export function isCliDeviceSession(session: CliSession | null | undefined): session is CliDeviceSession {
+  return Boolean(session && "kind" in session && session.kind === "device");
+}
 
 export const PairedBrowserSchema = z.object({
   browserPrefix: z.string().length(1),
@@ -33,7 +58,8 @@ export type CurrentTabRef = z.infer<typeof CurrentTabRefSchema>;
 
 export interface LoopinCliConfig {
   origin: string;
-  session: TokenSession | null;
+  issuer: string;
+  session: CliSession | null;
   identity: CliIdentity | null;
   pairedBrowsers: Record<string, PairedBrowser>;
   currentTab: CurrentTabRef | null;
@@ -54,9 +80,10 @@ export function defaultConfigPath(): string {
   return join(base, "loopin", "config.json");
 }
 
-function emptyConfig(origin?: string): LoopinCliConfig {
+function emptyConfig(origin?: string, issuer?: string): LoopinCliConfig {
   return {
     origin: (origin || process.env.LOOPIN_ORIGIN || DEFAULT_ORIGIN).replace(/\/+$/, ""),
+    issuer: (issuer || process.env.BOUNCER_ISSUER || DEFAULT_BOUNCER_ISSUER).replace(/\/+$/, ""),
     session: null,
     identity: null,
     pairedBrowsers: {},
@@ -87,6 +114,11 @@ export function createFileConfigStore(configPath = defaultConfigPath()): ConfigS
           typeof raw.origin === "string" && raw.origin.trim()
             ? raw.origin
             : process.env.LOOPIN_ORIGIN || DEFAULT_ORIGIN
+        ).replace(/\/+$/, ""),
+        issuer: (
+          typeof raw.issuer === "string" && raw.issuer.trim()
+            ? raw.issuer
+            : process.env.BOUNCER_ISSUER || DEFAULT_BOUNCER_ISSUER
         ).replace(/\/+$/, ""),
         session: raw.session ?? null,
         identity: parsedIdentity.success ? parsedIdentity.data : null,
@@ -125,7 +157,7 @@ export function createFileConfigStore(configPath = defaultConfigPath()): ConfigS
 
 export function createMemoryConfigStore(initial?: Partial<LoopinCliConfig>): ConfigStore {
   let state: LoopinCliConfig = {
-    ...emptyConfig(initial?.origin),
+    ...emptyConfig(initial?.origin, initial?.issuer),
     ...initial,
     pairedBrowsers: { ...(initial?.pairedBrowsers ?? {}) },
   };

@@ -376,4 +376,55 @@ describe("Post-quantum E2EE dumb relay (/relay/peers & /relay/send)", () => {
 
     extSocket.close(1000, "done");
   });
+
+  it("authenticates direct BouncerDeviceClient native tokens on /ws and /relay/peers and relays peer:announce deviceCert", async () => {
+    const bouncer = await createTestBouncerIdentity();
+    const handler = createAppHandler({ fetchImpl: bouncer.mockFetch });
+
+    const extToken = bouncer.issueOpaqueAccessToken("usr_native_dev", env.BOUNCER_ORIGIN);
+    const cliToken = bouncer.issueOpaqueAccessToken("usr_native_dev", env.BOUNCER_ORIGIN);
+    const fakeDeviceCert = "header.payload.signature_mock_bouncer_device_cert_for_relay_test";
+
+    const wsRes = await handler.fetch!(
+      new Request(
+        `${env.BOUNCER_ORIGIN}/ws?access_token=${encodeURIComponent(extToken)}&browser=${crypto.randomUUID()}`,
+        { headers: { Upgrade: "websocket" } },
+      ),
+      env,
+      ctx,
+    );
+    expect(wsRes.status).toBe(101);
+    const extSocket = wsRes.webSocket!;
+    extSocket.accept();
+
+    extSocket.send(JSON.stringify({ type: "peer:announce", deviceCert: fakeDeviceCert }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    const peersRes = await handler.fetch!(
+      new Request(`${env.BOUNCER_ORIGIN}/relay/peers`, {
+        headers: { Authorization: `Bearer ${cliToken}` },
+      }),
+      env,
+      ctx,
+    );
+    expect(peersRes.status).toBe(200);
+    const peersJson = (await peersRes.json()) as {
+      peers: Array<{ browserPrefix: string; connectionId: string; deviceCert?: string }>;
+    };
+    expect(peersJson.peers).toHaveLength(1);
+    expect(peersJson.peers[0]?.deviceCert).toBe(fakeDeviceCert);
+
+    // An MCP-scoped token (aud = .../mcp) is rejected on /relay/peers (aud must be origin)
+    const wrongAudToken = bouncer.issueOpaqueAccessToken("usr_native_dev", `${env.BOUNCER_ORIGIN}/mcp`);
+    const badRes = await handler.fetch!(
+      new Request(`${env.BOUNCER_ORIGIN}/relay/peers`, {
+        headers: { Authorization: `Bearer ${wrongAudToken}` },
+      }),
+      env,
+      ctx,
+    );
+    expect(badRes.status).toBe(401);
+
+    extSocket.close(1000, "done");
+  });
 });

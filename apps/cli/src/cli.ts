@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { formatKeyFingerprint, PQ_RPC_SUITE, type TabCommand } from "@loopin/protocol";
 import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
-import { createFileConfigStore, type ConfigStore } from "./config";
+import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
 import { formatTabsListMarkdown, runStdioMcpServer } from "./mcp-stdio";
 
 const VERSION = "0.1.0";
@@ -14,12 +14,12 @@ Suite: ${PQ_RPC_SUITE} (ML-KEM-1024 + P-384 + ML-DSA-87 + HKDF-SHA-384 + AES-256
 Usage:
   loopin <command> [options]
 
-Setup & Pairing:
-  loopin login [--origin <url>]         Sign in via Bouncer device flow
-  loopin logout                         Sign out and clear local session
-  loopin pair <lp2...> [--name <label>] Pair with a browser using its popup token
-  loopin unpair <prefix | --all>        Remove a paired browser locally
-  loopin status                         Show login, fingerprint, and paired browsers
+Setup & Auth:
+  loopin login [--origin <url>] [--name <label>] Sign in & certify keys via Bouncer (zero pairing)
+  loopin logout                                  Revoke device session and sign out
+  loopin status                                  Show login, fingerprint, and connected browsers
+  loopin pair <lp2...> [--name <label>]          Optional manual offline pairing fallback
+  loopin unpair <prefix | --all>                 Remove a manually paired browser locally
 
 Local E2EE MCP Bridge:
   loopin mcp                            Run a local stdio MCP server (Playwright-MCP tools over PQ E2EE)
@@ -130,6 +130,7 @@ export async function runCli(
     strict: false,
     options: {
       origin: { type: "string" },
+      issuer: { type: "string" },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
       name: { type: "string" },
@@ -158,6 +159,7 @@ export async function runCli(
   }
 
   const originOpt = typeof parsed.values.origin === "string" ? parsed.values.origin : undefined;
+  const issuerOpt = typeof parsed.values.issuer === "string" ? parsed.values.issuer : undefined;
   const jsonOpt = parsed.values.json === true;
   const tabOpt = typeof parsed.values.tab === "string" ? parsed.values.tab : undefined;
   const pos = parsed.positionals;
@@ -165,22 +167,40 @@ export async function runCli(
   const client = new LoopinRelayClient({
     store,
     origin: originOpt,
+    issuer: issuerOpt,
     fetchImpl: deps.fetchImpl,
   });
 
   try {
     switch (command) {
       case "login": {
-        const session = await client.login(({ userCode, verificationUriComplete }) => {
-          io.stderr(`Open this URL to approve sign-in:\n  ${verificationUriComplete}`);
-          io.stderr(`Code: ${userCode}\nWaiting for approval...`);
-        });
-        const identity = await store.getOrCreateIdentity();
-        const fp = await formatKeyFingerprint(identity.keyId);
+        const nameOpt = typeof parsed.values.name === "string" ? parsed.values.name : undefined;
+        const session = await client.login(
+          ({ userCode, verificationUriComplete, deviceFingerprint }) => {
+            io.stderr(`Open this URL to approve sign-in:\n  ${verificationUriComplete}`);
+            io.stderr(`Code:        ${userCode}`);
+            io.stderr(`Fingerprint: ${deviceFingerprint}`);
+            io.stderr("Confirm this fingerprint on Bouncer before clicking Approve.\nWaiting for approval...");
+          },
+          nameOpt,
+        );
         if (jsonOpt) {
-          io.stdout(JSON.stringify({ ok: true, userSub: session.user.sub, fingerprint: fp }, null, 2));
+          io.stdout(
+            JSON.stringify(
+              {
+                ok: true,
+                userSub: session.user.sub,
+                deviceId: session.deviceId,
+                fingerprint: session.fingerprint,
+              },
+              null,
+              2,
+            ),
+          );
         } else {
-          io.stdout(`Signed in to ${client.getOrigin()} (CLI fingerprint: ${fp})`);
+          io.stdout(
+            `Signed in & certified on ${client.getOrigin()} (device=${session.deviceId}, fingerprint=${session.fingerprint})`,
+          );
         }
         return 0;
       }
@@ -228,46 +248,84 @@ export async function runCli(
 
       case "status": {
         const cfg = store.load();
-        const fp = cfg.identity ? await formatKeyFingerprint(cfg.identity.keyId) : null;
-        let onlinePrefixes: string[] = [];
+        const deviceSession = isCliDeviceSession(cfg.session) ? cfg.session : null;
+        const certified = Boolean(deviceSession);
+        const fp = deviceSession
+          ? deviceSession.fingerprint
+          : cfg.identity
+            ? await formatKeyFingerprint(cfg.identity.keyId)
+            : null;
+        let resolvedBrowsers: Array<{
+          prefix: string;
+          name: string;
+          fingerprint: string;
+          authMode: "bouncer-cert" | "manual-pair";
+          online: boolean;
+        }> = [];
+        let unpairedOnlinePrefixes: string[] = [];
         if (cfg.session) {
           try {
-            onlinePrefixes = (await client.listOnlinePeers()).map((p) => p.browserPrefix);
+            const resolved = await client.resolveOnlineBrowsers();
+            unpairedOnlinePrefixes = resolved.unpairedOnlinePrefixes;
+            const seen = new Set<string>();
+            for (const b of resolved.browsers.values()) {
+              seen.add(b.browserPrefix);
+              resolvedBrowsers.push({
+                prefix: b.browserPrefix,
+                name: b.browserName,
+                fingerprint: b.fingerprint,
+                authMode: b.authMode,
+                online: true,
+              });
+            }
+            for (const b of Object.values(cfg.pairedBrowsers)) {
+              if (seen.has(b.browserPrefix)) continue;
+              resolvedBrowsers.push({
+                prefix: b.browserPrefix,
+                name: b.browserName,
+                fingerprint: b.fingerprint,
+                authMode: "manual-pair",
+                online: false,
+              });
+            }
           } catch {
-            // Relay unreachable or session expired
+            resolvedBrowsers = Object.values(cfg.pairedBrowsers).map((b) => ({
+              prefix: b.browserPrefix,
+              name: b.browserName,
+              fingerprint: b.fingerprint,
+              authMode: "manual-pair" as const,
+              online: false,
+            }));
           }
         }
-        const onlineSet = new Set(onlinePrefixes);
-        const browsers = Object.values(cfg.pairedBrowsers).map((b) => ({
-          prefix: b.browserPrefix,
-          name: b.browserName,
-          fingerprint: b.fingerprint,
-          online: onlineSet.has(b.browserPrefix),
-        }));
         const info = {
           origin: client.getOrigin(),
+          issuer: client.getIssuer(),
           signedIn: Boolean(cfg.session),
+          deviceCertified: certified,
+          deviceId: deviceSession ? deviceSession.deviceId : null,
           suite: PQ_RPC_SUITE,
           cliFingerprint: fp,
           currentTab: cfg.currentTab,
-          pairedBrowsers: browsers,
-          onlineUnpairedPrefixes: onlinePrefixes.filter((p) => !cfg.pairedBrowsers[p]),
+          browsers: resolvedBrowsers,
+          onlineUnpairedPrefixes: unpairedOnlinePrefixes,
         };
         if (jsonOpt) {
           io.stdout(JSON.stringify(info, null, 2));
         } else {
           io.stdout(`Origin: ${info.origin}`);
-          io.stdout(`Signed in: ${info.signedIn ? "yes" : "no"}`);
+          io.stdout(`Signed in: ${info.signedIn ? (certified ? "yes (Bouncer device cert)" : "yes (legacy session — re-run 'loopin login')") : "no"}`);
           io.stdout(`PQ Suite: ${info.suite}`);
           if (fp) io.stdout(`CLI Fingerprint: ${fp}`);
           if (cfg.currentTab) io.stdout(`Current Tab: ${cfg.currentTab.shareId}`);
-          if (browsers.length === 0) {
-            io.stdout("Paired Browsers: none (run 'loopin pair <token>')");
+          if (resolvedBrowsers.length === 0) {
+            io.stdout("Browsers: none connected");
           } else {
-            io.stdout("Paired Browsers:");
-            for (const b of browsers) {
+            io.stdout("Browsers:");
+            for (const b of resolvedBrowsers) {
+              const mode = b.authMode === "bouncer-cert" ? "Bouncer-certified" : "manually paired";
               io.stdout(
-                `  - ${b.prefix}: ${b.name} (${b.fingerprint}) [${b.online ? "online" : "offline"}]`,
+                `  - ${b.prefix}: ${b.name} (${b.fingerprint}) [${b.online ? "online" : "offline"}, ${mode}]`,
               );
             }
           }

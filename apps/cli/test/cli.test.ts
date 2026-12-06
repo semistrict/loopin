@@ -4,11 +4,23 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
+  DEVICE_CERT_TYP,
+  deviceKeysFingerprint,
+  verifyDeviceCertWithJwks,
+  type JwksDocument,
+} from "@bouncer/client/device";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import {
   EncryptedRpcRequestSchema,
   RelaySendRequestSchema,
+  base64UrlEncode,
+  buildBrowserDeviceKeys,
+  buildCliDeviceKeys,
+  extractCertifiedCliPeer,
   formatPairingToken,
   formatTabShareId,
   generateBrowserIdentity,
+  generateCliIdentity,
   generatePairingSecret,
   openPairHelloEnvelope,
   openRpcRequestEnvelope,
@@ -230,7 +242,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     const status = await run(["status"]);
     expect(status.code).toBe(0);
     expect(status.stdout).toContain("Brave");
-    expect(status.stdout).toContain("[online]");
+    expect(status.stdout).toContain("[online, manually paired]");
 
     const tabs = await run(["tabs"]);
     expect(tabs.code).toBe(0);
@@ -312,5 +324,222 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       await mcpClient.close();
       await server.close();
     }
+  });
+
+  it("establishes zero-pairing PQ E2EE via Bouncer Device Certificates and rejects cross-user certs", async () => {
+    const encoder = new TextEncoder();
+    const origin = "https://loopin.example.test";
+    const issuer = "https://bouncer.example.test";
+    const userSub = "usr_zero_pair_alice";
+
+    // Mock Bouncer ML-DSA-65 signing key + JWKS
+    const bouncerSig = ml_dsa65.keygen(crypto.getRandomValues(new Uint8Array(32)));
+    const kid = "bouncer-test-kid-1";
+    const jwks: JwksDocument = {
+      keys: [
+        {
+          kty: "AKP",
+          alg: "ML-DSA-65",
+          use: "sig",
+          kid,
+          pub: base64UrlEncode(bouncerSig.publicKey),
+        },
+      ],
+    };
+
+    const signDeviceCert = (payload: Record<string, unknown>): string => {
+      const h = base64UrlEncode(
+        encoder.encode(JSON.stringify({ alg: "ML-DSA-65", typ: DEVICE_CERT_TYP, kid })),
+      );
+      const p = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
+      const sig = ml_dsa65.sign(encoder.encode(`${h}.${p}`), bouncerSig.secretKey);
+      return `${h}.${p}.${base64UrlEncode(sig)}`;
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const browserIdentity = await generateBrowserIdentity();
+    const browserKeys = buildBrowserDeviceKeys(browserIdentity);
+    const browserDeviceId = "dev_browser_aaaaaaaaaaaaaaaaaaaa";
+    const browserCert = signDeviceCert({
+      iss: issuer,
+      sub: userSub,
+      client_id: origin,
+      device_id: browserDeviceId,
+      device_name: "Chrome",
+      device_keys: browserKeys,
+      iat: nowSec,
+      exp: nowSec + 86400,
+    });
+
+    const cliIdentity = await generateCliIdentity();
+    const cliKeys = buildCliDeviceKeys(cliIdentity);
+    const cliDeviceId = "dev_cli_bbbbbbbbbbbbbbbbbbbbbbbb";
+    const cliFingerprint = await deviceKeysFingerprint(cliKeys);
+    const cliCert = signDeviceCert({
+      iss: issuer,
+      sub: userSub,
+      client_id: origin,
+      device_id: cliDeviceId,
+      device_name: "macbook",
+      device_keys: cliKeys,
+      iat: nowSec,
+      exp: nowSec + 86400,
+    });
+
+    // Cross-user browser cert (Bob) must NEVER be trusted by Alice's CLI!
+    const bobBrowser = await generateBrowserIdentity();
+    const bobCert = signDeviceCert({
+      iss: issuer,
+      sub: "usr_evil_bob",
+      client_id: origin,
+      device_id: "dev_bob_cccccccccccccccccccccccc",
+      device_name: "BobChrome",
+      device_keys: buildBrowserDeviceKeys(bobBrowser),
+      iat: nowSec,
+      exp: nowSec + 86400,
+    });
+
+    const relayInterceptedBodies: string[] = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const parsedUrl = new URL(url);
+
+      if (parsedUrl.origin === issuer && parsedUrl.pathname === "/.well-known/jwks.json") {
+        return Response.json(jwks);
+      }
+
+      if (parsedUrl.origin === origin && parsedUrl.pathname === "/relay/peers") {
+        return Response.json({
+          peers: [
+            { browserPrefix: "m", connectionId: "conn_m", deviceCert: browserCert },
+            { browserPrefix: "x", connectionId: "conn_x", deviceCert: bobCert },
+          ],
+        });
+      }
+
+      if (parsedUrl.origin === origin && parsedUrl.pathname === "/relay/send") {
+        const rawBody = String(init?.body ?? "");
+        relayInterceptedBodies.push(rawBody);
+        const req = RelaySendRequestSchema.parse(JSON.parse(rawBody));
+        expect(req.browserPrefix).toBe("m");
+        expect(req.envelope.senderCert).toBe(cliCert);
+
+        // Simulated browser extension verifies CLI's Bouncer cert offline with expectedSub!
+        const verifiedCli = await verifyDeviceCertWithJwks(req.envelope.senderCert!, jwks, {
+          issuer,
+          clientId: origin,
+          expectedSub: userSub,
+        });
+        const cliPeer = await extractCertifiedCliPeer(verifiedCli);
+
+        const opened = await openRpcRequestEnvelope({
+          envelope: req.envelope,
+          browserIdentity,
+          cliSignPublicKey: cliPeer.signPublicKey,
+          expectedSenderKeyId: cliPeer.keyId,
+          expectedSenderDeviceId: cliPeer.deviceId,
+          expectedRecipientDeviceId: browserDeviceId,
+        });
+        const rpc = EncryptedRpcRequestSchema.parse(opened.payload);
+
+        const responsePayload =
+          rpc.type === "tabs:list"
+            ? {
+                type: "tabs:list",
+                browserPrefix: "m",
+                browserName: "Chrome",
+                tabs: [
+                  {
+                    tabId: 7,
+                    shareId: formatTabShareId("m", 7),
+                    url: "https://zero-pair.internal/vault",
+                    title: "Zero-Pairing PQ Vault",
+                    activeTabGranted: true,
+                  },
+                ],
+              }
+            : {
+                type: "tab:command:result",
+                tabId: 7,
+                shareId: formatTabShareId("m", 7),
+                result: {
+                  type: "snapshot",
+                  url: "https://zero-pair.internal/vault",
+                  title: "Zero-Pairing PQ Vault",
+                  yaml: '- heading "Zero-Pairing PQ Vault" [ref=e1]',
+                },
+              };
+
+        const resEnv = await sealRpcResponseEnvelope({
+          envelopeId: req.envelope.envelopeId,
+          browserIdentity,
+          cliKeyId: cliPeer.keyId,
+          senderDeviceId: browserDeviceId,
+          recipientDeviceId: cliPeer.deviceId,
+          kemCiphertextHashB64u: opened.kemCiphertextHashB64u,
+          responseKey: opened.responseKey,
+          payload: responsePayload,
+        });
+        const resText = JSON.stringify({ ok: true, envelope: resEnv } satisfies RelaySendResponse);
+        relayInterceptedBodies.push(resText);
+        return new Response(resText, { status: 200 });
+      }
+
+      return new Response("Not found", { status: 404 });
+    };
+
+    // Note: pairedBrowsers is EMPTY — zero manual `loopin pair`!
+    const store = createMemoryConfigStore({
+      origin,
+      issuer,
+      identity: cliIdentity,
+      pairedBrowsers: {},
+      session: {
+        kind: "device",
+        accessToken: "bat_alice_device",
+        refreshToken: "brt_alice_device",
+        expiresAt: Date.now() + 3600_000,
+        deviceCert: cliCert,
+        deviceId: cliDeviceId,
+        deviceCertExp: nowSec + 86400,
+        fingerprint: cliFingerprint,
+        user: {
+          sub: userSub,
+          role: "member",
+          roles: ["member"],
+          permissions: [],
+          appRole: "member",
+          isAdmin: false,
+          waitlisted: false,
+        },
+      },
+    });
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(["snapshot", "--tab", "m7"], {
+      store,
+      fetchImpl: mockFetch,
+      io: { stdout: (s) => out.push(s), stderr: (s) => err.push(s) },
+    });
+    expect(code).toBe(0);
+    expect(out.join("\n")).toContain("Zero-Pairing PQ Vault");
+
+    // Cross-user peer "x" (Bob's cert) must be rejected and never trusted
+    const badOut: string[] = [];
+    const badErr: string[] = [];
+    const badCode = await runCli(["snapshot", "--tab", "x7"], {
+      store,
+      fetchImpl: mockFetch,
+      io: { stdout: (s) => badOut.push(s), stderr: (s) => badErr.push(s) },
+    });
+    expect(badCode).toBe(1);
+    expect(badErr.join("\n")).toContain("EXTENSION_OFFLINE");
+
+    // Relay never saw plaintext URL or title
+    const allWire = relayInterceptedBodies.join("\n");
+    expect(allWire).not.toContain("zero-pair.internal");
+    expect(allWire).not.toContain("Zero-Pairing PQ Vault");
   });
 });

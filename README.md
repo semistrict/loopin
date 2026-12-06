@@ -53,22 +53,23 @@ pnpm test
 
 If you want the Cloudflare backend to act strictly as a blind ciphertext proxy (unable to read URLs, titles, snapshots, screenshots, clicks, or typed text):
 
-1. Build and sign in with the open-source CLI:
+1. Build and sign in with the open-source CLI (Bouncer certifies your CLI's post-quantum keys directly — confirm the displayed fingerprint on Bouncer before approving):
 
    ```bash
    pnpm --filter @loopin/cli build
    node apps/cli/dist/cli.js login
    ```
 
-2. Open the loopin extension popup, switch on **Encrypted CLI only** (this blocks hosted `/mcp` commands and stops sending plaintext tab URLs/titles to Cloudflare), and click **Pair CLI**.
-3. Copy and run the one-time pairing command (`loopin pair lp2....`). The pairing secret never touches Cloudflare and binds the browser's **ML-KEM-1024 + P-384** and **ML-DSA-87** public keys via a SHA-384 commitment.
-4. Use either direct CLI subcommands or the local stdio MCP server:
+2. Sign in to the loopin Chrome extension (`0.6.0+`, which also certifies its `ML-KEM-1024 + P-384` + `ML-DSA-87` keys directly with Bouncer). No manual `loopin pair` step is required! Optionally switch on **Encrypted CLI only** in the extension popup to block hosted `/mcp` commands and stop sending plaintext tab URLs/titles to Cloudflare.
+3. Use either direct CLI subcommands or the local stdio MCP server:
 
    ```bash
    loopin tabs
    loopin snapshot
    loopin mcp    # Local stdio Playwright-MCP server over PQ E2EE (e.g. `claude mcp add loopin -- loopin mcp`)
    ```
+
+   Manage or revoke any certified device anytime under **Your devices** on Bouncer (`https://bouncer.semistrict.com/`). Manual out-of-band pairing (`loopin pair lp2....`) remains available as an optional fallback.
 
 ### Deploying Everything
 

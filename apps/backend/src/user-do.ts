@@ -24,6 +24,7 @@ interface SocketAttachment {
   userSub: string;
   browserPrefix: string;
   connectedAt: number;
+  deviceCert?: string;
 }
 
 interface PendingWaiter {
@@ -288,7 +289,10 @@ export class UserDO extends DurableObject<Env> {
   // ---------------------------------------------------------------------------
 
   async listRelayPeers(): Promise<RelayPeerInfo[]> {
-    const newestByPrefix = new Map<string, { connectionId: string; connectedAt: number }>();
+    const newestByPrefix = new Map<
+      string,
+      { connectionId: string; connectedAt: number; deviceCert?: string }
+    >();
     for (const ws of this.ctx.getWebSockets("extension")) {
       const att = ws.deserializeAttachment() as SocketAttachment | null;
       if (!att?.browserPrefix || !att.connectionId) continue;
@@ -297,6 +301,7 @@ export class UserDO extends DurableObject<Env> {
         newestByPrefix.set(att.browserPrefix, {
           connectionId: att.connectionId,
           connectedAt: att.connectedAt,
+          deviceCert: att.deviceCert,
         });
       }
     }
@@ -305,6 +310,7 @@ export class UserDO extends DurableObject<Env> {
       .map(([browserPrefix, info]) => ({
         browserPrefix,
         connectionId: info.connectionId,
+        ...(info.deviceCert ? { deviceCert: info.deviceCert } : {}),
       }));
   }
 
@@ -635,6 +641,12 @@ export class UserDO extends DurableObject<Env> {
         if (currentKey?.startsWith(`${attachment.connectionId}:`)) {
           this.clearCurrentTabKey();
         }
+        return;
+      }
+
+      case "peer:announce": {
+        attachment.deviceCert = msg.deviceCert;
+        ws.serializeAttachment(attachment);
         return;
       }
 
