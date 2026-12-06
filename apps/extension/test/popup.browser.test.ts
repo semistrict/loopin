@@ -54,12 +54,7 @@ function snapshot(overrides: Partial<BackgroundStateSnapshot>): BackgroundStateS
     backendUrl: BACKEND,
     mcpUrl: `${BACKEND}/mcp`,
     browserName: "Chrome",
-    session: {
-      idToken: "id",
-      refreshToken: "refresh",
-      expiresAt: Date.now() + 3_600_000,
-      user: { sub: "u1" },
-    } as unknown as BackgroundStateSnapshot["session"],
+    session: { token: "bws1.session", refreshAt: Math.floor(Date.now() / 1000) + 300 },
     pendingDeviceLogin: null,
     attachedTabs: [],
     browserPrefix: BROWSER_PREFIX,

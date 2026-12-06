@@ -5,9 +5,28 @@ import { env } from "cloudflare:test";
 
 const encoder = new TextEncoder();
 
+const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
+
+export function oauthError(error: string, status = 400): Response {
+  return Response.json({ error, error_description: `test ${error}` }, { status });
+}
+
+export function tokenResponse(idToken: string, refreshToken: string): Response {
+  return Response.json({
+    access_token: "at_test",
+    token_type: "Bearer",
+    expires_in: 3600,
+    scope: "openid offline_access",
+    id_token: idToken,
+    refresh_token: refreshToken,
+  });
+}
+
 /**
  * A stand-in Bouncer for tests: an ML-DSA-65 signing key (ID and access tokens), an ML-KEM-768
- * policy encryption key, and a `fetch` serving its JWKS plus an optional `/oauth/token` handler.
+ * policy encryption key, and a `fetch` serving its JWKS, device authorization, and token
+ * endpoints. Device codes approved with `approveDevice` complete at `/oauth/token`; any other
+ * token request goes to `onTokenRequest` (default: `invalid_grant`).
  */
 export async function createTestBouncerIdentity(
   options: { onTokenRequest?: (form: URLSearchParams) => Response | Promise<Response> } = {},
@@ -97,6 +116,24 @@ export async function createTestBouncerIdentity(
   }
 
   const tokenRequests: URLSearchParams[] = [];
+  /** user_code -> device_code for every device login started, and device_code -> approving sub. */
+  const deviceCodes = new Map<string, string>();
+  const approvals = new Map<string, string>();
+
+  /** Approves the device login showing `userCode` as `sub`. */
+  function approveDevice(userCode: string, sub: string): void {
+    const deviceCode = deviceCodes.get(userCode);
+    if (!deviceCode) throw new Error(`no device login with user code ${userCode}`);
+    approvals.set(deviceCode, sub);
+  }
+
+  function token(form: URLSearchParams): Response | Promise<Response> {
+    if (form.get("grant_type") === DEVICE_GRANT) {
+      const sub = approvals.get(form.get("device_code") ?? "");
+      return sub ? tokenResponse(signIdToken(sub), `rt_${sub}`) : oauthError("authorization_pending");
+    }
+    return options.onTokenRequest ? options.onTokenRequest(form) : oauthError("invalid_grant");
+  }
 
   const mockFetch: typeof fetch = async (input, init) => {
     const request = new Request(input, init);
@@ -104,13 +141,71 @@ export async function createTestBouncerIdentity(
     if (pathname === "/.well-known/jwks.json") {
       return Response.json(jwks);
     }
-    if (pathname === "/oauth/token" && options.onTokenRequest) {
+    if (pathname === "/oauth/device_authorization") {
+      const userCode = `TEST-${deviceCodes.size + 1}`;
+      deviceCodes.set(userCode, `dc_${crypto.randomUUID()}`);
+      return Response.json({
+        device_code: deviceCodes.get(userCode),
+        user_code: userCode,
+        verification_uri: `${env.BOUNCER_ISSUER}/device`,
+        verification_uri_complete: `${env.BOUNCER_ISSUER}/device?code=${userCode}`,
+        expires_in: 600,
+        interval: 5,
+      });
+    }
+    if (pathname === "/oauth/token") {
       const form = new URLSearchParams(await request.text());
       tokenRequests.push(form);
-      return options.onTokenRequest(form);
+      return token(form);
     }
     return new Response("Not found", { status: 404 });
   };
 
-  return { sigKid, signIdToken, signAccessToken, unsealPolicy, tokenRequests, mockFetch };
+  return {
+    sigKid,
+    signIdToken,
+    signAccessToken,
+    unsealPolicy,
+    approveDevice,
+    tokenRequests,
+    mockFetch,
+  };
+}
+
+type Handler = ExportedHandler<Env>;
+const testCtx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+
+/** POSTs JSON to one of loopin's routes, as the extension does. */
+export function postJson(
+  path: string,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Request<unknown, IncomingRequestCfProperties> {
+  return new Request(`${env.BOUNCER_ORIGIN}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  }) as Request<unknown, IncomingRequestCfProperties>;
+}
+
+/**
+ * Signs the extension in as `sub` through loopin's token-mode device login and returns the
+ * session token it would store.
+ */
+export async function signInExtension(
+  handler: Handler,
+  bouncer: { approveDevice(userCode: string, sub: string): void },
+  sub: string,
+): Promise<string> {
+  const startRes = await handler.fetch!(postJson("/auth/device/start", {}), env, testCtx);
+  const start = (await startRes.json()) as { user_code: string; device_token: string };
+  bouncer.approveDevice(start.user_code, sub);
+  const pollRes = await handler.fetch!(
+    postJson("/auth/device/poll", { device_token: start.device_token, mode: "token" }),
+    env,
+    testCtx,
+  );
+  const poll = (await pollRes.json()) as { status: string; session: string };
+  if (poll.status !== "approved") throw new Error(`device login did not complete: ${JSON.stringify(poll)}`);
+  return poll.session;
 }

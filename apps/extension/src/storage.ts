@@ -1,4 +1,4 @@
-import type { AuthSessionPayload, DeviceLoginStartResponse } from "@loopin/protocol";
+import type { BouncerSession, DeviceStart } from "./bouncer-session";
 
 /** What the popup knows about a tab when the user shares it. */
 export interface TabDescriptor {
@@ -14,12 +14,12 @@ export interface LocalAttachedTab extends TabDescriptor {
   activeTabGranted: boolean;
 }
 
-export interface PendingDeviceLogin extends DeviceLoginStartResponse {
+export interface PendingDeviceLogin extends DeviceStart {
   startedAt: number;
 }
 
 export interface ExtensionStorageState {
-  session: AuthSessionPayload | null;
+  session: BouncerSession | null;
   pendingDeviceLogin: PendingDeviceLogin | null;
   attachedTabs: LocalAttachedTab[];
   /** Share ID prefix the server assigned this browser for the signed-in user. */
@@ -32,7 +32,9 @@ export const BACKEND_URL = (
 ).replace(/\/+$/, "");
 
 const STORAGE_KEYS = {
-  session: "loopin_session",
+  session: "loopin_bouncer_session",
+  /** Pre-cutover session (Bouncer ID + refresh tokens); Bouncer no longer accepts it. */
+  legacySession: "loopin_session",
   pendingDeviceLogin: "loopin_pending_device_login",
   attachedTabs: "loopin_attached_tabs",
   legacyAttachedTab: "loopin_attached_tab",
@@ -64,6 +66,7 @@ export function detectBrowserName(): string {
 export async function readStorageState(): Promise<ExtensionStorageState> {
   const raw = await chrome.storage.local.get([
     STORAGE_KEYS.session,
+    STORAGE_KEYS.legacySession,
     STORAGE_KEYS.pendingDeviceLogin,
     STORAGE_KEYS.attachedTabs,
     STORAGE_KEYS.legacyAttachedTab,
@@ -79,8 +82,12 @@ export async function readStorageState(): Promise<ExtensionStorageState> {
     await chrome.storage.local.remove(STORAGE_KEYS.legacyAttachedTab);
   }
 
+  if (raw[STORAGE_KEYS.legacySession] !== undefined) {
+    await chrome.storage.local.remove(STORAGE_KEYS.legacySession);
+  }
+
   return {
-    session: (raw[STORAGE_KEYS.session] as AuthSessionPayload | undefined) ?? null,
+    session: (raw[STORAGE_KEYS.session] as BouncerSession | undefined) ?? null,
     pendingDeviceLogin:
       (raw[STORAGE_KEYS.pendingDeviceLogin] as PendingDeviceLogin | undefined) ?? null,
     attachedTabs,
@@ -106,7 +113,7 @@ export async function saveBrowserPrefix(prefix: string | null): Promise<void> {
   await chrome.storage.local.set({ [STORAGE_KEYS.browserPrefix]: prefix });
 }
 
-export async function saveSession(session: AuthSessionPayload | null): Promise<void> {
+export async function saveSession(session: BouncerSession | null): Promise<void> {
   if (!session) {
     await chrome.storage.local.remove(STORAGE_KEYS.session);
     return;

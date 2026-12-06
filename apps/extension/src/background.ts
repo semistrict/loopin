@@ -1,10 +1,6 @@
-import {
-  DeviceLoginPollResponseSchema,
-  DeviceLoginStartResponseSchema,
-  ServerToExtensionMessageSchema,
-  type AuthSessionPayload,
-  type ExtensionToServerMessage,
-} from "@loopin/protocol";
+import { ServerToExtensionMessageSchema, type ExtensionToServerMessage } from "@loopin/protocol";
+import * as bouncerSession from "./bouncer-session";
+import type { BouncerSession } from "./bouncer-session";
 import {
   BACKEND_URL,
   detectBrowserName,
@@ -43,7 +39,8 @@ export interface BackgroundStateSnapshot extends ExtensionStorageState {
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const RECONNECT_BASE_MS = 1_500;
 const RECONNECT_MAX_MS = 30_000;
-const TOKEN_REFRESH_MARGIN_MS = 60_000;
+/** Refresh this long before the session's `refreshAt`, after which the backend stops trusting it. */
+const SESSION_REFRESH_MARGIN_MS = 60_000;
 
 const BROWSER_NAME = detectBrowserName();
 
@@ -59,7 +56,7 @@ let devicePollingActive = false;
 function toWsUrl(token: string, browserId: string): string {
   const url = new URL(`${BACKEND_URL}/ws`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.searchParams.set("token", token);
+  url.searchParams.set("session_token", token);
   url.searchParams.set("browser", browserId);
   return url.toString();
 }
@@ -142,38 +139,23 @@ async function updateBadges(): Promise<void> {
   }
 }
 
-async function getValidSession(): Promise<AuthSessionPayload | null> {
+async function getValidSession(): Promise<BouncerSession | null> {
   const state = await readStorageState();
   const session = state.session;
   if (!session) return null;
 
-  if (session.expiresAt - Date.now() > TOKEN_REFRESH_MARGIN_MS) {
+  if (session.refreshAt * 1000 - Date.now() > SESSION_REFRESH_MARGIN_MS) {
     return session;
   }
 
-  if (!session.refreshToken) {
-    await saveSession(null);
-    return null;
-  }
-
   try {
-    const res = await fetch(`${BACKEND_URL}/auth/refresh`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refreshToken: session.refreshToken }),
-    });
-    if (!res.ok) {
-      if (res.status === 400 || res.status === 401) {
-        // Bouncer rejected the refresh token (invalid_grant), e.g. after it revoked old sessions.
-        await saveSession(null);
-        lastError = "Your loopin session has ended. Please sign in again.";
-      }
-      return null;
+    const refreshed = await bouncerSession.refreshSession(session.token);
+    await saveSession(refreshed);
+    if (!refreshed) {
+      // Bouncer refused the session (revoked, or from before a Bouncer upgrade): sign in again.
+      lastError = "Your loopin session has ended. Please sign in again.";
     }
-    const data = (await res.json()) as { session?: AuthSessionPayload };
-    if (!data.session) return null;
-    await saveSession(data.session);
-    return data.session;
+    return refreshed;
   } catch {
     lastError = "Unable to refresh your session. Please check your connection.";
     return null;
@@ -229,7 +211,7 @@ async function ensureWebSocketConnected(): Promise<void> {
   lastError = null;
   void updateBadges();
 
-  const socket = new WebSocket(toWsUrl(validSession.idToken, browserId));
+  const socket = new WebSocket(toWsUrl(validSession.token, browserId));
   ws = socket;
 
   socket.addEventListener("open", () => {
@@ -377,7 +359,7 @@ async function runDevicePollStep(): Promise<void> {
     return;
   }
 
-  if (Date.now() > pending.startedAt + pending.expiresIn * 1000) {
+  if (Date.now() > pending.startedAt + pending.expires_in * 1000) {
     await savePendingDeviceLogin(null);
     lastError = "Sign-in code expired. Please try again.";
     stopDevicePolling();
@@ -387,34 +369,25 @@ async function runDevicePollStep(): Promise<void> {
   let nextDelayMs = Math.max(2, pending.interval) * 1000;
 
   try {
-    const res = await fetch(`${BACKEND_URL}/auth/device/poll`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ deviceCode: pending.deviceCode }),
-    });
-
-    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!res.ok) {
-      const msg =
-        typeof data.message === "string" ? data.message : `Sign-in failed (${res.status})`;
-      lastError = msg;
-      await savePendingDeviceLogin(null);
-      stopDevicePolling();
-      return;
-    }
-
-    const parsed = DeviceLoginPollResponseSchema.parse(data);
-    if (parsed.status === "complete") {
-      await saveSession(parsed.session);
+    const poll = await bouncerSession.pollDeviceLogin(pending.device_token, pending.interval);
+    if (poll.status === "approved") {
+      await saveSession(poll.session);
       await savePendingDeviceLogin(null);
       lastError = null;
       stopDevicePolling();
       await ensureWebSocketConnected();
       return;
     }
-
-    if (parsed.status === "slow_down") {
-      nextDelayMs += 2_000;
+    if (poll.status === "failed") {
+      lastError = poll.message;
+      await savePendingDeviceLogin(null);
+      stopDevicePolling();
+      return;
+    }
+    if (poll.interval !== pending.interval) {
+      // Bouncer asked to slow down: keep the longer interval for every later poll.
+      await savePendingDeviceLogin({ ...pending, interval: poll.interval });
+      nextDelayMs = Math.max(2, poll.interval) * 1000;
     }
   } catch {
     lastError = "Unable to complete sign-in. Retrying...";
@@ -424,27 +397,15 @@ async function runDevicePollStep(): Promise<void> {
 }
 
 async function startDeviceLogin(): Promise<PendingDeviceLogin> {
-  const res = await fetch(`${BACKEND_URL}/auth/device/start`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-  });
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    const msg =
-      typeof data.message === "string" ? data.message : `Could not start sign-in (${res.status})`;
-    throw new Error(msg);
-  }
-
-  const parsed = DeviceLoginStartResponseSchema.parse(data);
   const pending: PendingDeviceLogin = {
-    ...parsed,
+    ...(await bouncerSession.startDeviceLogin()),
     startedAt: Date.now(),
   };
 
   await savePendingDeviceLogin(pending);
   lastError = null;
 
-  await chrome.tabs.create({ url: pending.verificationUriComplete });
+  await chrome.tabs.create({ url: pending.verification_uri_complete });
 
   devicePollingActive = true;
   scheduleNextDevicePoll(Math.max(2, pending.interval) * 1000);
@@ -536,14 +497,7 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
       const storage = await readStorageState();
       if (storage.session) {
         try {
-          await fetch(`${BACKEND_URL}/auth/logout`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              refreshToken: storage.session.refreshToken,
-              idTokenHint: storage.session.idToken,
-            }),
-          });
+          await bouncerSession.logout(storage.session.token);
         } catch {
           // Best-effort remote revocation
         }

@@ -1,15 +1,6 @@
-import { BouncerError, type BouncerClient } from "@bouncer/client";
-import { formatTabShareId, parseTabShareId, type DeviceLoginStartResponse } from "@loopin/protocol";
-import { z } from "zod";
-import {
-  authenticateExtensionRequest,
-  authenticateMcpRequest,
-  authResultToSession,
-  createBouncerClient,
-  mcpResourceUri,
-  pollDeviceLogin,
-  protectedResourceMetadataUrl,
-} from "./auth";
+import { BouncerError, createBouncerClientCache } from "@bouncer/client";
+import { formatTabShareId, parseTabShareId } from "@loopin/protocol";
+import { createBouncerClient, mcpResourceUri } from "./auth";
 import { renderLandingHtml, renderPrivacyHtml } from "./landing";
 import { handleMcpRequest } from "./mcp";
 import { renderTabInstructionsMarkdown } from "./tab-instructions";
@@ -18,19 +9,6 @@ export { UserDO } from "./user-do";
 
 /** Random per-install ID the extension sends as `?browser=` on /ws. */
 const BROWSER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const DevicePollBodySchema = z.object({
-  deviceCode: z.string().min(1),
-});
-
-const RefreshBodySchema = z.object({
-  refreshToken: z.string().min(1),
-});
-
-const LogoutBodySchema = z.object({
-  refreshToken: z.string().min(1).optional(),
-  idTokenHint: z.string().min(1).optional(),
-});
 
 function corsHeaders(request: Request): Headers {
   const origin = request.headers.get("Origin");
@@ -75,53 +53,10 @@ function withCors(request: Request, response: Response): Response {
   });
 }
 
-async function parseJsonBody<T extends z.ZodType>(
-  request: Request,
-  schema: T,
-): Promise<{ ok: true; data: z.infer<T> } | { ok: false; response: Response }> {
-  let raw: unknown;
-  try {
-    raw = await request.json();
-  } catch {
-    return {
-      ok: false,
-      response: jsonResponse(
-        request,
-        { error: "invalid_json", message: "Request body must be valid JSON" },
-        400,
-      ),
-    };
-  }
-
-  const parsed = schema.safeParse(raw);
-  if (!parsed.success) {
-    return {
-      ok: false,
-      response: jsonResponse(
-        request,
-        {
-          error: "validation_error",
-          message: parsed.error.issues[0]?.message ?? "Invalid request body",
-        },
-        400,
-      ),
-    };
-  }
-
-  return { ok: true, data: parsed.data };
-}
-
 export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): ExportedHandler<Env> {
-  // One client per isolate (per config), so the ML-DSA-65 origin key is derived once and the
-  // sealed bouncer.json is reused instead of being rebuilt on every request.
-  let cached: { key: string; client: BouncerClient } | null = null;
-  function bouncerFor(env: Env): BouncerClient {
-    const key = [env.BOUNCER_ISSUER, env.BOUNCER_ORIGIN, env.BOUNCER_ORIGIN_SEED].join("\n");
-    if (cached?.key !== key) {
-      cached = { key, client: createBouncerClient(env, deps.fetchImpl) };
-    }
-    return cached.client;
-  }
+  // Discovery, JWKS, the derived origin key, and the sealed bouncer.json live in this cache. It is
+  // per handler (one per isolate in production) so a test's fake Bouncer never sees another's.
+  const cache = createBouncerClientCache();
 
   return {
     async fetch(request: Request, env: Env): Promise<Response> {
@@ -132,14 +67,14 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
         return new Response(null, { status: 204, headers: corsHeaders(request) });
       }
 
-      const bouncer = bouncerFor(env);
+      const bouncer = createBouncerClient(env, { fetch: deps.fetchImpl, cache });
 
       try {
-        // Bouncer origin document: this origin's ML-DSA-65 public key + its sealed policy. The SDK
-        // throws on every request when the origin key is unusable, so a misconfigured deploy fails
-        // loudly instead of publishing a document Bouncer would reject.
-        const wellKnown = await bouncer.handleWellKnownRequest(request);
-        if (wellKnown) return wellKnown;
+        // bouncer.json, MCP protected resource metadata, and the extension's /auth/* routes. The
+        // SDK throws on every request when the origin key is unusable, so a misconfigured deploy
+        // fails loudly instead of publishing a document Bouncer would reject.
+        const handled = await bouncer.handleRequest(request);
+        if (handled) return withCors(request, handled);
 
         if ((request.method === "GET" || request.method === "HEAD") && pathname === "/") {
           const html = renderLandingHtml(env.BOUNCER_ORIGIN);
@@ -203,59 +138,34 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
           });
         }
 
-        // -----------------------------------------------------------------------
-        // RFC 9728 OAuth Protected Resource Metadata for MCP Discovery
-        // -----------------------------------------------------------------------
-        if (
-          request.method === "GET" &&
-          (pathname === "/.well-known/oauth-protected-resource" ||
-            pathname === "/.well-known/oauth-protected-resource/mcp")
-        ) {
-          return jsonResponse(
-            request,
-            bouncer.getProtectedResourceMetadata({
-              resource: mcpResourceUri(env),
-              scopesSupported: ["openid"],
-            }),
-          );
-        }
-
         // ---------------------------------------------------------------------
         // Streamable HTTP MCP Endpoint (Bouncer OAuth 2.1 ML-DSA-65 at+jwt Auth)
         // ---------------------------------------------------------------------
         if (pathname === "/mcp") {
-          const auth = await authenticateMcpRequest(request, env, bouncer);
-          if (!auth.ok) {
-            const metadataUrl = protectedResourceMetadataUrl(env);
-            const wwwAuth =
-              auth.status === 403
-                ? `Bearer error="insufficient_scope", resource_metadata="${metadataUrl}"`
-                : `Bearer resource_metadata="${metadataUrl}"`;
-            return jsonResponse(
-              request,
-              { error: auth.error, message: auth.message },
-              auth.status,
-              { "WWW-Authenticate": wwwAuth },
-            );
-          }
+          const auth = await bouncer.verifyBearerRequest(request, { resource: mcpResourceUri(env) });
+          if (!auth.ok) return withCors(request, auth.response);
 
-          const stub = env.USER_DO.getByName(auth.userSub);
-          const mcpResponse = await handleMcpRequest(request, stub, auth.userSub);
+          const stub = env.USER_DO.getByName(auth.user.sub);
+          const mcpResponse = await handleMcpRequest(request, stub, auth.user.sub);
           return withCors(request, mcpResponse);
         }
 
         // ---------------------------------------------------------------------
-        // Extension WebSocket Endpoint (Bouncer ID Token -> Per-User UserDO)
+        // Extension WebSocket Endpoint (token-mode Bouncer session -> Per-User UserDO)
         // ---------------------------------------------------------------------
         if (request.method === "GET" && pathname === "/ws") {
-          const auth = await authenticateExtensionRequest(request, bouncer);
-          if (!auth.ok) {
-            return jsonResponse(request, { error: auth.error, message: auth.message }, auth.status);
+          const { user } = await bouncer.getSession(request, { allowQueryToken: true });
+          if (!user) {
+            return jsonResponse(
+              request,
+              { error: "session_ended", message: "Missing or expired loopin session" },
+              401,
+            );
           }
 
-          const stub = env.USER_DO.getByName(auth.userSub);
+          const stub = env.USER_DO.getByName(user.sub);
           const forwardHeaders = new Headers(request.headers);
-          forwardHeaders.set("x-loopin-user-sub", auth.userSub);
+          forwardHeaders.set("x-loopin-user-sub", user.sub);
           const browserId = url.searchParams.get("browser");
           if (browserId && BROWSER_ID_PATTERN.test(browserId)) {
             forwardHeaders.set("x-loopin-browser-id", browserId);
@@ -269,45 +179,6 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
               headers: forwardHeaders,
             }),
           );
-        }
-
-        // ---------------------------------------------------------------------
-        // Extension Bouncer Auth Lifecycle (RFC 8628 Device Flow + Refresh/Logout)
-        // ---------------------------------------------------------------------
-        if (request.method === "POST" && pathname === "/auth/device/start") {
-          const device = await bouncer.startDeviceLogin({ offlineAccess: true });
-          const payload: DeviceLoginStartResponse = {
-            deviceCode: device.device_code,
-            userCode: device.user_code,
-            verificationUri: device.verification_uri,
-            verificationUriComplete: device.verification_uri_complete,
-            expiresIn: device.expires_in,
-            interval: device.interval,
-          };
-          return jsonResponse(request, payload);
-        }
-
-        if (request.method === "POST" && pathname === "/auth/device/poll") {
-          const body = await parseJsonBody(request, DevicePollBodySchema);
-          if (!body.ok) return body.response;
-          return jsonResponse(request, await pollDeviceLogin(bouncer, body.data.deviceCode));
-        }
-
-        if (request.method === "POST" && pathname === "/auth/refresh") {
-          const body = await parseJsonBody(request, RefreshBodySchema);
-          if (!body.ok) return body.response;
-          const refreshed = await bouncer.refresh({ refreshToken: body.data.refreshToken });
-          return jsonResponse(request, { session: authResultToSession(refreshed) });
-        }
-
-        if (request.method === "POST" && pathname === "/auth/logout") {
-          const body = await parseJsonBody(request, LogoutBodySchema);
-          if (!body.ok) return body.response;
-          const logout = await bouncer.logout({
-            refreshToken: body.data.refreshToken,
-            idTokenHint: body.data.idTokenHint,
-          });
-          return jsonResponse(request, { ok: true, logoutUrl: logout.url });
         }
 
         return jsonResponse(request, { error: "not_found", message: "Route not found" }, 404);

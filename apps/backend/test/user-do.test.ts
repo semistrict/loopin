@@ -2,7 +2,7 @@ import { formatTabShareId } from "@loopin/protocol";
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { createAppHandler } from "../src/index";
-import { createTestBouncerIdentity } from "./bouncer-identity";
+import { createTestBouncerIdentity, signInExtension } from "./bouncer-identity";
 
 function mcpPost(token: string | null, body: unknown): Request<unknown, IncomingRequestCfProperties> {
   const headers: Record<string, string> = {
@@ -50,7 +50,7 @@ describe("loopin MCP server & per-user UserDO", () => {
     );
     expect(unauthRes.status).toBe(401);
     expect(unauthRes.headers.get("WWW-Authenticate")).toContain(
-      `resource_metadata="${env.BOUNCER_ORIGIN}/.well-known/oauth-protected-resource"`,
+      `resource_metadata="${env.BOUNCER_ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
     );
 
     // REST endpoints are removed
@@ -61,11 +61,12 @@ describe("loopin MCP server & per-user UserDO", () => {
   });
 
   it("exposes Playwright-MCP tools over /mcp, isolates per-user DOs, and relays to extension WS", async () => {
-    const { signIdToken, signAccessToken, mockFetch } = await createTestBouncerIdentity();
+    const bouncer = await createTestBouncerIdentity();
+    const { signAccessToken, mockFetch } = bouncer;
     const handler = createAppHandler({ fetchImpl: mockFetch });
     const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
 
-    const aliceIdToken = await signIdToken("usr_alice_mcp");
+    const aliceSession = await signInExtension(handler, bouncer, "usr_alice_mcp");
     const aliceAccessToken = await signAccessToken("usr_alice_mcp");
     const bobAccessToken = await signAccessToken("usr_bob_mcp");
 
@@ -89,7 +90,7 @@ describe("loopin MCP server & per-user UserDO", () => {
 
     // 2. Connect Alice's Chrome extension over /ws
     const wsRes = await handler.fetch!(
-      new Request(`http://127.0.0.1:8787/ws?token=${encodeURIComponent(aliceIdToken)}`, {
+      new Request(`http://127.0.0.1:8787/ws?session_token=${encodeURIComponent(aliceSession)}`, {
         headers: { Upgrade: "websocket" },
       }),
       env,
@@ -271,12 +272,13 @@ describe("loopin MCP server & per-user UserDO", () => {
   });
 
   it("supports multiple shared tabs across multiple browsers even with colliding numeric tabIds", async () => {
-    const { signIdToken, signAccessToken, mockFetch } = await createTestBouncerIdentity();
+    const bouncer = await createTestBouncerIdentity();
+    const { signAccessToken, mockFetch } = bouncer;
     const handler = createAppHandler({ fetchImpl: mockFetch });
     const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
 
     const userSub = "usr_multibrowser";
-    const idToken = await signIdToken(userSub);
+    const session = await signInExtension(handler, bouncer, userSub);
     const accessToken = await signAccessToken(userSub);
 
     const connectBrowser = async (
@@ -287,7 +289,7 @@ describe("loopin MCP server & per-user UserDO", () => {
     ): Promise<{ sock: WebSocket; browserPrefix: string }> => {
       const wsRes = await handler.fetch!(
         new Request(
-          `http://127.0.0.1:8787/ws?token=${encodeURIComponent(idToken)}&browser=${browserId}`,
+          `http://127.0.0.1:8787/ws?session_token=${encodeURIComponent(session)}&browser=${browserId}`,
           { headers: { Upgrade: "websocket" } },
         ),
         env,
