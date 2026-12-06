@@ -201,6 +201,9 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
           authorization_servers: [env.BOUNCER_ISSUER.replace(/\/+$/, "")],
           bearer_methods_supported: ["header"],
           scopes_supported: ["openid"],
+          // Bouncer mints opaque access tokens by default, which this SDK version cannot verify;
+          // ask it for at+jwt until loopin moves to an SDK that introspects opaque tokens.
+          bouncer: { access_token_format: "jwt" },
         });
       }
 

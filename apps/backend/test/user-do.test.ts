@@ -122,6 +122,18 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect(meta.resource).toBe(`${env.BOUNCER_ORIGIN}/mcp`);
     expect(meta.authorization_servers).toEqual(["https://bouncer.semistrict.com"]);
 
+    // Both RFC 9728 paths ask Bouncer for at+jwt access tokens, the only kind this SDK verifies.
+    for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
+      const res = await handler.fetch!(new Request(`${env.BOUNCER_ORIGIN}${path}`), env, ctx);
+      expect(await res.json()).toEqual({
+        resource: `${env.BOUNCER_ORIGIN}/mcp`,
+        authorization_servers: ["https://bouncer.semistrict.com"],
+        bearer_methods_supported: ["header"],
+        scopes_supported: ["openid"],
+        bouncer: { access_token_format: "jwt" },
+      });
+    }
+
     // Unauthenticated /mcp returns 401 + RFC 9728 WWW-Authenticate
     const unauthRes = await handler.fetch!(
       mcpPost(null, { jsonrpc: "2.0", id: 1, method: "tools/list" }),
