@@ -43,7 +43,7 @@ pnpm test
    pnpm dev:extension
    ```
 
-3. Load `apps/extension/dist` as an unpacked extension at `chrome://extensions`.
+3. Load `apps/extension/dist` as an unpacked extension at `chrome://extensions`. The manifest's `key` gives it the published extension's ID wherever the directory is: the one origin the backend's `/auth` routes answer (`EXTENSION_ORIGINS`).
 4. Open the loopin popup on any webpage, click **Sign in**, then switch on **This tab**.
 5. Click **Copy** and paste the short share link (e.g. `https://loopin.semistrict.com/tab/k3v`) into your agent. The link serves agent instructions; its ID is this browser's one-character prefix plus the Chrome tab ID in base32.
 

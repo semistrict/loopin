@@ -1,5 +1,5 @@
 import { createHash, createPublicKey } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -27,7 +27,13 @@ try {
     filter: (src) => !src.endsWith(".map"),
   });
 
-  await crx3([join(stagingDir, "manifest.json")], {
+  // The manifest's `key` pins an unpacked build to the published ID. The Web Store refuses a
+  // package that carries it: the store signs with the item's key itself.
+  const { key: _devOnlyKey, ...storeManifest } = manifest;
+  const stagedManifestPath = join(stagingDir, "manifest.json");
+  writeFileSync(stagedManifestPath, `${JSON.stringify(storeManifest, null, 2)}\n`);
+
+  await crx3([stagedManifestPath], {
     keyPath,
     crxPath,
     zipPath,

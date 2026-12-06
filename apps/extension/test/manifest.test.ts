@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -5,10 +6,19 @@ import { classifyChromeError } from "../src/tab-actions";
 
 interface ChromeManifest {
   manifest_version: number;
+  key?: string;
   permissions?: string[];
   host_permissions?: string[];
   optional_host_permissions?: string[];
   background?: { service_worker?: string; type?: string };
+}
+
+/** Chrome's ID for an extension: the first 16 bytes of its public key's SHA-256, in hex over a–p. */
+function chromeExtensionId(publicKeyBase64: string): string {
+  const digest = createHash("sha256").update(Buffer.from(publicKeyBase64, "base64")).digest();
+  return Array.from(digest.subarray(0, 16), (byte) =>
+    String.fromCharCode(97 + (byte >> 4), 97 + (byte & 0xf)),
+  ).join("");
 }
 
 describe("Chrome MV3 manifest constraints", () => {
@@ -24,6 +34,17 @@ describe("Chrome MV3 manifest constraints", () => {
     expect(manifest.host_permissions).toBeUndefined();
     expect(manifest.optional_host_permissions).toBeUndefined();
     expect(manifest.background?.service_worker).toBe("background.js");
+  });
+
+  // With no host permissions the extension reaches /auth only through CORS, which the backend
+  // answers for listed origins. Without `key` an unpacked build's ID comes from its directory.
+  it("pins every build to an ID the backend's /auth routes answer", () => {
+    const wrangler = readFileSync(resolve(import.meta.dirname, "../../backend/wrangler.jsonc"), "utf8");
+    const allowedOrigins = /"EXTENSION_ORIGINS":\s*"([^"]*)"/.exec(wrangler)?.[1]?.split(",");
+
+    expect(allowedOrigins?.map((origin) => origin.trim())).toContain(
+      `chrome-extension://${chromeExtensionId(manifest.key ?? "")}`,
+    );
   });
 });
 
