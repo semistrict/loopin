@@ -9,17 +9,24 @@ Modern TypeScript pnpm monorepo for a Playwright-MCP-compatible AI agent browser
   - Extension signs in via RFC 8628 Device Flow (`@bouncer/client`).
   - MCP clients (Claude Code, Cursor, Codex, etc.) authenticate via Bouncer OAuth 2.1 (DCR / CIMD / static `client_credentials`) and send ML-DSA-65 `at+jwt` access tokens verified via `verifyAccessToken()` from `@bouncer/client`.
 - **Shared Protocol (`packages/protocol`)**: Zod schemas & discriminated TypeScript types shared between the extension and backend.
+- **Host-independent Browser Agent (`packages/browser-agent`)**: the browser-side agent core (session, WebSocket, hosted commands, PQ E2EE relay), the in-page runtime (`page-runtime.js`) and the popup UI, written against a `BrowserPlatform` interface (`src/platform.ts`) that each host implements: the Chrome extension (`activeTab` access) and the Mac browser (permanent access).
+- **Loopin for Mac (`apps/mac`)**: a native Swift/WKWebView tabbed browser with loopin built in. A hidden agent page runs `@loopin/browser-agent` over a native bridge (`web/src/host-bridge.ts`); the toolbar button opens the shared popup in a popover.
 
 ## Monorepo Layout
 
 ```text
 packages/
-  protocol/     # @loopin/protocol — shared Playwright-MCP command, PQ E2EE crypto, relay, WS, and auth schemas
+  protocol/       # @loopin/protocol — shared Playwright-MCP command, PQ E2EE crypto, relay, WS, and auth schemas
+  browser-agent/  # @loopin/browser-agent — host-independent agent core, page runtime, and popup UI
+  mcp-tools/      # @loopin/mcp-tools — MCP tool registry and result formatting shared by the hosted and CLI MCP servers
 apps/
   backend/      # @loopin/backend — Cloudflare Worker MCP server + blind E2EE relay + per-user SQLite UserDO
   cli/          # @loopin/cli — open-source post-quantum E2EE CLI (`loopin`) and local stdio MCP bridge (`loopin mcp`)
-  extension/    # @loopin/extension — Chrome MV3 extension (activeTab only, no host_permissions)
+  extension/    # @loopin/extension — Chrome MV3 host of @loopin/browser-agent (activeTab only, no host_permissions)
+  mac/          # @loopin/mac — Mac browser (Swift package + web/ agent and popup pages) hosting @loopin/browser-agent
 ```
+
+`pnpm build`, `pnpm typecheck` and `pnpm test` cover only TypeScript, so they also run on Linux; the Mac app's Swift build, tests and bundling have their own scripts (below).
 
 ## Quick Start
 
@@ -48,6 +55,21 @@ pnpm test
 3. Load `~/.loopin/extension` once as an unpacked extension at `chrome://extensions`. To update it, run the command again from any worktree and reload loopin there. The manifest's `key` gives the build the published extension's ID wherever its directory is: the one origin the backend's `/auth` routes answer (`EXTENSION_ORIGINS`). `pnpm dev:extension` watches into `apps/extension/dist` instead, for a build you load from the worktree you are working in.
 4. Open the loopin popup on any webpage, click **Sign in**, then switch on **This tab**.
 5. Click **Copy** and paste the short share link (e.g. `https://loopin.semistrict.com/tab/k3v`) into your agent. The link serves agent instructions; its ID is this browser's one-character prefix plus the Chrome tab ID in base32.
+
+### Loopin for Mac
+
+Requires macOS 15+ and a Swift 6 toolchain (Xcode or the command line tools).
+
+```bash
+pnpm start:mac        # build the web pages and Loopin.app (apps/mac/build/), then open it
+pnpm bundle:mac       # just build apps/mac/build/Loopin.app
+pnpm test:swift       # Swift unit tests (bridge contract, storage, tab order, address bar)
+pnpm self-check:mac   # bundle, then drive the real agent core in the real app (below)
+```
+
+In the app, click the loopin toolbar button, **Sign in** (Bouncer opens in a new tab), and switch on **This tab**. Shared tabs are marked in the sidebar; the agent can use them until you switch them off or press **Stop** on the page. Sharing ends when the app quits, since tab IDs start over on every launch.
+
+The self-check (`apps/mac/scripts/self-check.mjs`) launches the app with throwaway storage and `--self-check`: the agent page boots the core, starts and cancels a Bouncer device login, then, signed in with a stand-in session against an in-page fake backend, runs every agent command through the core's WebSocket dispatch on a local fixture page, example.com and github.com; the app clicks the popover's Copy button and a link, and the page overlay's Stop button, like a user. It prints each check and writes `apps/mac/self-check/out/report.json` with popover, tab and toolbar images. It needs network access.
 
 ### Optional Post-Quantum End-to-End Encrypted CLI (Blind Relay Mode)
 

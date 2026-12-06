@@ -1,0 +1,204 @@
+/** The loopin agent's `BrowserPlatform` on Chrome MV3: `activeTab` + `scripting` + `storage`. */
+import {
+  invokePageRuntime,
+  isPageRuntimeCurrent,
+  STOP_EVENT_NAME,
+  type AgentRequest,
+  type AgentResponse,
+  type BrowserPlatform,
+  type HostDistribution,
+  type PageScripting,
+  type ToolbarIndicator,
+} from "@loopin/browser-agent";
+import { EXTENSION_STORE_URL } from "@loopin/protocol";
+import { detectBrowserName } from "./browser-name";
+import { classifyChromeError, isTransientNavigationError } from "./chrome-errors";
+import { toTabChange, toTabInfo } from "./chrome-tabs";
+import { applyToolbarIcon } from "./toolbar-icon";
+
+/** What the stop bridge sends from a tab's isolated world when the user presses Stop. */
+const STOP_MESSAGE_TYPE = "tab_detach_self";
+
+/** Runs in the tab's isolated world, so the page cannot fake a Stop. Must stay self-contained. */
+function installStopBridgeInPage(eventName: string, messageType: string): void {
+  const w = window as Window & { __loopinStopBridgeInstalled?: boolean };
+  if (w.__loopinStopBridgeInstalled) return;
+  w.__loopinStopBridgeInstalled = true;
+  window.addEventListener(eventName, () => {
+    try {
+      void chrome.runtime.sendMessage({ type: messageType });
+    } catch {
+      // Extension may have been reloaded
+    }
+  });
+}
+
+const chromeScripting: PageScripting = {
+  async ensureRuntime(tabId, version) {
+    const [check] = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: isPageRuntimeCurrent,
+      args: [version],
+    });
+    if (check?.result !== true) {
+      await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", files: ["page-runtime.js"] });
+    }
+    // activeTab cannot register content scripts, so the Stop listener goes in with the runtime,
+    // once per document (it is idempotent).
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "ISOLATED",
+      func: installStopBridgeInPage,
+      args: [STOP_EVENT_NAME, STOP_MESSAGE_TYPE],
+    });
+  },
+
+  async callRuntime(tabId, method, args, whenMissing) {
+    const [res] = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: invokePageRuntime,
+      args: [method, args, whenMissing],
+    });
+    return res?.result;
+  },
+};
+
+async function setBadgeTextColorSafe(tabId: number | undefined, color: string): Promise<void> {
+  if (typeof chrome.action.setBadgeTextColor !== "function") return;
+  try {
+    await chrome.action.setBadgeTextColor(tabId !== undefined ? { tabId, color } : { color });
+  } catch {
+    // Ignore unsupported or closed tab
+  }
+}
+
+const chromeToolbar: ToolbarIndicator = {
+  async render(tabIdOrNull, state) {
+    const tabId = tabIdOrNull ?? undefined;
+    const scope = tabId !== undefined ? { tabId } : {};
+    if (!state) {
+      await chrome.action.setBadgeText({ ...scope, text: "" });
+      await chrome.action.setTitle({
+        ...scope,
+        title: chrome.runtime.getManifest().action?.default_title ?? "loopin",
+      });
+      await applyToolbarIcon(tabId, null, 0);
+      return;
+    }
+    await chrome.action.setBadgeText({ ...scope, text: state.badgeText });
+    await chrome.action.setBadgeBackgroundColor({ ...scope, color: state.badgeColor });
+    await setBadgeTextColorSafe(tabId, "#ffffff");
+    await chrome.action.setTitle({ ...scope, title: state.title });
+    await applyToolbarIcon(tabId, state.dot, state.pulsePhase);
+  },
+};
+
+type RuntimeMessage = AgentRequest | { type: typeof STOP_MESSAGE_TYPE };
+
+/** `chrome.storage.session` lives until the browser quits, when Chrome reissues tab IDs. */
+const BROWSER_SESSION_KEY = "loopin_browser_session";
+
+async function browserSessionId(): Promise<string> {
+  const stored = (await chrome.storage.session.get(BROWSER_SESSION_KEY))[BROWSER_SESSION_KEY];
+  if (typeof stored === "string") return stored;
+  const created = crypto.randomUUID();
+  await chrome.storage.session.set({ [BROWSER_SESSION_KEY]: created });
+  return created;
+}
+
+/** Published on the Chrome Web Store, whose listing the backend's update prompt links to. */
+export const CHROME_WEB_STORE_DISTRIBUTION: HostDistribution = {
+  productName: "Chrome extension",
+  shortProductName: "extension",
+  updateUrl: EXTENSION_STORE_URL,
+  usesBackendUpgradePrompt: true,
+};
+
+export function createChromePlatform(): BrowserPlatform {
+  return {
+    browserName: detectBrowserName(),
+    distribution: CHROME_WEB_STORE_DISTRIBUTION,
+    tabAccess: "activeTab",
+
+    storage: {
+      get: (keys) => chrome.storage.local.get([...keys]),
+      set: (items) => chrome.storage.local.set(items),
+      remove: (keys) => chrome.storage.local.remove([...keys]),
+    },
+
+    tabs: {
+      sessionId: browserSessionId,
+      async get(tabId) {
+        const tab = await chrome.tabs.get(tabId);
+        return toTabInfo({ ...tab, id: tabId });
+      },
+      async create(url) {
+        await chrome.tabs.create({ url });
+      },
+      async navigate(tabId, url) {
+        await chrome.tabs.update(tabId, { url });
+      },
+      onUpdated(listener) {
+        const onUpdated = (tabId: number, change: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) =>
+          listener(tabId, toTabChange(change), toTabInfo({ ...tab, id: tabId }));
+        chrome.tabs.onUpdated.addListener(onUpdated);
+        return () => chrome.tabs.onUpdated.removeListener(onUpdated);
+      },
+      onRemoved(listener) {
+        const onRemoved = (tabId: number) => listener(tabId);
+        chrome.tabs.onRemoved.addListener(onRemoved);
+        return () => chrome.tabs.onRemoved.removeListener(onRemoved);
+      },
+    },
+
+    scripting: chromeScripting,
+    toolbar: chromeToolbar,
+
+    channel: {
+      onRequest(handler) {
+        const onMessage = (
+          message: RuntimeMessage,
+          _sender: chrome.runtime.MessageSender,
+          sendResponse: (response: AgentResponse) => void,
+        ) => {
+          if (message.type === STOP_MESSAGE_TYPE) return false;
+          void handler(message).then(sendResponse);
+          return true;
+        };
+        chrome.runtime.onMessage.addListener(onMessage);
+        return () => chrome.runtime.onMessage.removeListener(onMessage);
+      },
+      onStopRequested(listener) {
+        const onMessage = (
+          message: RuntimeMessage,
+          sender: chrome.runtime.MessageSender,
+          sendResponse: (response: { ok: true }) => void,
+        ) => {
+          if (message.type !== STOP_MESSAGE_TYPE) return false;
+          if (sender.tab?.id !== undefined) listener(sender.tab.id);
+          sendResponse({ ok: true });
+          return false;
+        };
+        chrome.runtime.onMessage.addListener(onMessage);
+        return () => chrome.runtime.onMessage.removeListener(onMessage);
+      },
+    },
+
+    async captureScreenshot(tabId, format, quality) {
+      // Chrome captures what a window shows: select the tab first (without focusing the window).
+      await chrome.tabs.update(tabId, { active: true });
+      const { windowId } = await chrome.tabs.get(tabId);
+      const dataUrl = await chrome.tabs.captureVisibleTab(
+        windowId,
+        format === "png" ? { format } : { format, quality },
+      );
+      const commaIdx = dataUrl.indexOf(",");
+      return commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+    },
+
+    classifyError: classifyChromeError,
+    isTransientNavigationError,
+  };
+}

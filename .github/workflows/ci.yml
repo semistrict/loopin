@@ -71,7 +71,7 @@ jobs:
         run: pnpm --filter @loopin/backend test
 
   test-extension:
-    name: Test Extension
+    name: Test Browser Agent & Extension
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -90,12 +90,34 @@ jobs:
       - name: Ensure Playwright Chromium shell
         run: |
           if sudo -n true 2>/dev/null; then
-            pnpm --filter @loopin/extension exec playwright-core install --with-deps --only-shell chromium
+            pnpm --filter @loopin/browser-agent exec playwright-core install --with-deps --only-shell chromium
           else
-            pnpm --filter @loopin/extension exec playwright-core install --only-shell chromium
+            pnpm --filter @loopin/browser-agent exec playwright-core install --only-shell chromium
           fi
-      - name: Run extension tests
-        run: pnpm --filter @loopin/extension test
+      # The shared agent core, page runtime and popup, then the Chrome adapter over them.
+      - name: Run browser agent and extension tests
+        run: pnpm --filter @loopin/browser-agent --filter @loopin/extension test
+
+  test-mac:
+    name: Test Mac App (TypeScript)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: |
+          if ! command -v pnpm >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local/bin"
+            corepack enable --install-directory "$HOME/.local/bin" pnpm
+            export PATH="$HOME/.local/bin:$PATH"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+          pnpm install --frozen-lockfile
+      # The web side of the Mac app only: its Swift needs macOS (`swift test` in apps/mac).
+      - name: Run Mac app web tests
+        run: pnpm --filter @loopin/mac test
 
   test-cli:
     name: Test CLI

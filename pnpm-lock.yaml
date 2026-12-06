@@ -85,15 +85,12 @@ importers:
 
   apps/extension:
     dependencies:
-      '@bouncer/client':
-        specifier: ^0.8.0
-        version: 0.8.0
+      '@loopin/browser-agent':
+        specifier: workspace:*
+        version: link:../../packages/browser-agent
       '@loopin/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
-      acorn:
-        specifier: ^8.19.0
-        version: 8.19.0
     devDependencies:
       '@types/chrome':
         specifier: ^0.0.312
@@ -107,6 +104,56 @@ importers:
       playwright-core:
         specifier: ^1.65.2
         version: 1.65.2
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+      vite:
+        specifier: ^8.4.1
+        version: 8.4.1(@types/node@22.20.7)(esbuild@0.28.2)
+      vitest:
+        specifier: ^4.1.0
+        version: 4.1.12(@types/node@22.20.7)(vite@8.4.1(@types/node@22.20.7)(esbuild@0.28.2))
+
+  apps/mac:
+    dependencies:
+      '@loopin/browser-agent':
+        specifier: workspace:*
+        version: link:../../packages/browser-agent
+      '@loopin/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.7
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+      vite:
+        specifier: ^8.4.1
+        version: 8.4.1(@types/node@22.20.7)(esbuild@0.28.2)
+      vitest:
+        specifier: ^4.1.0
+        version: 4.1.12(@types/node@22.20.7)(vite@8.4.1(@types/node@22.20.7)(esbuild@0.28.2))
+
+  packages/browser-agent:
+    dependencies:
+      '@bouncer/client':
+        specifier: ^0.8.0
+        version: 0.8.0
+      '@loopin/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      acorn:
+        specifier: ^8.19.0
+        version: 8.19.0
+      playwright-core:
+        specifier: ^1.65.2
+        version: 1.65.2
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.7
       typescript:
         specifier: ^5.8.3
         version: 5.9.3

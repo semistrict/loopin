@@ -9,8 +9,8 @@ import {
   isSemverAtLeast,
   parseSemver,
 } from "@loopin/protocol";
+import { AGENT_VERSION } from "@loopin/browser-agent";
 import { describe, expect, it } from "vitest";
-import { classifyChromeError } from "../src/tab-actions";
 
 interface ChromeManifest {
   manifest_version: number;
@@ -58,7 +58,7 @@ describe("Chrome MV3 manifest constraints", () => {
     );
   });
 
-  it("keeps manifest version, package.json, CWS release history, and backend ratchet aligned", () => {
+  it("keeps manifest version, package.json, agent version, CWS release history, and backend ratchet aligned", () => {
     const pkg = JSON.parse(
       readFileSync(resolve(import.meta.dirname, "../package.json"), "utf8"),
     ) as { version: string };
@@ -67,29 +67,12 @@ describe("Chrome MV3 manifest constraints", () => {
 
     expect(parseSemver(manifest.version)).not.toBeNull();
     expect(manifest.version).toBe(pkg.version);
+    // The agent core reports AGENT_VERSION to the backend; the extension ships exactly that core.
+    expect(manifest.version).toBe(AGENT_VERSION);
     expect(wranglerMinVersion).toBe(DEFAULT_MIN_EXTENSION_VERSION);
     expect(isSemverAtLeast(manifest.version, wranglerMinVersion!)).toBe(true);
 
     const latestRecordedCws = CWS_RELEASE_HISTORY.at(-1)!;
     expect(compareSemver(manifest.version, latestRecordedCws.version)).toBeGreaterThanOrEqual(0);
-  });
-});
-
-describe("classifyChromeError", () => {
-  it("classifies missing activeTab permission errors", () => {
-    const err = classifyChromeError(
-      new Error("Cannot access contents of the page. Extension manifest must request permission to access the respective host."),
-    );
-    expect(err.code).toBe("ACTIVE_TAB_REQUIRED");
-  });
-
-  it("classifies restricted chrome:// URL errors", () => {
-    const err = classifyChromeError(new Error("Cannot access a chrome:// URL"));
-    expect(err.code).toBe("RESTRICTED_URL");
-  });
-
-  it("classifies missing tab errors", () => {
-    const err = classifyChromeError(new Error("No tab with id: 999."));
-    expect(err.code).toBe("TAB_NOT_FOUND");
   });
 });

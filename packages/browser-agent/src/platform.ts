@@ -1,0 +1,199 @@
+/**
+ * What a browser host provides so the shared loopin agent can run in it.
+ *
+ * The Chrome extension implements this over `chrome.*`; the native Mac browser implements it over
+ * an async message bridge from a hidden web view to Swift. Every member is expressible with: JSON
+ * key/value storage, tab queries/updates/events, `callAsyncJavaScript`-style evaluation in a
+ * tab's page world, viewport screenshots, and native toolbar rendering.
+ */
+import type { CommandError } from "@loopin/protocol";
+import type { AgentRequest, AgentResponse } from "./agent-api";
+import type { ToolbarVisualState } from "./state/activity";
+
+export type Unsubscribe = () => void;
+
+// -----------------------------------------------------------------------------
+// Capabilities
+// -----------------------------------------------------------------------------
+
+/**
+ * How long the host lets loopin script a tab the user shared.
+ *
+ * - `"activeTab"` (Chrome): access is granted by a user gesture on the tab and revoked when the tab
+ *   navigates cross-origin. The host reports revocation by omitting `TabInfo.url` on a completed
+ *   load, and by scripting failures that `classifyError` maps to `ACTIVE_TAB_REQUIRED`. The agent
+ *   then marks the tab paused, reports `tab:grant_revoked`, and answers cross-origin navigations
+ *   with an `activeTabGrantRevoked` result until the user re-shares the tab.
+ * - `"permanent"` (native browser): the host can always script its own tabs. Access is never
+ *   revoked, so a cross-origin `browser_navigate` simply returns a fresh snapshot.
+ */
+export type TabAccessModel = "activeTab" | "permanent";
+
+// -----------------------------------------------------------------------------
+// Storage
+// -----------------------------------------------------------------------------
+
+/** Persistent JSON key/value storage private to loopin (Chrome: `chrome.storage.local`). */
+export interface KeyValueStorage {
+  /** Values for the keys that exist; missing keys are absent from the result. */
+  get(keys: readonly string[]): Promise<Record<string, unknown>>;
+  set(items: Record<string, unknown>): Promise<void>;
+  remove(keys: readonly string[]): Promise<void>;
+}
+
+// -----------------------------------------------------------------------------
+// Tabs
+// -----------------------------------------------------------------------------
+
+export type TabLoadStatus = "loading" | "complete";
+
+export interface TabInfo {
+  tabId: number;
+  windowId: number;
+  /** Absent while the host withholds it, i.e. on `activeTab` hosts once access is revoked. */
+  url?: string;
+  title?: string;
+  favIconUrl?: string;
+  status: TabLoadStatus;
+  active: boolean;
+}
+
+/** The properties of a tab that changed in one update (Chrome's `TabChangeInfo` subset). */
+export interface TabChangeInfo {
+  status?: TabLoadStatus;
+  url?: string;
+  title?: string;
+  favIconUrl?: string;
+}
+
+export interface BrowserTabs {
+  /**
+   * Identifies the browser session that tab IDs belong to. Hosts reissue tab IDs from scratch in a
+   * new session (Chrome after a browser restart, the Mac app on every launch), so this must change
+   * whenever they may have; the agent forgets shared tabs recorded in an earlier session.
+   */
+  sessionId(): Promise<string>;
+  /** Rejects when the tab no longer exists. */
+  get(tabId: number): Promise<TabInfo>;
+  /** Opens `url` in a new foreground tab (used to show Bouncer's sign-in page). */
+  create(url: string): Promise<void>;
+  /** Loads `url` in the tab. Resolves once the navigation has started, not when it completes. */
+  navigate(tabId: number, url: string): Promise<void>;
+  onUpdated(listener: (tabId: number, change: TabChangeInfo, tab: TabInfo) => void): Unsubscribe;
+  onRemoved(listener: (tabId: number) => void): Unsubscribe;
+}
+
+// -----------------------------------------------------------------------------
+// Page scripting
+// -----------------------------------------------------------------------------
+
+/**
+ * Access to loopin's in-page runtime (`window.__loopin`, built as `page-runtime.js`) in a tab.
+ * The agent sequences these calls (wait for load, ensure the runtime, invoke); a host only
+ * performs each step. Every method rejects when the tab cannot be scripted, with an error the
+ * host's `classifyError` understands.
+ *
+ * Hosts whose primitive is "evaluate a function body with named JSON args in the page" can build
+ * this with `createEvaluatePageScripting`.
+ */
+export interface PageScripting {
+  /**
+   * Makes sure the tab's current document holds a runtime of exactly `version` (see
+   * `isPageRuntimeCurrent`), running the built `page-runtime.js` in its page world if not, along
+   * with anything the host itself needs in each document (Chrome: its Stop listener).
+   */
+  ensureRuntime(tabId: number, version: number): Promise<void>;
+  /**
+   * Calls `window.__loopin[method](...args)` in the page world and resolves with its JSON result,
+   * as `invokePageRuntime(method, args, whenMissing)` does when run there.
+   */
+  callRuntime(
+    tabId: number,
+    method: string,
+    args: unknown[],
+    whenMissing: "error" | "skip",
+  ): Promise<unknown>;
+}
+
+// -----------------------------------------------------------------------------
+// Toolbar indicator
+// -----------------------------------------------------------------------------
+
+/** What the toolbar button should show. `pulsePhase` alternates 0/1 while `dot.pulse` is set. */
+export interface ToolbarIndicatorState extends ToolbarVisualState {
+  pulsePhase: number;
+}
+
+export interface ToolbarIndicator {
+  /**
+   * Shows `state` for one tab, or browser-wide when `tabId` is null (tabs without their own state
+   * fall back to it). `null` restores the default, idle look. Rejects if the tab is gone.
+   */
+  render(tabId: number | null, state: ToolbarIndicatorState | null): Promise<void>;
+}
+
+// -----------------------------------------------------------------------------
+// Messaging
+// -----------------------------------------------------------------------------
+
+export interface AgentChannel {
+  /** Routes every request from the popup UI to `handler` and delivers its response back. */
+  onRequest(handler: (request: AgentRequest) => Promise<AgentResponse>): Unsubscribe;
+  /**
+   * Fires when the user pressed Stop in the page overlay of `tabId`. The overlay dispatches
+   * `STOP_EVENT_NAME` on the page's `window`; the host listens for it from a world page scripts
+   * cannot reach (Chrome: an isolated-world listener its `ensureRuntime` installs; the Mac app: a
+   * document-start script in its own content world) and reports the tab here.
+   */
+  onStopRequested(listener: (tabId: number) => void): Unsubscribe;
+}
+
+// -----------------------------------------------------------------------------
+// Distribution
+// -----------------------------------------------------------------------------
+
+/**
+ * How users get and update this host, for "update required" prompts when the backend's minimum
+ * version ratchet refuses the agent (which reports `AGENT_VERSION` on every host).
+ */
+export interface HostDistribution {
+  /** How loopin's messages name this host, e.g. "Chrome extension", "Mac app". */
+  readonly productName: string;
+  /** The same, in one word for "Please update the …", e.g. "extension", "app". */
+  readonly shortProductName: string;
+  /** Where the user gets a newer build, or null when there is no link to offer. */
+  readonly updateUrl: string | null;
+  /**
+   * Whether the backend's own upgrade prompt (its message and link, written for the Chrome Web
+   * Store extension) fits this host; otherwise the agent words one from the fields above.
+   */
+  readonly usesBackendUpgradePrompt: boolean;
+}
+
+// -----------------------------------------------------------------------------
+// The platform
+// -----------------------------------------------------------------------------
+
+export type ScreenshotFormat = "png" | "jpeg";
+
+export interface BrowserPlatform {
+  /** Shown to the user and sent to the relay and CLIs, e.g. "Chrome", "Brave", "Loopin". */
+  readonly browserName: string;
+  readonly distribution: HostDistribution;
+  readonly tabAccess: TabAccessModel;
+  readonly storage: KeyValueStorage;
+  readonly tabs: BrowserTabs;
+  readonly scripting: PageScripting;
+  readonly toolbar: ToolbarIndicator;
+  readonly channel: AgentChannel;
+  /**
+   * Captures the visible viewport of `tabId` as base64 (no `data:` prefix), whether or not it is
+   * the selected tab of its window (a host that can only capture what a window shows selects the
+   * tab first). The agent hides its overlay first. `quality` (0–100) applies to JPEG only.
+   */
+  captureScreenshot(tabId: number, format: ScreenshotFormat, quality?: number): Promise<string>;
+  /** Maps an error thrown by this platform's tab, scripting or capture calls to a command error. */
+  classifyError(err: unknown): CommandError;
+  /** Whether `err` came from a document being replaced mid-call, so a retry after load may work. */
+  isTransientNavigationError(err: unknown): boolean;
+}

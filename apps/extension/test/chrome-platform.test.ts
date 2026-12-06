@@ -1,0 +1,131 @@
+import { EXTENSION_STORE_URL } from "@loopin/protocol";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createChromePlatform } from "../src/chrome-platform";
+
+type MessageListener = (message: unknown, sender: { tab?: { id?: number } }, sendResponse: (r: unknown) => void) => unknown;
+
+function stubChrome() {
+  const messageListeners = new Set<MessageListener>();
+  const chromeStub = {
+    runtime: {
+      onMessage: {
+        addListener: (l: MessageListener) => messageListeners.add(l),
+        removeListener: (l: MessageListener) => messageListeners.delete(l),
+      },
+      getManifest: () => ({ action: { default_title: "loopin — Control Active Tab" } }),
+    },
+    action: {
+      setBadgeText: vi.fn(async () => undefined),
+      setBadgeBackgroundColor: vi.fn(async () => undefined),
+      setBadgeTextColor: vi.fn(async () => undefined),
+      setTitle: vi.fn(async () => undefined),
+      setIcon: vi.fn(async () => undefined),
+    },
+    storage: {
+      session: {
+        data: {} as Record<string, unknown>,
+        get: vi.fn(async (key: string) => (key in chromeStub.storage.session.data ? { [key]: chromeStub.storage.session.data[key] } : {})),
+        set: vi.fn(async (items: Record<string, unknown>) => Object.assign(chromeStub.storage.session.data, items)),
+      },
+    },
+    tabs: {
+      get: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 9, active: true, status: "complete" })),
+      update: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 9, active: true, status: "complete" })),
+      captureVisibleTab: vi.fn(async () => "data:image/png;base64,iVBOR"),
+    },
+  };
+  vi.stubGlobal("chrome", chromeStub);
+  /** Delivers a runtime message the way Chrome does: to every listener, collecting responses. */
+  const deliver = (message: unknown, sender: { tab?: { id?: number } } = {}) => {
+    const responses: unknown[] = [];
+    const keptOpen = [...messageListeners].map((l) => l(message, sender, (r) => responses.push(r)));
+    return { responses, keptOpen };
+  };
+  return { chromeStub, deliver, messageListeners };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("Chrome platform", () => {
+  it("is distributed on the Chrome Web Store, whose listing the backend's update prompt links to", () => {
+    stubChrome();
+    expect(createChromePlatform().distribution).toEqual({
+      productName: "Chrome extension",
+      shortProductName: "extension",
+      updateUrl: EXTENSION_STORE_URL,
+      usesBackendUpgradePrompt: true,
+    });
+  });
+
+  it("routes the page stop bridge's message to the stop signal, with the sending tab", () => {
+    const { deliver } = stubChrome();
+    const platform = createChromePlatform();
+    const stopped: number[] = [];
+    const handler = vi.fn();
+    platform.channel.onRequest(handler);
+    platform.channel.onStopRequested((tabId) => stopped.push(tabId));
+
+    const { responses } = deliver({ type: "tab_detach_self" }, { tab: { id: 5 } });
+
+    expect(stopped).toEqual([5]);
+    expect(handler).not.toHaveBeenCalled();
+    expect(responses).toEqual([{ ok: true }]);
+  });
+
+  it("routes popup requests to the agent and keeps the channel open for its async answer", async () => {
+    const { deliver, messageListeners } = stubChrome();
+    const platform = createChromePlatform();
+    const answer = { ok: false as const, error: "nope" };
+    const unsubscribe = platform.channel.onRequest(async () => answer);
+    const stopped = vi.fn();
+    platform.channel.onStopRequested(stopped);
+
+    const { responses, keptOpen } = deliver({ type: "get_state" });
+    expect(keptOpen).toContain(true);
+    await vi.waitFor(() => expect(responses).toEqual([answer]));
+    expect(stopped).not.toHaveBeenCalled();
+
+    unsubscribe();
+    expect(messageListeners.size).toBe(1);
+  });
+
+  it("renders toolbar states with chrome.action and restores the manifest title on reset", async () => {
+    const { chromeStub } = stubChrome();
+    const { toolbar } = createChromePlatform();
+
+    await toolbar.render(3, {
+      mode: "idle",
+      badgeText: "ON",
+      badgeColor: "#16a34a",
+      title: "loopin — Tab shared with agent (idle)",
+      dot: null,
+      pulsePhase: 0,
+    });
+    expect(chromeStub.action.setBadgeText).toHaveBeenLastCalledWith({ tabId: 3, text: "ON" });
+    expect(chromeStub.action.setBadgeBackgroundColor).toHaveBeenLastCalledWith({ tabId: 3, color: "#16a34a" });
+    expect(chromeStub.action.setBadgeTextColor).toHaveBeenLastCalledWith({ tabId: 3, color: "#ffffff" });
+
+    await toolbar.render(null, null);
+    expect(chromeStub.action.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+    expect(chromeStub.action.setTitle).toHaveBeenLastCalledWith({ title: "loopin — Control Active Tab" });
+  });
+
+  it("selects the tab, captures its window and strips the data URL prefix", async () => {
+    const { chromeStub } = stubChrome();
+    const platform = createChromePlatform();
+    expect(await platform.captureScreenshot(4, "jpeg", 50)).toBe("iVBOR");
+    expect(chromeStub.tabs.update).toHaveBeenCalledWith(4, { active: true });
+    expect(chromeStub.tabs.captureVisibleTab).toHaveBeenCalledWith(9, { format: "jpeg", quality: 50 });
+  });
+
+  it("keeps one tab session per browser session, in chrome.storage.session", async () => {
+    const { chromeStub } = stubChrome();
+    const first = await createChromePlatform().tabs.sessionId();
+    expect(await createChromePlatform().tabs.sessionId()).toBe(first);
+    // A browser restart clears chrome.storage.session, and with it every tab ID.
+    chromeStub.storage.session.data = {};
+    expect(await createChromePlatform().tabs.sessionId()).not.toBe(first);
+  });
+});

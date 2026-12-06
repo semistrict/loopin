@@ -14,9 +14,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@bouncer/client": "^0.8.0",
-    "@loopin/protocol": "workspace:*",
-    "acorn": "^8.19.0"
+    "@loopin/browser-agent": "workspace:*",
+    "@loopin/protocol": "workspace:*"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.312",

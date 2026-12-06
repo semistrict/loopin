@@ -1,0 +1,166 @@
+/** The popup's requests to the agent, each answered with a fresh state snapshot. */
+import { formatKeyFingerprint, formatPairingToken, generatePairingSecret } from "@loopin/protocol";
+import type { ActivePairingSnapshot, AgentRequest, AgentResponse, AgentStateSnapshot } from "../agent-api";
+import { isDeviceSession } from "../state/store";
+import type { PageRuntimeClient } from "../tabs/page-runtime-client";
+import type { Connection } from "./connection";
+import type { AgentContext } from "./context";
+import type { DeviceLogin } from "./device-login";
+import type { ActivityIndicators } from "./indicators";
+import type { SessionManager } from "./session";
+import type { SharedTabs } from "./shared-tabs";
+
+const PAIRING_TTL_MS = 5 * 60_000;
+
+export interface RequestHandler {
+  handle(request: AgentRequest): Promise<AgentResponse>;
+  snapshot(): Promise<AgentStateSnapshot>;
+}
+
+export function createRequestHandler(
+  ctx: AgentContext,
+  deps: {
+    connection: Connection;
+    session: SessionManager;
+    deviceLogin: DeviceLogin;
+    indicators: ActivityIndicators;
+    sharedTabs: SharedTabs;
+    runtime: PageRuntimeClient;
+  },
+): RequestHandler {
+  const { store, config, platform } = ctx;
+  const { connection, session, deviceLogin, indicators, sharedTabs, runtime } = deps;
+
+  const snapshot = async (): Promise<AgentStateSnapshot> => {
+    const state = await store.read();
+    const { pendingPairing, ...rest } = state;
+
+    let browserFingerprint: string | null = null;
+    let activePairing: ActivePairingSnapshot | null = null;
+
+    if (state.session) {
+      const identity = await store.getOrCreateBrowserIdentity();
+      browserFingerprint = isDeviceSession(state.session)
+        ? state.session.fingerprint
+        : await formatKeyFingerprint(identity.keyId);
+      if (pendingPairing && state.browserPrefix) {
+        const token = formatPairingToken({
+          browserPrefix: state.browserPrefix,
+          browserKeyId: identity.keyId,
+          pairingSecret: pendingPairing.pairingSecret,
+        });
+        activePairing = { token, command: `loopin pair ${token}`, expiresAt: pendingPairing.expiresAt };
+      }
+    }
+
+    return {
+      backendUrl: config.backendUrl,
+      bouncerIssuer: config.bouncerIssuer,
+      mcpUrl: `${config.backendUrl}/mcp`,
+      browserName: platform.browserName,
+      tabAccess: platform.tabAccess,
+      ...rest,
+      wsStatus: connection.status,
+      lastError: ctx.lastError,
+      upgradeRequired: connection.upgradeRequired,
+      deviceCertified: isDeviceSession(state.session),
+      browserFingerprint,
+      activePairing,
+    };
+  };
+
+  const signOut = async (): Promise<void> => {
+    deviceLogin.stop();
+    indicators.forgetAll();
+    const state = await store.read();
+    if (state.session) await session.revoke(state.session);
+    for (const tab of state.attachedTabs) {
+      void runtime.destroyOverlay(tab.tabId);
+      await indicators.resetTab(tab.tabId);
+    }
+    connection.disconnect();
+    await store.saveSession(null);
+    await store.saveBrowserPrefix(null);
+    await store.savePendingDeviceLogin(null);
+    await store.savePendingPairing(null);
+    await store.saveKnownCertifiedDevices([]);
+    await store.saveAttachedTabs([]);
+    ctx.lastError = null;
+    await indicators.refresh();
+  };
+
+  const setE2eeOnly = async (enabled: boolean): Promise<void> => {
+    const { session: current } = await store.read();
+    await store.saveE2eeOnly(enabled);
+    if (!current) return;
+    await connection.ensureConnected();
+    await sharedTabs.announceAll();
+  };
+
+  const requireSession = async (message: string): Promise<void> => {
+    if (!(await store.read()).session) throw new Error(message);
+  };
+
+  /** Performs the request's side effects; the caller answers with a snapshot. */
+  const perform = async (request: AgentRequest): Promise<void> => {
+    switch (request.type) {
+      case "get_state": {
+        await deviceLogin.resumeIfPending();
+        const { session: current } = await store.read();
+        if (current && connection.status === "disconnected") void connection.ensureConnected();
+        return;
+      }
+      case "auth_start_device":
+        return deviceLogin.start();
+      case "auth_cancel_device":
+        return deviceLogin.cancel();
+      case "auth_logout":
+        return signOut();
+      case "tab_attach":
+        await requireSession("Sign in first to share a tab.");
+        return sharedTabs.attach(request.tab);
+      case "tab_detach":
+        return sharedTabs.detach(request.tabId, { clearOverlay: true });
+      case "tab_detach_all":
+        return sharedTabs.detachAll();
+      case "set_e2ee_only":
+        return setE2eeOnly(request.enabled);
+      case "pair_start": {
+        await requireSession("Sign in first to pair a CLI.");
+        await store.getOrCreateBrowserIdentity();
+        await connection.ensureConnected();
+        const now = Date.now();
+        return store.savePendingPairing({
+          pairingSecret: generatePairingSecret(),
+          createdAt: now,
+          expiresAt: now + PAIRING_TTL_MS,
+          failedAttempts: 0,
+        });
+      }
+      case "pair_cancel":
+        return store.savePendingPairing(null);
+      case "pair_revoke": {
+        const { pairedClients } = await store.read();
+        return store.savePairedClients(pairedClients.filter((c) => c.keyId !== request.keyId));
+      }
+      case "pair_revoke_all":
+        return store.savePairedClients([]);
+      case "dismiss_device_notices": {
+        const { knownCertifiedDevices } = await store.read();
+        return store.saveKnownCertifiedDevices(knownCertifiedDevices.map((d) => ({ ...d, unseen: false })));
+      }
+    }
+  };
+
+  return {
+    snapshot,
+    async handle(request) {
+      try {
+        await perform(request);
+        return { ok: true, data: await snapshot() };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  };
+}

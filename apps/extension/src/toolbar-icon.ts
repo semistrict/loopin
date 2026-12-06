@@ -1,4 +1,4 @@
-import type { IconDotSpec } from "./activity";
+import type { IconDotSpec } from "@loopin/browser-agent";
 
 export const DEFAULT_ICON_PATHS = {
   16: "icons/icon-16.png",

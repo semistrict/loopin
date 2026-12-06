@@ -1,0 +1,250 @@
+/**
+ * An in-memory `BrowserPlatform`: tabs with origins and load events, a scripted page runtime, and
+ * either access model. `activeTab` mode mimics Chrome: a cross-origin navigation revokes access,
+ * after which tab URLs are withheld and scripting throws.
+ */
+import type { CommandError } from "@loopin/protocol";
+import type { AgentRequest, AgentResponse } from "../src/agent-api";
+import type {
+  BrowserPlatform,
+  HostDistribution,
+  ScreenshotFormat,
+  TabAccessModel,
+  TabChangeInfo,
+  TabInfo,
+  ToolbarIndicatorState,
+} from "../src/platform";
+
+const NO_ACCESS_MESSAGE = "Cannot access contents of the page.";
+
+export interface FakeTab {
+  tabId: number;
+  windowId: number;
+  url: string;
+  title: string;
+  status: "loading" | "complete";
+  /** Whether loopin may script the tab (always true under `permanent` access). */
+  granted: boolean;
+  runtimeVersion: number | null;
+}
+
+export type RuntimeBehavior = (tab: FakeTab, args: unknown[]) => unknown;
+
+type UpdatedListener = (tabId: number, change: TabChangeInfo, tab: TabInfo) => void;
+
+/** A host published where the backend's own update prompt applies (like the Chrome extension). */
+export const STORE_DISTRIBUTION: HostDistribution = {
+  productName: "Fake extension",
+  shortProductName: "extension",
+  updateUrl: "https://store.example.com/loopin",
+  usesBackendUpgradePrompt: true,
+};
+
+export class FakeBrowser {
+  readonly storageData = new Map<string, unknown>();
+  readonly tabsById = new Map<number, FakeTab>();
+  readonly runtimeCalls: Array<{ tabId: number; method: string; args: unknown[] }> = [];
+  readonly injections: number[] = [];
+  readonly toolbarRenders: Array<{ tabId: number | null; state: ToolbarIndicatorState | null }> = [];
+  readonly createdTabs: string[] = [];
+  /** What `tabs.sessionId()` answers; change it to simulate a browser restart. */
+  sessionId = "session-1";
+  readonly screenshots: Array<{ tabId: number; format: ScreenshotFormat; quality?: number }> = [];
+  /** Per-method page runtime overrides; unlisted methods answer `{ ok: true }`. */
+  readonly runtime: Record<string, RuntimeBehavior> = {
+    snapshot: (tab) => ({
+      ok: true,
+      result: { type: "snapshot", url: tab.url, title: tab.title, yaml: '- button "Go" [ref=e1]' },
+    }),
+  };
+
+  private readonly updatedListeners = new Set<UpdatedListener>();
+  private readonly removedListeners = new Set<(tabId: number) => void>();
+  private requestHandler: ((request: AgentRequest) => Promise<AgentResponse>) | null = null;
+  private readonly stopListeners = new Set<(tabId: number) => void>();
+
+  readonly tabAccess: TabAccessModel;
+  readonly runtimeVersion: number;
+  readonly platform: BrowserPlatform;
+
+  readonly distribution: HostDistribution;
+
+  constructor(tabAccess: TabAccessModel, runtimeVersion: number, distribution = STORE_DISTRIBUTION) {
+    this.tabAccess = tabAccess;
+    this.runtimeVersion = runtimeVersion;
+    this.distribution = distribution;
+    this.platform = this.createPlatform();
+  }
+
+  openTab(tabId: number, url: string, title = "Page"): FakeTab {
+    const tab: FakeTab = {
+      tabId,
+      windowId: 1,
+      url,
+      title,
+      status: "complete",
+      granted: true,
+      runtimeVersion: null,
+    };
+    this.tabsById.set(tabId, tab);
+    return tab;
+  }
+
+  /** Starts loading `url`; completes after the current macrotask, as a real navigation would. */
+  navigateTab(tabId: number, url: string, title = "Navigated page"): void {
+    const tab = this.requireTab(tabId);
+    const crossOrigin = new URL(url).origin !== new URL(tab.url).origin;
+    tab.url = url;
+    tab.status = "loading";
+    tab.runtimeVersion = null;
+    this.emitUpdated(tab, { status: "loading" });
+    setTimeout(() => {
+      if (crossOrigin && this.tabAccess === "activeTab") tab.granted = false;
+      tab.title = title;
+      tab.status = "complete";
+      this.emitUpdated(tab, { status: "complete" });
+    }, 5);
+  }
+
+  closeTab(tabId: number): void {
+    this.tabsById.delete(tabId);
+    for (const listener of this.removedListeners) listener(tabId);
+  }
+
+  pressStop(tabId: number): void {
+    for (const listener of this.stopListeners) listener(tabId);
+  }
+
+  request(request: AgentRequest): Promise<AgentResponse> {
+    if (!this.requestHandler) throw new Error("No agent is listening");
+    return this.requestHandler(request);
+  }
+
+  callsTo(method: string): Array<{ tabId: number; args: unknown[] }> {
+    return this.runtimeCalls.filter((c) => c.method === method);
+  }
+
+  lastRender(tabId: number | null): ToolbarIndicatorState | null | undefined {
+    return this.toolbarRenders.filter((r) => r.tabId === tabId).at(-1)?.state;
+  }
+
+  private requireTab(tabId: number): FakeTab {
+    const tab = this.tabsById.get(tabId);
+    if (!tab) throw new Error(`No tab with id: ${tabId}.`);
+    return tab;
+  }
+
+  private scriptableTab(tabId: number): FakeTab {
+    const tab = this.requireTab(tabId);
+    if (!tab.granted) throw new Error(NO_ACCESS_MESSAGE);
+    return tab;
+  }
+
+  private info(tab: FakeTab): TabInfo {
+    const visible = tab.granted;
+    return {
+      tabId: tab.tabId,
+      windowId: tab.windowId,
+      url: visible ? tab.url : undefined,
+      title: visible ? tab.title : undefined,
+      status: tab.status,
+      active: true,
+    };
+  }
+
+  private emitUpdated(tab: FakeTab, change: TabChangeInfo): void {
+    for (const listener of this.updatedListeners) listener(tab.tabId, change, this.info(tab));
+  }
+
+  /** Emits an arbitrary update, e.g. a completed load the host reports without a URL. */
+  emitRawUpdate(tabId: number, change: TabChangeInfo, tab: TabInfo): void {
+    for (const listener of this.updatedListeners) listener(tabId, change, tab);
+  }
+
+  private createPlatform(): BrowserPlatform {
+    return {
+      browserName: "FakeBrowser",
+      distribution: this.distribution,
+      tabAccess: this.tabAccess,
+      storage: {
+        get: async (keys) => {
+          const out: Record<string, unknown> = {};
+          for (const key of keys) {
+            if (this.storageData.has(key)) out[key] = structuredClone(this.storageData.get(key));
+          }
+          return out;
+        },
+        set: async (items) => {
+          for (const [key, value] of Object.entries(items)) this.storageData.set(key, structuredClone(value));
+        },
+        remove: async (keys) => {
+          for (const key of keys) this.storageData.delete(key);
+        },
+      },
+      tabs: {
+        sessionId: async () => this.sessionId,
+        get: async (tabId) => this.info(this.requireTab(tabId)),
+        create: async (url) => {
+          this.createdTabs.push(url);
+        },
+        navigate: async (tabId, url) => this.navigateTab(tabId, url),
+        onUpdated: (listener) => {
+          this.updatedListeners.add(listener);
+          return () => this.updatedListeners.delete(listener);
+        },
+        onRemoved: (listener) => {
+          this.removedListeners.add(listener);
+          return () => this.removedListeners.delete(listener);
+        },
+      },
+      scripting: {
+        ensureRuntime: async (tabId, version) => {
+          const tab = this.scriptableTab(tabId);
+          if (tab.runtimeVersion === version) return;
+          tab.runtimeVersion = this.runtimeVersion;
+          this.injections.push(tabId);
+        },
+        callRuntime: async (tabId, method, args, whenMissing) => {
+          const tab = this.scriptableTab(tabId);
+          if (tab.runtimeVersion === null) {
+            return whenMissing === "skip"
+              ? undefined
+              : { ok: false, error: { code: "EXECUTION_FAILED", message: "runtime missing" } };
+          }
+          this.runtimeCalls.push({ tabId, method, args });
+          return this.runtime[method]?.(tab, args) ?? { ok: true };
+        },
+      },
+      toolbar: {
+        render: async (tabId, state) => {
+          if (tabId !== null) this.requireTab(tabId);
+          this.toolbarRenders.push({ tabId, state });
+        },
+      },
+      channel: {
+        onRequest: (handler) => {
+          this.requestHandler = handler;
+          return () => {
+            this.requestHandler = null;
+          };
+        },
+        onStopRequested: (listener) => {
+          this.stopListeners.add(listener);
+          return () => this.stopListeners.delete(listener);
+        },
+      },
+      captureScreenshot: async (tabId, format, quality) => {
+        this.scriptableTab(tabId);
+        this.screenshots.push({ tabId, format, quality });
+        return "AQID";
+      },
+      classifyError: (err): CommandError => {
+        const message = err instanceof Error ? err.message : String(err);
+        if (message === NO_ACCESS_MESSAGE) return { code: "ACTIVE_TAB_REQUIRED", message };
+        if (message.startsWith("No tab with id")) return { code: "TAB_NOT_FOUND", message };
+        return { code: "EXECUTION_FAILED", message };
+      },
+      isTransientNavigationError: () => false,
+    };
+  }
+}
