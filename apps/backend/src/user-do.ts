@@ -10,6 +10,9 @@ import {
   type CommandError,
   type CommandRecord,
   type ExecuteCommandRequest,
+  type RelayPeerInfo,
+  type RelaySendRequest,
+  type RelaySendResponse,
   type ServerToExtensionMessage,
   type TabCommand,
   type TabCommandResult,
@@ -27,6 +30,12 @@ interface PendingWaiter {
   connectionId: string;
   timer: ReturnType<typeof setTimeout>;
   resolve: (record: CommandRecord) => void;
+}
+
+interface PendingRelayWaiter {
+  connectionId: string;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (response: RelaySendResponse) => void;
 }
 
 interface AttachedTabRow {
@@ -70,6 +79,7 @@ function makeTabKey(connectionId: string, tabId: number): string {
 
 export class UserDO extends DurableObject<Env> {
   private readonly pendingWaiters = new Map<string, PendingWaiter>();
+  private readonly pendingRelayWaiters = new Map<string, PendingRelayWaiter>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -271,6 +281,108 @@ export class UserDO extends DurableObject<Env> {
   async listTabs(): Promise<AttachedTab[]> {
     this.pruneStaleTabs();
     return this.readAttachedTabs();
+  }
+
+  // ---------------------------------------------------------------------------
+  // End-to-End Encrypted Dumb Relay (Zero Inspection / Zero SQLite Persistence)
+  // ---------------------------------------------------------------------------
+
+  async listRelayPeers(): Promise<RelayPeerInfo[]> {
+    const newestByPrefix = new Map<string, { connectionId: string; connectedAt: number }>();
+    for (const ws of this.ctx.getWebSockets("extension")) {
+      const att = ws.deserializeAttachment() as SocketAttachment | null;
+      if (!att?.browserPrefix || !att.connectionId) continue;
+      const existing = newestByPrefix.get(att.browserPrefix);
+      if (!existing || att.connectedAt >= existing.connectedAt) {
+        newestByPrefix.set(att.browserPrefix, {
+          connectionId: att.connectionId,
+          connectedAt: att.connectedAt,
+        });
+      }
+    }
+    return Array.from(newestByPrefix.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([browserPrefix, info]) => ({
+        browserPrefix,
+        connectionId: info.connectionId,
+      }));
+  }
+
+  async relayEnvelope(request: RelaySendRequest): Promise<RelaySendResponse> {
+    if (request.envelope.kind !== "rpc:request" && request.envelope.kind !== "pair:hello") {
+      return {
+        ok: false,
+        error: {
+          code: "INVALID_ENVELOPE",
+          message: `Relay only forwards request envelopes, got ${request.envelope.kind}`,
+        },
+      };
+    }
+
+    const target = this.findSocketByBrowserPrefix(request.browserPrefix);
+    if (!target) {
+      return {
+        ok: false,
+        error: {
+          code: "PEER_OFFLINE",
+          message: `Browser ${request.browserPrefix} is not connected to loopin.`,
+        },
+      };
+    }
+
+    const { envelopeId } = request.envelope;
+    if (this.pendingRelayWaiters.has(envelopeId)) {
+      return {
+        ok: false,
+        error: {
+          code: "INVALID_ENVELOPE",
+          message: "Duplicate in-flight envelopeId",
+        },
+      };
+    }
+
+    const timeoutMs = request.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+
+    return new Promise<RelaySendResponse>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingRelayWaiters.delete(envelopeId);
+        resolve({
+          ok: false,
+          error: {
+            code: "RELAY_TIMEOUT",
+            message: `Encrypted relay request timed out after ${timeoutMs}ms`,
+          },
+        });
+      }, timeoutMs);
+
+      this.pendingRelayWaiters.set(envelopeId, {
+        connectionId: target.attachment.connectionId,
+        timer,
+        resolve,
+      });
+
+      const wireMsg: ServerToExtensionMessage = {
+        type: "relay:request",
+        envelope: request.envelope,
+      };
+
+      try {
+        target.ws.send(JSON.stringify(wireMsg));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingRelayWaiters.delete(envelopeId);
+        resolve({
+          ok: false,
+          error: {
+            code: "PEER_DISCONNECTED",
+            message:
+              err instanceof Error
+                ? `Failed to forward encrypted envelope: ${err.message}`
+                : "Failed to forward encrypted envelope",
+          },
+        });
+      }
+    });
   }
 
   async executeCommand(request: ExecuteCommandRequest): Promise<CommandRecord> {
@@ -513,6 +625,39 @@ export class UserDO extends DurableObject<Env> {
         this.completePendingCommand(msg.commandId, null, msg.error);
         return;
       }
+
+      case "tabs:clear_plaintext": {
+        this.ctx.storage.sql.exec(
+          `DELETE FROM attached_tabs WHERE connection_id = ?`,
+          attachment.connectionId,
+        );
+        const currentKey = this.getCurrentTabKey();
+        if (currentKey?.startsWith(`${attachment.connectionId}:`)) {
+          this.clearCurrentTabKey();
+        }
+        return;
+      }
+
+      case "relay:response": {
+        const waiter = this.pendingRelayWaiters.get(msg.envelope.envelopeId);
+        if (!waiter || waiter.connectionId !== attachment.connectionId) return;
+        clearTimeout(waiter.timer);
+        this.pendingRelayWaiters.delete(msg.envelope.envelopeId);
+        waiter.resolve({ ok: true, envelope: msg.envelope });
+        return;
+      }
+
+      case "relay:error": {
+        const waiter = this.pendingRelayWaiters.get(msg.envelopeId);
+        if (!waiter || waiter.connectionId !== attachment.connectionId) return;
+        clearTimeout(waiter.timer);
+        this.pendingRelayWaiters.delete(msg.envelopeId);
+        waiter.resolve({
+          ok: false,
+          error: { code: msg.code, message: msg.message },
+        });
+        return;
+      }
     }
   }
 
@@ -644,6 +789,19 @@ export class UserDO extends DurableObject<Env> {
       if (row) {
         waiter.resolve(this.rowToCommandRecord(row));
       }
+    }
+
+    for (const [envelopeId, waiter] of this.pendingRelayWaiters.entries()) {
+      if (waiter.connectionId !== attachment.connectionId) continue;
+      clearTimeout(waiter.timer);
+      this.pendingRelayWaiters.delete(envelopeId);
+      waiter.resolve({
+        ok: false,
+        error: {
+          code: "PEER_DISCONNECTED",
+          message: "Browser extension disconnected before returning an encrypted response",
+        },
+      });
     }
   }
 
@@ -852,6 +1010,20 @@ export class UserDO extends DurableObject<Env> {
   private findSocketByConnectionId(connectionId: string): WebSocket | null {
     const sockets = this.ctx.getWebSockets(`conn:${connectionId}`);
     return sockets[0] ?? null;
+  }
+
+  private findSocketByBrowserPrefix(
+    browserPrefix: string,
+  ): { ws: WebSocket; attachment: SocketAttachment } | null {
+    let newest: { ws: WebSocket; attachment: SocketAttachment } | null = null;
+    for (const ws of this.ctx.getWebSockets("extension")) {
+      const att = ws.deserializeAttachment() as SocketAttachment | null;
+      if (!att || att.browserPrefix !== browserPrefix) continue;
+      if (!newest || att.connectedAt >= newest.attachment.connectedAt) {
+        newest = { ws, attachment: att };
+      }
+    }
+    return newest;
   }
 
   private sendToSocket(ws: WebSocket, payload: unknown): void {

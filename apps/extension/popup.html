@@ -69,6 +69,40 @@
           <ul id="others-list" class="group list"></ul>
         </div>
 
+        <div id="e2ee-section" class="e2ee-section">
+          <div class="section-label">
+            <span>End-to-end encryption</span>
+            <span class="suite-tag">PQ · ML-KEM-1024</span>
+          </div>
+          <div class="group">
+            <div class="row">
+              <div class="row-text">
+                <div class="row-title">Encrypted CLI only</div>
+                <div id="e2ee-sub" class="row-sub">Hosted MCP + encrypted CLI</div>
+              </div>
+              <button id="e2ee-switch" class="switch small" type="button" role="switch" aria-checked="false" aria-label="Encrypted CLI only"></button>
+            </div>
+            <div class="row row-sep">
+              <div class="row-text">
+                <div class="row-title">CLI pairing</div>
+                <div id="pair-sub" class="row-sub">No paired CLIs</div>
+              </div>
+              <button id="pair-btn" class="btn btn-sm btn-secondary" type="button">Pair CLI</button>
+            </div>
+            <div id="pair-panel" class="pair-panel hidden">
+              <div class="pair-cmd-row">
+                <code id="pair-cmd" class="share-url"></code>
+                <button id="pair-copy-btn" class="btn btn-primary btn-sm" type="button">Copy</button>
+              </div>
+              <div class="pair-foot">
+                <span class="pair-hint">Run in terminal · single-use (5 min)</span>
+                <button id="pair-cancel-btn" class="label-action muted" type="button">Cancel</button>
+              </div>
+            </div>
+            <ul id="paired-list" class="list paired-list hidden"></ul>
+          </div>
+        </div>
+
         <footer class="foot">
           <span id="browser-label"></span>
           <button id="logout-btn" class="label-action muted" type="button">Sign out</button>

@@ -1,18 +1,39 @@
-import { ServerToExtensionMessageSchema, type ExtensionToServerMessage } from "@loopin/protocol";
+import {
+  EncryptedRpcRequestSchema,
+  ServerToExtensionMessageSchema,
+  formatKeyFingerprint,
+  formatPairingToken,
+  formatTabShareId,
+  generatePairingSecret,
+  openPairHelloEnvelope,
+  openRpcRequestEnvelope,
+  sealPairAckEnvelope,
+  sealRpcResponseEnvelope,
+  type CommandError,
+  type EncryptedEnvelope,
+  type EncryptedRpcResponse,
+  type ExtensionToServerMessage,
+  type RelayErrorCode,
+} from "@loopin/protocol";
 import { BouncerError, BouncerTokenClient, type TokenSession } from "@bouncer/client/token";
 import {
   BACKEND_URL,
   detectBrowserName,
   getOrCreateBrowserId,
+  getOrCreateBrowserIdentity,
   readStorageState,
   saveAttachedTabs,
   saveBrowserPrefix,
+  saveE2eeOnly,
+  savePairedClients,
   savePendingDeviceLogin,
+  savePendingPairing,
   saveSession,
   type ExtensionStorageState,
   type LocalAttachedTab,
-  type TabDescriptor,
+  type PairedCliClient,
   type PendingDeviceLogin,
+  type TabDescriptor,
 } from "./storage";
 import { executeTabCommand } from "./tab-actions";
 
@@ -25,14 +46,28 @@ export type PopupToBackgroundRequest =
   | { type: "auth_logout" }
   | { type: "tab_attach"; tab: TabDescriptor }
   | { type: "tab_detach"; tabId: number }
-  | { type: "tab_detach_all" };
+  | { type: "tab_detach_all" }
+  | { type: "set_e2ee_only"; enabled: boolean }
+  | { type: "pair_start" }
+  | { type: "pair_cancel" }
+  | { type: "pair_revoke"; keyId: string }
+  | { type: "pair_revoke_all" };
 
-export interface BackgroundStateSnapshot extends ExtensionStorageState {
+export interface ActivePairingSnapshot {
+  token: string;
+  command: string;
+  expiresAt: number;
+}
+
+export interface BackgroundStateSnapshot
+  extends Omit<ExtensionStorageState, "pendingPairing"> {
   backendUrl: string;
   mcpUrl: string;
   browserName: string;
   wsStatus: WsConnectionStatus;
   lastError: string | null;
+  browserFingerprint: string | null;
+  activePairing: ActivePairingSnapshot | null;
 }
 
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -40,6 +75,9 @@ const RECONNECT_BASE_MS = 1_500;
 const RECONNECT_MAX_MS = 30_000;
 /** Refresh this long before the session's `refreshAt`, after which the backend stops trusting it. */
 const SESSION_REFRESH_MARGIN_MS = 60_000;
+const PAIRING_TTL_MS = 5 * 60_000;
+const MAX_PAIRING_FAILURES = 5;
+const MAX_SEEN_ENVELOPES = 500;
 
 const BROWSER_NAME = detectBrowserName();
 
@@ -63,6 +101,27 @@ let reconnectAttempt = 0;
 let devicePollTimer: ReturnType<typeof setTimeout> | null = null;
 let devicePollingActive = false;
 
+/** Bounded FIFO set of recently processed encrypted envelope IDs to prevent replays. */
+const seenEnvelopeIds = new Set<string>();
+
+function recordSeenEnvelopeId(envelopeId: string): void {
+  seenEnvelopeIds.add(envelopeId);
+  if (seenEnvelopeIds.size > MAX_SEEN_ENVELOPES) {
+    const oldest = seenEnvelopeIds.values().next().value;
+    if (oldest !== undefined) seenEnvelopeIds.delete(oldest);
+  }
+}
+
+function shouldKeepConnected(state: ExtensionStorageState): boolean {
+  return Boolean(
+    state.session &&
+      (state.attachedTabs.length > 0 ||
+        state.pairedClients.length > 0 ||
+        state.pendingPairing !== null ||
+        state.e2eeOnly),
+  );
+}
+
 function toWsUrl(token: string, browserId: string): string {
   const url = new URL(`${BACKEND_URL}/ws`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -75,6 +134,10 @@ function sendWsMessage(message: ExtensionToServerMessage): boolean {
   if (!ws || ws.readyState !== WebSocket.OPEN) return false;
   ws.send(JSON.stringify(message));
   return true;
+}
+
+function sendRelayError(envelopeId: string, code: RelayErrorCode, message: string): void {
+  sendWsMessage({ type: "relay:error", envelopeId, code, message });
 }
 
 function clearTimers(): void {
@@ -241,8 +304,13 @@ async function ensureWebSocketConnected(): Promise<void> {
 
     void (async () => {
       const current = await readStorageState();
-      for (const tab of current.attachedTabs) {
-        sendWsMessage(tabAttachedMessage(tab));
+      if (current.e2eeOnly) {
+        // Strict E2EE-only mode: never send plaintext tab metadata to Cloudflare.
+        sendWsMessage({ type: "tabs:clear_plaintext" });
+      } else {
+        for (const tab of current.attachedTabs) {
+          sendWsMessage(tabAttachedMessage(tab));
+        }
       }
       await updateBadges();
     })();
@@ -268,6 +336,8 @@ async function ensureWebSocketConnected(): Promise<void> {
       void saveBrowserPrefix(msg.browserPrefix);
     } else if (msg.type === "command:dispatch") {
       void handleIncomingCommand(msg.commandId, msg.tabId, msg.command);
+    } else if (msg.type === "relay:request") {
+      void handleRelayRequest(msg.envelope);
     }
   });
 
@@ -279,7 +349,7 @@ async function ensureWebSocketConnected(): Promise<void> {
     void updateBadges();
 
     void readStorageState().then((current) => {
-      if (current.session && current.attachedTabs.length > 0) {
+      if (shouldKeepConnected(current)) {
         scheduleReconnect();
       }
     });
@@ -291,31 +361,68 @@ async function ensureWebSocketConnected(): Promise<void> {
   });
 }
 
-async function handleIncomingCommand(
-  commandId: string,
+async function applyTabCommandOutcome(
   tabId: number,
-  command: Parameters<typeof executeTabCommand>[2],
+  attachedTabs: LocalAttachedTab[],
+  outcome: Awaited<ReturnType<typeof executeTabCommand>>,
 ): Promise<void> {
-  const { attachedTabs } = await readStorageState();
   const target = attachedTabs.find((t) => t.tabId === tabId);
-  const outcome = await executeTabCommand(tabId, target?.windowId, command);
+  if (!target) return;
 
   if (outcome.ok) {
-    if (outcome.result.type === "navigated" && target) {
+    if (outcome.result.type === "navigated") {
+      const nextUrl = outcome.result.url;
       const next = attachedTabs.map((t) =>
         t.tabId === tabId
-          ? { ...t, url: outcome.result.type === "navigated" ? (outcome.result.url ?? t.url) : t.url, activeTabGranted: false }
+          ? { ...t, url: nextUrl ?? t.url, activeTabGranted: false }
           : t,
       );
       await saveAttachedTabs(next);
       await updateBadges();
-    } else if (outcome.result.type === "snapshot" && target) {
+    } else if (outcome.result.type === "snapshot") {
       const snap = outcome.result;
       const next = attachedTabs.map((t) =>
         t.tabId === tabId ? { ...t, url: snap.url, title: snap.title } : t,
       );
       await saveAttachedTabs(next);
     }
+    return;
+  }
+
+  if (outcome.error.code === "ACTIVE_TAB_REQUIRED") {
+    const next = attachedTabs.map((t) =>
+      t.tabId === tabId ? { ...t, activeTabGranted: false } : t,
+    );
+    await saveAttachedTabs(next);
+    await updateBadges();
+  }
+}
+
+async function handleIncomingCommand(
+  commandId: string,
+  tabId: number,
+  command: Parameters<typeof executeTabCommand>[2],
+): Promise<void> {
+  const state = await readStorageState();
+  if (state.e2eeOnly) {
+    sendWsMessage({
+      type: "command:error",
+      commandId,
+      ok: false,
+      error: {
+        code: "E2EE_REQUIRED",
+        message:
+          "This browser is in end-to-end encrypted mode and refuses unencrypted hosted MCP commands. Use a paired loopin CLI instead.",
+      },
+    });
+    return;
+  }
+
+  const target = state.attachedTabs.find((t) => t.tabId === tabId);
+  const outcome = await executeTabCommand(tabId, target?.windowId, command);
+  await applyTabCommandOutcome(tabId, state.attachedTabs, outcome);
+
+  if (outcome.ok) {
     sendWsMessage({
       type: "command:response",
       commandId,
@@ -325,20 +432,259 @@ async function handleIncomingCommand(
     return;
   }
 
-  if (outcome.error.code === "ACTIVE_TAB_REQUIRED" && target) {
-    const next = attachedTabs.map((t) =>
-      t.tabId === tabId ? { ...t, activeTabGranted: false } : t,
-    );
-    await saveAttachedTabs(next);
-    await updateBadges();
-  }
-
   sendWsMessage({
     type: "command:error",
     commandId,
     ok: false,
     error: outcome.error,
   });
+}
+
+// -----------------------------------------------------------------------------
+// Post-Quantum End-to-End Encrypted Relay Handler
+// -----------------------------------------------------------------------------
+
+async function handleRelayRequest(envelope: EncryptedEnvelope): Promise<void> {
+  if (seenEnvelopeIds.has(envelope.envelopeId)) {
+    sendRelayError(envelope.envelopeId, "REPLAY_DETECTED", "Duplicate encrypted envelope rejected");
+    return;
+  }
+
+  if (envelope.kind === "pair:hello") {
+    await handlePairHello(envelope);
+    return;
+  }
+
+  if (envelope.kind === "rpc:request") {
+    await handleEncryptedRpc(envelope);
+    return;
+  }
+
+  sendRelayError(
+    envelope.envelopeId,
+    "INVALID_ENVELOPE",
+    `Unsupported relay request kind: ${envelope.kind}`,
+  );
+}
+
+async function handlePairHello(envelope: EncryptedEnvelope): Promise<void> {
+  const state = await readStorageState();
+  const pending = state.pendingPairing;
+  if (!pending) {
+    sendRelayError(
+      envelope.envelopeId,
+      "PAIRING_NOT_ACTIVE",
+      "Pairing is not active in this browser. Open the loopin popup and click Pair CLI first.",
+    );
+    return;
+  }
+
+  if (Date.now() > pending.expiresAt) {
+    await savePendingPairing(null);
+    sendRelayError(
+      envelope.envelopeId,
+      "PAIRING_EXPIRED",
+      "The pairing code expired. Generate a new pairing code in the loopin popup.",
+    );
+    return;
+  }
+
+  if (!state.browserPrefix) {
+    sendRelayError(
+      envelope.envelopeId,
+      "INVALID_ENVELOPE",
+      "Browser has not finished connecting to the relay yet.",
+    );
+    return;
+  }
+
+  const browserIdentity = await getOrCreateBrowserIdentity();
+  let opened: Awaited<ReturnType<typeof openPairHelloEnvelope>>;
+  try {
+    opened = await openPairHelloEnvelope({
+      envelope,
+      browserIdentity,
+      pairingSecret: pending.pairingSecret,
+    });
+  } catch {
+    const nextFailures = pending.failedAttempts + 1;
+    if (nextFailures >= MAX_PAIRING_FAILURES) {
+      await savePendingPairing(null);
+    } else {
+      await savePendingPairing({ ...pending, failedAttempts: nextFailures });
+    }
+    sendRelayError(
+      envelope.envelopeId,
+      "DECRYPTION_FAILED",
+      "Pairing handshake verification failed. Check that the pairing token is current.",
+    );
+    return;
+  }
+
+  recordSeenEnvelopeId(envelope.envelopeId);
+  // Single-use pairing secret: consume immediately before replying.
+  await savePendingPairing(null);
+
+  const fingerprint = await formatKeyFingerprint(opened.cliKeyId);
+  const newClient: PairedCliClient = {
+    keyId: opened.cliKeyId,
+    signPublicKey: opened.cliSignPublicKey,
+    name: opened.cliName,
+    fingerprint,
+    pairedAt: Date.now(),
+  };
+
+  const existingIdx = state.pairedClients.findIndex((c) => c.keyId === newClient.keyId);
+  const nextClients =
+    existingIdx >= 0
+      ? state.pairedClients.map((c, i) => (i === existingIdx ? newClient : c))
+      : [...state.pairedClients, newClient];
+  await savePairedClients(nextClients);
+
+  const ackEnvelope = await sealPairAckEnvelope({
+    envelopeId: envelope.envelopeId,
+    browserIdentity,
+    cliKeyId: opened.cliKeyId,
+    browserPrefix: state.browserPrefix,
+    browserName: BROWSER_NAME,
+    responseKey: opened.responseKey,
+  });
+
+  sendWsMessage({ type: "relay:response", envelope: ackEnvelope });
+}
+
+async function handleEncryptedRpc(envelope: EncryptedEnvelope): Promise<void> {
+  const state = await readStorageState();
+  const client = state.pairedClients.find((c) => c.keyId === envelope.senderKeyId);
+  if (!client) {
+    sendRelayError(
+      envelope.envelopeId,
+      "UNPAIRED_CLIENT",
+      "This CLI is not paired with this browser. Run 'loopin pair' using a pairing code from the loopin popup.",
+    );
+    return;
+  }
+
+  const browserIdentity = await getOrCreateBrowserIdentity();
+  let opened: Awaited<ReturnType<typeof openRpcRequestEnvelope>>;
+  try {
+    opened = await openRpcRequestEnvelope({
+      envelope,
+      browserIdentity,
+      cliSignPublicKey: client.signPublicKey,
+      expectedSenderKeyId: client.keyId,
+    });
+  } catch {
+    sendRelayError(
+      envelope.envelopeId,
+      "DECRYPTION_FAILED",
+      "Encrypted RPC signature or ciphertext verification failed.",
+    );
+    return;
+  }
+
+  recordSeenEnvelopeId(envelope.envelopeId);
+
+  const parsedRpc = EncryptedRpcRequestSchema.safeParse(opened.payload);
+  let rpcResponse: EncryptedRpcResponse;
+
+  if (!parsedRpc.success) {
+    rpcResponse = {
+      type: "tab:command:error",
+      error: {
+        code: "INVALID_COMMAND",
+        message: parsedRpc.error.issues[0]?.message ?? "Invalid encrypted RPC payload",
+      },
+    };
+  } else {
+    rpcResponse = await executeEncryptedRpc(parsedRpc.data);
+  }
+
+  const resEnvelope = await sealRpcResponseEnvelope({
+    envelopeId: envelope.envelopeId,
+    browserIdentity,
+    cliKeyId: client.keyId,
+    kemCiphertextHashB64u: opened.kemCiphertextHashB64u,
+    responseKey: opened.responseKey,
+    payload: rpcResponse,
+  });
+
+  sendWsMessage({ type: "relay:response", envelope: resEnvelope });
+}
+
+async function executeEncryptedRpc(
+  rpc: ReturnType<typeof EncryptedRpcRequestSchema.parse>,
+): Promise<EncryptedRpcResponse> {
+  const state = await readStorageState();
+  const browserPrefix = state.browserPrefix ?? "0";
+
+  if (rpc.type === "tabs:list") {
+    return {
+      type: "tabs:list",
+      browserPrefix,
+      browserName: BROWSER_NAME,
+      tabs: state.attachedTabs.map((tab) => ({
+        tabId: tab.tabId,
+        shareId: formatTabShareId(browserPrefix, tab.tabId),
+        windowId: tab.windowId,
+        url: tab.url,
+        title: tab.title,
+        activeTabGranted: tab.activeTabGranted,
+      })),
+    };
+  }
+
+  let target: LocalAttachedTab | undefined;
+  if (rpc.tabId !== undefined) {
+    target = state.attachedTabs.find((t) => t.tabId === rpc.tabId);
+  } else if (rpc.tabUrl !== undefined) {
+    target =
+      state.attachedTabs.find((t) => t.url === rpc.tabUrl && t.activeTabGranted) ??
+      state.attachedTabs.find((t) => t.url === rpc.tabUrl);
+  } else {
+    target = state.attachedTabs.find((t) => t.activeTabGranted) ?? state.attachedTabs[0];
+  }
+
+  if (!target) {
+    const error: CommandError = {
+      code: "TAB_NOT_FOUND",
+      message:
+        rpc.tabId !== undefined
+          ? `Tab ${formatTabShareId(browserPrefix, rpc.tabId)} is not shared in this browser.`
+          : "No browser tab is shared. Open the loopin extension popup on a tab and switch it on.",
+    };
+    return { type: "tab:command:error", tabId: rpc.tabId, error };
+  }
+
+  if (rpc.command.type !== "browser_navigate" && !target.activeTabGranted) {
+    return {
+      type: "tab:command:error",
+      tabId: target.tabId,
+      error: {
+        code: "ACTIVE_TAB_REQUIRED",
+        message:
+          "activeTab permission was revoked (for example after navigation). Ask the user to click the loopin extension icon once on the tab to resume access.",
+      },
+    };
+  }
+
+  const outcome = await executeTabCommand(target.tabId, target.windowId, rpc.command);
+  await applyTabCommandOutcome(target.tabId, state.attachedTabs, outcome);
+
+  if (outcome.ok) {
+    return {
+      type: "tab:command:result",
+      tabId: target.tabId,
+      shareId: formatTabShareId(browserPrefix, target.tabId),
+      result: outcome.result,
+    };
+  }
+
+  return {
+    type: "tab:command:error",
+    tabId: target.tabId,
+    error: outcome.error,
+  };
 }
 
 // -----------------------------------------------------------------------------
@@ -433,34 +779,38 @@ async function startDeviceLogin(): Promise<PendingDeviceLogin> {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
-    const { attachedTabs } = await readStorageState();
-    if (!attachedTabs.some((t) => t.tabId === tabId)) return;
+    const state = await readStorageState();
+    if (!state.attachedTabs.some((t) => t.tabId === tabId)) return;
 
-    const next = attachedTabs.filter((t) => t.tabId !== tabId);
+    const next = state.attachedTabs.filter((t) => t.tabId !== tabId);
     await saveAttachedTabs(next);
-    sendWsMessage({ type: "tab:detached", tabId });
+    if (!state.e2eeOnly) {
+      sendWsMessage({ type: "tab:detached", tabId });
+    }
     await updateBadges();
   })();
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   void (async () => {
-    const { attachedTabs } = await readStorageState();
-    const target = attachedTabs.find((t) => t.tabId === tabId);
+    const state = await readStorageState();
+    const target = state.attachedTabs.find((t) => t.tabId === tabId);
     if (!target) return;
 
     if (changeInfo.status === "loading" && target.activeTabGranted) {
-      const next = attachedTabs.map((t) =>
+      const next = state.attachedTabs.map((t) =>
         t.tabId === tabId
           ? { ...t, url: changeInfo.url ?? t.url, activeTabGranted: false }
           : t,
       );
       await saveAttachedTabs(next);
-      sendWsMessage({
-        type: "tab:grant_revoked",
-        tabId,
-        reason: "tab_navigated",
-      });
+      if (!state.e2eeOnly) {
+        sendWsMessage({
+          type: "tab:grant_revoked",
+          tabId,
+          reason: "tab_navigated",
+        });
+      }
       await updateBadges();
     }
   })();
@@ -472,13 +822,37 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 async function buildStateSnapshot(): Promise<BackgroundStateSnapshot> {
   const storage = await readStorageState();
+  const { pendingPairing, ...rest } = storage;
+
+  let browserFingerprint: string | null = null;
+  let activePairing: ActivePairingSnapshot | null = null;
+
+  if (storage.session) {
+    const identity = await getOrCreateBrowserIdentity();
+    browserFingerprint = await formatKeyFingerprint(identity.keyId);
+    if (pendingPairing && storage.browserPrefix) {
+      const token = formatPairingToken({
+        browserPrefix: storage.browserPrefix,
+        browserKeyId: identity.keyId,
+        pairingSecret: pendingPairing.pairingSecret,
+      });
+      activePairing = {
+        token,
+        command: `loopin pair ${token}`,
+        expiresAt: pendingPairing.expiresAt,
+      };
+    }
+  }
+
   return {
     backendUrl: BACKEND_URL,
     mcpUrl: `${BACKEND_URL}/mcp`,
     browserName: BROWSER_NAME,
-    ...storage,
+    ...rest,
     wsStatus,
     lastError,
+    browserFingerprint,
+    activePairing,
   };
 }
 
@@ -524,6 +898,7 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
       await saveSession(null);
       await saveBrowserPrefix(null);
       await savePendingDeviceLogin(null);
+      await savePendingPairing(null);
       await saveAttachedTabs([]);
       lastError = null;
       await updateBadges();
@@ -545,7 +920,9 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
 
       await saveAttachedTabs(next);
       await ensureWebSocketConnected();
-      sendWsMessage(tabAttachedMessage(attached));
+      if (!storage.e2eeOnly) {
+        sendWsMessage(tabAttachedMessage(attached));
+      }
       await updateBadges();
       return buildStateSnapshot();
     }
@@ -554,7 +931,9 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
       const storage = await readStorageState();
       const next = storage.attachedTabs.filter((t) => t.tabId !== request.tabId);
       await saveAttachedTabs(next);
-      sendWsMessage({ type: "tab:detached", tabId: request.tabId });
+      if (!storage.e2eeOnly) {
+        sendWsMessage({ type: "tab:detached", tabId: request.tabId });
+      }
       await clearTabBadge(request.tabId);
       await updateBadges();
       return buildStateSnapshot();
@@ -563,11 +942,63 @@ async function handlePopupRequest(request: PopupToBackgroundRequest): Promise<un
     case "tab_detach_all": {
       const storage = await readStorageState();
       for (const tab of storage.attachedTabs) {
-        sendWsMessage({ type: "tab:detached", tabId: tab.tabId });
+        if (!storage.e2eeOnly) {
+          sendWsMessage({ type: "tab:detached", tabId: tab.tabId });
+        }
         await clearTabBadge(tab.tabId);
       }
       await saveAttachedTabs([]);
       await updateBadges();
+      return buildStateSnapshot();
+    }
+
+    case "set_e2ee_only": {
+      const storage = await readStorageState();
+      await saveE2eeOnly(request.enabled);
+      if (storage.session) {
+        await ensureWebSocketConnected();
+        if (request.enabled) {
+          sendWsMessage({ type: "tabs:clear_plaintext" });
+        } else {
+          for (const tab of storage.attachedTabs) {
+            sendWsMessage(tabAttachedMessage(tab));
+          }
+        }
+      }
+      return buildStateSnapshot();
+    }
+
+    case "pair_start": {
+      const storage = await readStorageState();
+      if (!storage.session) {
+        throw new Error("Sign in first to pair a CLI.");
+      }
+      await getOrCreateBrowserIdentity();
+      await ensureWebSocketConnected();
+      const now = Date.now();
+      await savePendingPairing({
+        pairingSecret: generatePairingSecret(),
+        createdAt: now,
+        expiresAt: now + PAIRING_TTL_MS,
+        failedAttempts: 0,
+      });
+      return buildStateSnapshot();
+    }
+
+    case "pair_cancel": {
+      await savePendingPairing(null);
+      return buildStateSnapshot();
+    }
+
+    case "pair_revoke": {
+      const storage = await readStorageState();
+      const next = storage.pairedClients.filter((c) => c.keyId !== request.keyId);
+      await savePairedClients(next);
+      return buildStateSnapshot();
+    }
+
+    case "pair_revoke_all": {
+      await savePairedClients([]);
       return buildStateSnapshot();
     }
   }
@@ -588,7 +1019,7 @@ chrome.runtime.onMessage.addListener((message: PopupToBackgroundRequest, _sender
 void (async () => {
   const storage = await readStorageState();
   await updateBadges();
-  if (storage.session && storage.attachedTabs.length > 0) {
+  if (shouldKeepConnected(storage)) {
     await ensureWebSocketConnected();
   }
 })();

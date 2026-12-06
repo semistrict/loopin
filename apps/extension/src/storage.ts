@@ -1,4 +1,9 @@
 import type { TokenDeviceLogin, TokenSession } from "@bouncer/client/token";
+import {
+  BrowserIdentitySchema,
+  generateBrowserIdentity,
+  type BrowserIdentity,
+} from "@loopin/protocol";
 
 /** What the popup knows about a tab when the user shares it. */
 export interface TabDescriptor {
@@ -18,12 +23,33 @@ export interface PendingDeviceLogin extends TokenDeviceLogin {
   startedAt: number;
 }
 
+/** A paired CLI authorized to send post-quantum E2EE commands to this browser. */
+export interface PairedCliClient {
+  keyId: string;
+  signPublicKey: string;
+  name: string;
+  fingerprint: string;
+  pairedAt: number;
+}
+
+/** Short-lived one-time pairing secret held strictly locally (never sent to Cloudflare). */
+export interface PendingPairing {
+  pairingSecret: string;
+  createdAt: number;
+  expiresAt: number;
+  failedAttempts: number;
+}
+
 export interface ExtensionStorageState {
   session: TokenSession | null;
   pendingDeviceLogin: PendingDeviceLogin | null;
   attachedTabs: LocalAttachedTab[];
   /** Share ID prefix the server assigned this browser for the signed-in user. */
   browserPrefix: string | null;
+  /** When true, refuses plaintext hosted MCP commands and never sends tab metadata to Cloudflare. */
+  e2eeOnly: boolean;
+  pairedClients: PairedCliClient[];
+  pendingPairing: PendingPairing | null;
 }
 
 export const BACKEND_URL = (
@@ -40,6 +66,10 @@ const STORAGE_KEYS = {
   legacyAttachedTab: "loopin_attached_tab",
   browserId: "loopin_browser_id",
   browserPrefix: "loopin_browser_prefix",
+  e2eeIdentity: "loopin_e2ee_identity",
+  e2eeOnly: "loopin_e2ee_only",
+  pairedClients: "loopin_paired_clients",
+  pendingPairing: "loopin_pending_pairing",
 } as const;
 
 export function detectBrowserName(): string {
@@ -71,6 +101,9 @@ export async function readStorageState(): Promise<ExtensionStorageState> {
     STORAGE_KEYS.attachedTabs,
     STORAGE_KEYS.legacyAttachedTab,
     STORAGE_KEYS.browserPrefix,
+    STORAGE_KEYS.e2eeOnly,
+    STORAGE_KEYS.pairedClients,
+    STORAGE_KEYS.pendingPairing,
   ]);
 
   let attachedTabs: LocalAttachedTab[] = [];
@@ -86,12 +119,25 @@ export async function readStorageState(): Promise<ExtensionStorageState> {
     await chrome.storage.local.remove(STORAGE_KEYS.legacySession);
   }
 
+  let pendingPairing = (raw[STORAGE_KEYS.pendingPairing] as PendingPairing | undefined) ?? null;
+  if (pendingPairing && Date.now() > pendingPairing.expiresAt) {
+    pendingPairing = null;
+    await chrome.storage.local.remove(STORAGE_KEYS.pendingPairing);
+  }
+
+  const pairedClients = Array.isArray(raw[STORAGE_KEYS.pairedClients])
+    ? (raw[STORAGE_KEYS.pairedClients] as PairedCliClient[])
+    : [];
+
   return {
     session: (raw[STORAGE_KEYS.session] as TokenSession | undefined) ?? null,
     pendingDeviceLogin:
       (raw[STORAGE_KEYS.pendingDeviceLogin] as PendingDeviceLogin | undefined) ?? null,
     attachedTabs,
     browserPrefix: (raw[STORAGE_KEYS.browserPrefix] as string | undefined) ?? null,
+    e2eeOnly: raw[STORAGE_KEYS.e2eeOnly] === true,
+    pairedClients,
+    pendingPairing,
   };
 }
 
@@ -102,6 +148,16 @@ export async function getOrCreateBrowserId(): Promise<string> {
   if (typeof existing === "string") return existing;
   const created = crypto.randomUUID();
   await chrome.storage.local.set({ [STORAGE_KEYS.browserId]: created });
+  return created;
+}
+
+/** Long-term post-quantum identity (ML-KEM-1024+P-384 + ML-DSA-87), persisted locally only. */
+export async function getOrCreateBrowserIdentity(): Promise<BrowserIdentity> {
+  const raw = await chrome.storage.local.get(STORAGE_KEYS.e2eeIdentity);
+  const parsed = BrowserIdentitySchema.safeParse(raw[STORAGE_KEYS.e2eeIdentity]);
+  if (parsed.success) return parsed.data;
+  const created = await generateBrowserIdentity();
+  await chrome.storage.local.set({ [STORAGE_KEYS.e2eeIdentity]: created });
   return created;
 }
 
@@ -135,4 +191,24 @@ export async function saveAttachedTabs(tabs: LocalAttachedTab[]): Promise<void> 
     return;
   }
   await chrome.storage.local.set({ [STORAGE_KEYS.attachedTabs]: tabs });
+}
+
+export async function saveE2eeOnly(enabled: boolean): Promise<void> {
+  await chrome.storage.local.set({ [STORAGE_KEYS.e2eeOnly]: enabled });
+}
+
+export async function savePairedClients(clients: PairedCliClient[]): Promise<void> {
+  if (clients.length === 0) {
+    await chrome.storage.local.remove(STORAGE_KEYS.pairedClients);
+    return;
+  }
+  await chrome.storage.local.set({ [STORAGE_KEYS.pairedClients]: clients });
+}
+
+export async function savePendingPairing(pending: PendingPairing | null): Promise<void> {
+  if (!pending) {
+    await chrome.storage.local.remove(STORAGE_KEYS.pendingPairing);
+    return;
+  }
+  await chrome.storage.local.set({ [STORAGE_KEYS.pendingPairing]: pending });
 }

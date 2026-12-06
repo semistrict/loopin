@@ -70,6 +70,10 @@ function snapshot(overrides: Partial<BackgroundStateSnapshot>): BackgroundStateS
     pendingDeviceLogin: null,
     attachedTabs: [],
     browserPrefix: BROWSER_PREFIX,
+    e2eeOnly: false,
+    pairedClients: [],
+    browserFingerprint: "A1B2-C3D4-E5F6-0718",
+    activePairing: null,
     wsStatus: "connected",
     lastError: null,
     ...overrides,
@@ -274,6 +278,66 @@ describe("popup", () => {
 
     expect(await page.locator("#welcome-state h1").textContent()).toBe("Share tabs with your AI agent");
     expect(await page.locator("#conn").isHidden()).toBe(true);
+    await page.close();
+  });
+
+  it("supports encrypted-only mode, CLI pairing command display, and revoking paired CLIs", async () => {
+    const page = await openPopup(
+      {
+        activeTab: ACTIVE_TAB,
+        state: snapshot({
+          e2eeOnly: true,
+          attachedTabs: [
+            { tabId: 11, windowId: 1, url: ACTIVE_TAB.url, title: ACTIVE_TAB.title, activeTabGranted: true },
+          ],
+          activePairing: {
+            token: "lp2.k.testkeyid.testsecret",
+            command: "loopin pair lp2.k.testkeyid.testsecret",
+            expiresAt: Date.now() + 300_000,
+          },
+          pairedClients: [
+            {
+              keyId: "cli_key_1",
+              signPublicKey: "pub_1",
+              name: "macbook-pro",
+              fingerprint: "1122-3344-5566-7788",
+              pairedAt: Date.now(),
+            },
+          ],
+        }),
+      },
+      "dark",
+      "e2ee-mode",
+    );
+
+    expect(await page.locator("#e2ee-switch").getAttribute("aria-checked")).toBe("true");
+    expect(await page.locator("#e2ee-sub").textContent()).toBe("Hosted MCP blocked · relay is blind");
+    expect(await page.locator("#share-url").textContent()).toBe(`loopin snapshot --tab ${SHARE_ID}`);
+    expect(await page.locator("#pair-cmd").textContent()).toBe("loopin pair lp2.k.testkeyid.testsecret");
+    expect(await page.locator("#pair-sub").textContent()).toBe("1 paired CLI");
+    expect(await page.locator("#paired-list .row-title").textContent()).toBe("macbook-pro");
+    expect(await page.locator("#paired-list .paired-fp").textContent()).toBe("1122-3344-5566-7788");
+
+    await page.locator("#copy-btn").click();
+    expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
+      `User has shared encrypted tab ${SHARE_ID} (run: loopin snapshot --tab ${SHARE_ID})`,
+    ]);
+
+    await page.locator("#pair-copy-btn").click();
+    expect(
+      await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard.at(-1)),
+    ).toBe("loopin pair lp2.k.testkeyid.testsecret");
+
+    await page.locator("#paired-list button").click();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __requests: unknown[] }).__requests.at(-1)))
+      .toEqual({ type: "pair_revoke", keyId: "cli_key_1" });
+
+    await page.locator("#e2ee-switch").click();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __requests: unknown[] }).__requests.at(-1)))
+      .toEqual({ type: "set_e2ee_only", enabled: false });
+
     await page.close();
   });
 });

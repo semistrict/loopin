@@ -214,6 +214,13 @@ export function renderLandingHtml(origin: string): string {
           <summary>JSON configuration</summary>
           <pre><code>${jsonConfig}</code></pre>
         </details>
+        <p>
+          <strong>Prefer end-to-end encryption?</strong> Toggle <strong>Encrypted CLI only</strong>
+          and click <strong>Pair CLI</strong> in the extension popup, then use the open-source
+          <code>loopin</code> CLI (or <code>loopin mcp</code> local stdio bridge). Traffic is
+          encrypted with post-quantum <code>ML-KEM-1024 + P-384</code>, <code>ML-DSA-87</code>, and
+          <code>AES-256-GCM</code> so Cloudflare acts strictly as a blind relay.
+        </p>
       </section>
 
       <section class="card">
@@ -340,9 +347,17 @@ export function renderPrivacyHtml(origin: string): string {
             accessibility snapshot, viewport screenshot, or command output) to your connected client.
           </li>
           <li>
-            <strong>Local extension storage:</strong> Your browser stores your session tokens and
-            the list of currently shared tabs in <code>chrome.storage.local</code> so the extension
-            can maintain your connection.
+            <strong>Optional post-quantum end-to-end encrypted mode:</strong> When you enable
+            <strong>Encrypted CLI only</strong> in the extension and pair the open-source
+            <code>loopin</code> CLI, tab URLs, titles, commands, snapshots, and screenshots are
+            encrypted end-to-end (<code>ML-KEM-1024 + P-384</code>, <code>ML-DSA-87</code>,
+            <code>AES-256-GCM</code>). In this mode, loopin’s Cloudflare backend acts solely as a
+            blind ciphertext relay and does not inspect or store your tab metadata or payloads.
+          </li>
+          <li>
+            <strong>Local extension storage:</strong> Your browser stores your session tokens,
+            local encryption keys, and the list of currently shared tabs in
+            <code>chrome.storage.local</code> so the extension can maintain your connection.
           </li>
         </ul>
       </section>

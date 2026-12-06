@@ -1,0 +1,546 @@
+import { realpathSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { formatKeyFingerprint, PQ_RPC_SUITE, type TabCommand } from "@loopin/protocol";
+import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
+import { createFileConfigStore, type ConfigStore } from "./config";
+import { formatTabsListMarkdown, runStdioMcpServer } from "./mcp-stdio";
+
+const VERSION = "0.1.0";
+
+const HELP_TEXT = `loopin ${VERSION} — Post-quantum end-to-end encrypted CLI & local MCP bridge
+Suite: ${PQ_RPC_SUITE} (ML-KEM-1024 + P-384 + ML-DSA-87 + HKDF-SHA-384 + AES-256-GCM)
+
+Usage:
+  loopin <command> [options]
+
+Setup & Pairing:
+  loopin login [--origin <url>]         Sign in via Bouncer device flow
+  loopin logout                         Sign out and clear local session
+  loopin pair <lp2...> [--name <label>] Pair with a browser using its popup token
+  loopin unpair <prefix | --all>        Remove a paired browser locally
+  loopin status                         Show login, fingerprint, and paired browsers
+
+Local E2EE MCP Bridge:
+  loopin mcp                            Run a local stdio MCP server (Playwright-MCP tools over PQ E2EE)
+
+Browser Commands (all encrypted end-to-end; Cloudflare acts strictly as a dumb relay):
+  loopin tabs                           List shared tabs across paired browsers
+  loopin select <index | shareId>       Select a tab and print its snapshot
+  loopin snapshot [--tab <id>] [--interactive] [--include <pat>...]
+  loopin click <ref> [--element <desc>] [--double] [--tab <id>]
+  loopin hover <ref> [--element <desc>] [--tab <id>]
+  loopin drag <startRef> <endRef> [--start-element <d>] [--end-element <d>] [--tab <id>]
+  loopin select-option <ref> <val...> [--element <desc>] [--tab <id>]
+  loopin type <ref> <text> [--element <desc>] [--submit] [--slowly] [--tab <id>]
+  loopin press <key> [--tab <id>]
+  loopin navigate <url> [--tab <id>]
+  loopin back [--tab <id>]
+  loopin forward [--tab <id>]
+  loopin screenshot [--raw] [--out <file>] [--tab <id>]
+  loopin wait [--time <sec>] [--text <str>] [--text-gone <str>] [--tab <id>]
+  loopin eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>]
+
+Global Options:
+  --origin <url>                        Override relay origin (default: https://loopin.semistrict.com)
+  --json                                Print raw JSON output
+  -h, --help                            Show this help message
+  -v, --version                         Show version
+`;
+
+export interface CliIo {
+  stdout: (text: string) => void;
+  stderr: (text: string) => void;
+}
+
+const defaultIo: CliIo = {
+  stdout: (text) => process.stdout.write(`${text}\n`),
+  stderr: (text) => process.stderr.write(`${text}\n`),
+};
+
+function printCommandOutcome(
+  outcome: ExecuteCommandOutcome,
+  options: { json?: boolean; outFile?: string },
+  io: CliIo,
+): number {
+  if (options.json) {
+    io.stdout(JSON.stringify(outcome, null, 2));
+    return outcome.ok ? 0 : 1;
+  }
+
+  if (!outcome.ok) {
+    io.stderr(`Error [${outcome.error.code}]: ${outcome.error.message}`);
+    return 1;
+  }
+
+  const res = outcome.result;
+  switch (res.type) {
+    case "snapshot":
+      io.stdout(`- Tab: ${outcome.shareId}`);
+      io.stdout(`- Page URL: ${res.url}`);
+      io.stdout(`- Page Title: ${res.title}`);
+      io.stdout("```yaml");
+      io.stdout(res.yaml);
+      io.stdout("```");
+      if (res.note) io.stdout(`\n${res.note}`);
+      return 0;
+
+    case "screenshot":
+      if (options.outFile) {
+        writeFileSync(options.outFile, Buffer.from(res.base64, "base64"));
+        io.stdout(`Saved ${res.mimeType} screenshot to ${options.outFile}`);
+      } else {
+        io.stdout(`data:${res.mimeType};base64,${res.base64}`);
+      }
+      return 0;
+
+    case "evaluate":
+      io.stdout(res.valueJson);
+      return 0;
+
+    case "navigated":
+      if (res.url) io.stdout(`Navigated to: ${res.url}`);
+      io.stdout(res.note);
+      return 0;
+  }
+}
+
+export async function runCli(
+  argv: string[],
+  deps: { store?: ConfigStore; fetchImpl?: typeof fetch; io?: CliIo } = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo;
+  const store = deps.store ?? createFileConfigStore();
+
+  if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") {
+    io.stdout(HELP_TEXT.trimEnd());
+    return 0;
+  }
+  if (argv[0] === "-v" || argv[0] === "--version") {
+    io.stdout(VERSION);
+    return 0;
+  }
+
+  const command = argv[0]!;
+  const rest = argv.slice(1);
+
+  const parsed = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    strict: false,
+    options: {
+      origin: { type: "string" },
+      json: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+      name: { type: "string" },
+      all: { type: "boolean", default: false },
+      tab: { type: "string" },
+      interactive: { type: "boolean", default: false },
+      include: { type: "string", multiple: true },
+      element: { type: "string" },
+      double: { type: "boolean", default: false },
+      "start-element": { type: "string" },
+      "end-element": { type: "string" },
+      submit: { type: "boolean", default: false },
+      slowly: { type: "boolean", default: false },
+      raw: { type: "boolean", default: false },
+      out: { type: "string" },
+      time: { type: "string" },
+      text: { type: "string" },
+      "text-gone": { type: "string" },
+      ref: { type: "string" },
+    },
+  });
+
+  if (parsed.values.help) {
+    io.stdout(HELP_TEXT.trimEnd());
+    return 0;
+  }
+
+  const originOpt = typeof parsed.values.origin === "string" ? parsed.values.origin : undefined;
+  const jsonOpt = parsed.values.json === true;
+  const tabOpt = typeof parsed.values.tab === "string" ? parsed.values.tab : undefined;
+  const pos = parsed.positionals;
+
+  const client = new LoopinRelayClient({
+    store,
+    origin: originOpt,
+    fetchImpl: deps.fetchImpl,
+  });
+
+  try {
+    switch (command) {
+      case "login": {
+        const session = await client.login(({ userCode, verificationUriComplete }) => {
+          io.stderr(`Open this URL to approve sign-in:\n  ${verificationUriComplete}`);
+          io.stderr(`Code: ${userCode}\nWaiting for approval...`);
+        });
+        const identity = await store.getOrCreateIdentity();
+        const fp = await formatKeyFingerprint(identity.keyId);
+        if (jsonOpt) {
+          io.stdout(JSON.stringify({ ok: true, userSub: session.user.sub, fingerprint: fp }, null, 2));
+        } else {
+          io.stdout(`Signed in to ${client.getOrigin()} (CLI fingerprint: ${fp})`);
+        }
+        return 0;
+      }
+
+      case "logout": {
+        await client.logout();
+        io.stdout("Signed out.");
+        return 0;
+      }
+
+      case "pair": {
+        const tokenArg = pos.join(" ").trim();
+        if (!tokenArg) {
+          io.stderr("Usage: loopin pair <lp2.prefix.keyId.secret> [--name <label>]");
+          return 1;
+        }
+        const nameOpt = typeof parsed.values.name === "string" ? parsed.values.name : undefined;
+        const paired = await client.pair(tokenArg, nameOpt);
+        if (jsonOpt) {
+          io.stdout(JSON.stringify({ ok: true, browser: paired }, null, 2));
+        } else {
+          io.stdout(
+            `Paired with ${paired.browserName} (prefix=${paired.browserPrefix}, fingerprint=${paired.fingerprint}) using ${PQ_RPC_SUITE}`,
+          );
+        }
+        return 0;
+      }
+
+      case "unpair": {
+        const target = parsed.values.all === true ? "all" : pos[0];
+        if (!target) {
+          io.stderr("Usage: loopin unpair <browserPrefix | --all>");
+          return 1;
+        }
+        const removed = client.unpair(target);
+        if (jsonOpt) {
+          io.stdout(JSON.stringify({ removed }, null, 2));
+        } else if (removed.length === 0) {
+          io.stdout("No matching paired browsers found.");
+        } else {
+          io.stdout(`Unpaired browser(s): ${removed.join(", ")}`);
+        }
+        return 0;
+      }
+
+      case "status": {
+        const cfg = store.load();
+        const fp = cfg.identity ? await formatKeyFingerprint(cfg.identity.keyId) : null;
+        let onlinePrefixes: string[] = [];
+        if (cfg.session) {
+          try {
+            onlinePrefixes = (await client.listOnlinePeers()).map((p) => p.browserPrefix);
+          } catch {
+            // Relay unreachable or session expired
+          }
+        }
+        const onlineSet = new Set(onlinePrefixes);
+        const browsers = Object.values(cfg.pairedBrowsers).map((b) => ({
+          prefix: b.browserPrefix,
+          name: b.browserName,
+          fingerprint: b.fingerprint,
+          online: onlineSet.has(b.browserPrefix),
+        }));
+        const info = {
+          origin: client.getOrigin(),
+          signedIn: Boolean(cfg.session),
+          suite: PQ_RPC_SUITE,
+          cliFingerprint: fp,
+          currentTab: cfg.currentTab,
+          pairedBrowsers: browsers,
+          onlineUnpairedPrefixes: onlinePrefixes.filter((p) => !cfg.pairedBrowsers[p]),
+        };
+        if (jsonOpt) {
+          io.stdout(JSON.stringify(info, null, 2));
+        } else {
+          io.stdout(`Origin: ${info.origin}`);
+          io.stdout(`Signed in: ${info.signedIn ? "yes" : "no"}`);
+          io.stdout(`PQ Suite: ${info.suite}`);
+          if (fp) io.stdout(`CLI Fingerprint: ${fp}`);
+          if (cfg.currentTab) io.stdout(`Current Tab: ${cfg.currentTab.shareId}`);
+          if (browsers.length === 0) {
+            io.stdout("Paired Browsers: none (run 'loopin pair <token>')");
+          } else {
+            io.stdout("Paired Browsers:");
+            for (const b of browsers) {
+              io.stdout(
+                `  - ${b.prefix}: ${b.name} (${b.fingerprint}) [${b.online ? "online" : "offline"}]`,
+              );
+            }
+          }
+        }
+        return 0;
+      }
+
+      case "mcp": {
+        await runStdioMcpServer(client);
+        return 0;
+      }
+
+      case "tabs": {
+        const listed = await client.listTabs();
+        if (jsonOpt) {
+          io.stdout(JSON.stringify(listed, null, 2));
+        } else {
+          io.stdout(formatTabsListMarkdown(listed));
+        }
+        return 0;
+      }
+
+      case "select": {
+        const target = pos[0];
+        if (!target) {
+          io.stderr("Usage: loopin select <index | shareId>");
+          return 1;
+        }
+        const selected = await client.selectTab(target);
+        if (!selected.ok) {
+          io.stderr(`Error: ${selected.message}`);
+          return 1;
+        }
+        const snap = await client.executeCommand(
+          { type: "browser_snapshot" },
+          { tab: selected.tab.shareId },
+        );
+        return printCommandOutcome(snap, { json: jsonOpt }, io);
+      }
+
+      case "snapshot": {
+        const includePatterns = Array.isArray(parsed.values.include)
+          ? parsed.values.include.filter((v): v is string => typeof v === "string")
+          : undefined;
+        const cmd: TabCommand = {
+          type: "browser_snapshot",
+          onlyInteractive: parsed.values.interactive === true ? true : undefined,
+          includePatterns: includePatterns && includePatterns.length > 0 ? includePatterns : undefined,
+        };
+        return printCommandOutcome(
+          await client.executeCommand(cmd, { tab: tabOpt ?? pos[0] }),
+          { json: jsonOpt },
+          io,
+        );
+      }
+
+      case "click": {
+        const ref = pos[0];
+        if (!ref) {
+          io.stderr("Usage: loopin click <ref> [--element <desc>] [--double] [--tab <id>]");
+          return 1;
+        }
+        const element =
+          typeof parsed.values.element === "string" ? parsed.values.element : `element ${ref}`;
+        return printCommandOutcome(
+          await client.executeCommand(
+            {
+              type: "browser_click",
+              element,
+              ref,
+              doubleClick: parsed.values.double === true ? true : undefined,
+            },
+            { tab: tabOpt },
+          ),
+          { json: jsonOpt },
+          io,
+        );
+      }
+
+      case "hover": {
+        const ref = pos[0];
+        if (!ref) {
+          io.stderr("Usage: loopin hover <ref> [--element <desc>] [--tab <id>]");
+          return 1;
+        }
+        const element =
+          typeof parsed.values.element === "string" ? parsed.values.element : `element ${ref}`;
+        return printCommandOutcome(
+          await client.executeCommand({ type: "browser_hover", element, ref }, { tab: tabOpt }),
+          { json: jsonOpt },
+          io,
+        );
+      }
+
+      case "drag": {
+        const [startRef, endRef] = pos;
+        if (!startRef || !endRef) {
+          io.stderr("Usage: loopin drag <startRef> <endRef> [--tab <id>]");
+          return 1;
+        }
+        const startElement =
+          typeof parsed.values["start-element"] === "string"
+            ? parsed.values["start-element"]
+            : `element ${startRef}`;
+        const endElement =
+          typeof parsed.values["end-element"] === "string"
+            ? parsed.values["end-element"]
+            : `element ${endRef}`;
+        return printCommandOutcome(
+          await client.executeCommand(
+            { type: "browser_drag", startElement, startRef, endElement, endRef },
+            { tab: tabOpt },
+          ),
+          { json: jsonOpt },
+          io,
+        );
+      }
+
+      case "select-option": {
+        const [ref, ...values] = pos;
+        if (!ref || values.length === 0) {
+          io.stderr("Usage: loopin select-option <ref> <value...> [--element <desc>] [--tab <id>]");
+          return 1;
+        }
+        const element =
+          typeof parsed.values.element === "string" ? parsed.values.element : `element ${ref}`;
+        return printCommandOutcome(
+          await client.executeCommand(
+            { type: "browser_select_option", element, ref, values },
+            { tab: tabOpt },
+          ),
+          { json: jsonOpt },
+          io,
+        );
+      }
+
+      case "type": {
+        const [ref, ...textParts] = pos;
+        if (!ref || textParts.length === 0) {
+          io.stderr("Usage: loopin type <ref> <text> [--element <desc>] [--submit] [--slowly] [--tab <id>]");
+          return 1;
+        }
+        const element =
+          typeof parsed.values.element === "string" ? parsed.values.element : `element ${ref}`;
+        return printCommandOutcome(
+          await client.executeCommand(
+            {
+              type: "browser_type",
+              element,
+              ref,
+              text: textParts.join(" "),
+              submit: parsed.values.submit === true ? true : undefined,
+              slowly: parsed.values.slowly === true ? true : undefined,
+            },
+            { tab: tabOpt },
+          ),
+          { json: jsonOpt },
+          io,
+        );
+      }
+
+      case "press": {
+        const key = pos[0];
+        if (!key) {
+          io.stderr("Usage: loopin press <key> [--tab <id>]");
+          return 1;
+        }
+        return printCommandOutcome(
+          await client.executeCommand({ type: "browser_press_key", key }, { tab: tabOpt }),
+          { json: jsonOpt },
+          io,
+        );
+      }
+
+      case "navigate": {
+        const url = pos[0];
+        if (!url) {
+          io.stderr("Usage: loopin navigate <url> [--tab <id>]");
+          return 1;
+        }
+        return printCommandOutcome(
+          await client.executeCommand({ type: "browser_navigate", url }, { tab: tabOpt }),
+          { json: jsonOpt },
+          io,
+        );
+      }
+
+      case "back":
+        return printCommandOutcome(
+          await client.executeCommand({ type: "browser_navigate_back" }, { tab: tabOpt }),
+          { json: jsonOpt },
+          io,
+        );
+
+      case "forward":
+        return printCommandOutcome(
+          await client.executeCommand({ type: "browser_navigate_forward" }, { tab: tabOpt }),
+          { json: jsonOpt },
+          io,
+        );
+
+      case "screenshot": {
+        const outFile = typeof parsed.values.out === "string" ? parsed.values.out : undefined;
+        return printCommandOutcome(
+          await client.executeCommand(
+            { type: "browser_take_screenshot", raw: parsed.values.raw === true ? true : undefined },
+            { tab: tabOpt },
+          ),
+          { json: jsonOpt, outFile },
+          io,
+        );
+      }
+
+      case "wait": {
+        const time =
+          typeof parsed.values.time === "string" ? Number(parsed.values.time) : undefined;
+        const text = typeof parsed.values.text === "string" ? parsed.values.text : undefined;
+        const textGone =
+          typeof parsed.values["text-gone"] === "string" ? parsed.values["text-gone"] : undefined;
+        if (time === undefined && !text && !textGone) {
+          io.stderr("Usage: loopin wait [--time <sec>] [--text <str>] [--text-gone <str>] [--tab <id>]");
+          return 1;
+        }
+        return printCommandOutcome(
+          await client.executeCommand(
+            { type: "browser_wait_for", time, text, textGone },
+            { tab: tabOpt },
+          ),
+          { json: jsonOpt },
+          io,
+        );
+      }
+
+      case "eval": {
+        const fn = pos.join(" ").trim();
+        if (!fn) {
+          io.stderr("Usage: loopin eval <js-function> [--ref <ref>] [--element <desc>] [--tab <id>]");
+          return 1;
+        }
+        const ref = typeof parsed.values.ref === "string" ? parsed.values.ref : undefined;
+        const element =
+          typeof parsed.values.element === "string" ? parsed.values.element : undefined;
+        return printCommandOutcome(
+          await client.executeCommand(
+            { type: "browser_evaluate", function: fn, ref, element },
+            { tab: tabOpt },
+          ),
+          { json: jsonOpt },
+          io,
+        );
+      }
+
+      default:
+        io.stderr(`Unknown command: ${command}\nRun 'loopin --help' for usage.`);
+        return 1;
+    }
+  } catch (err) {
+    io.stderr(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+}
+
+function isDirectExecution(): boolean {
+  if (typeof process === "undefined" || !process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectExecution()) {
+  void runCli(process.argv.slice(2)).then((code) => {
+    if (code !== 0) process.exit(code);
+  });
+}

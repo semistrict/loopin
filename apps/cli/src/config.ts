@@ -1,0 +1,152 @@
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { TokenSession } from "@bouncer/client/token";
+import {
+  CliIdentitySchema,
+  generateCliIdentity,
+  type CliIdentity,
+} from "@loopin/protocol";
+import { z } from "zod";
+
+export const DEFAULT_ORIGIN = "https://loopin.semistrict.com";
+
+export const PairedBrowserSchema = z.object({
+  browserPrefix: z.string().length(1),
+  browserName: z.string().min(1),
+  browserKeyId: z.string().min(40).max(64),
+  browserKemPublicKey: z.string().min(100),
+  browserSignPublicKey: z.string().min(100),
+  fingerprint: z.string().min(1),
+  pairedAt: z.number().int(),
+});
+
+export type PairedBrowser = z.infer<typeof PairedBrowserSchema>;
+
+export const CurrentTabRefSchema = z.object({
+  browserPrefix: z.string().length(1),
+  tabId: z.number().int().positive(),
+  shareId: z.string().min(2),
+});
+
+export type CurrentTabRef = z.infer<typeof CurrentTabRefSchema>;
+
+export interface LoopinCliConfig {
+  origin: string;
+  session: TokenSession | null;
+  identity: CliIdentity | null;
+  pairedBrowsers: Record<string, PairedBrowser>;
+  currentTab: CurrentTabRef | null;
+}
+
+export interface ConfigStore {
+  load(): LoopinCliConfig;
+  save(config: LoopinCliConfig): void;
+  getOrCreateIdentity(): Promise<CliIdentity>;
+}
+
+export function defaultConfigPath(): string {
+  if (process.env.LOOPIN_CONFIG_DIR) {
+    return join(process.env.LOOPIN_CONFIG_DIR, "config.json");
+  }
+  const xdg = process.env.XDG_CONFIG_HOME;
+  const base = xdg && xdg.trim() ? xdg : join(homedir(), ".config");
+  return join(base, "loopin", "config.json");
+}
+
+function emptyConfig(origin?: string): LoopinCliConfig {
+  return {
+    origin: (origin || process.env.LOOPIN_ORIGIN || DEFAULT_ORIGIN).replace(/\/+$/, ""),
+    session: null,
+    identity: null,
+    pairedBrowsers: {},
+    currentTab: null,
+  };
+}
+
+export function createFileConfigStore(configPath = defaultConfigPath()): ConfigStore {
+  const load = (): LoopinCliConfig => {
+    if (!existsSync(configPath)) {
+      return emptyConfig();
+    }
+    try {
+      const raw = JSON.parse(readFileSync(configPath, "utf8")) as Partial<LoopinCliConfig>;
+      const parsedIdentity = CliIdentitySchema.safeParse(raw.identity);
+      const pairedBrowsers: Record<string, PairedBrowser> = {};
+      if (raw.pairedBrowsers && typeof raw.pairedBrowsers === "object") {
+        for (const [prefix, val] of Object.entries(raw.pairedBrowsers)) {
+          const parsed = PairedBrowserSchema.safeParse(val);
+          if (parsed.success) {
+            pairedBrowsers[prefix] = parsed.data;
+          }
+        }
+      }
+      const parsedCurrentTab = CurrentTabRefSchema.safeParse(raw.currentTab);
+      return {
+        origin: (
+          typeof raw.origin === "string" && raw.origin.trim()
+            ? raw.origin
+            : process.env.LOOPIN_ORIGIN || DEFAULT_ORIGIN
+        ).replace(/\/+$/, ""),
+        session: raw.session ?? null,
+        identity: parsedIdentity.success ? parsedIdentity.data : null,
+        pairedBrowsers,
+        currentTab: parsedCurrentTab.success ? parsedCurrentTab.data : null,
+      };
+    } catch {
+      return emptyConfig();
+    }
+  };
+
+  const save = (config: LoopinCliConfig): void => {
+    const dir = dirname(configPath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    try {
+      chmodSync(configPath, 0o600);
+    } catch {
+      // Best-effort on platforms where chmod is a no-op
+    }
+  };
+
+  const getOrCreateIdentity = async (): Promise<CliIdentity> => {
+    const cfg = load();
+    if (cfg.identity) return cfg.identity;
+    const identity = await generateCliIdentity();
+    save({ ...cfg, identity });
+    return identity;
+  };
+
+  return { load, save, getOrCreateIdentity };
+}
+
+export function createMemoryConfigStore(initial?: Partial<LoopinCliConfig>): ConfigStore {
+  let state: LoopinCliConfig = {
+    ...emptyConfig(initial?.origin),
+    ...initial,
+    pairedBrowsers: { ...(initial?.pairedBrowsers ?? {}) },
+  };
+  return {
+    load: () => ({
+      ...state,
+      pairedBrowsers: { ...state.pairedBrowsers },
+      currentTab: state.currentTab ? { ...state.currentTab } : null,
+    }),
+    save: (next) => {
+      state = {
+        ...next,
+        pairedBrowsers: { ...next.pairedBrowsers },
+        currentTab: next.currentTab ? { ...next.currentTab } : null,
+      };
+    },
+    getOrCreateIdentity: async () => {
+      if (state.identity) return state.identity;
+      const identity = await generateCliIdentity();
+      state = { ...state, identity };
+      return identity;
+    },
+  };
+}

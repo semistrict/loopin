@@ -46,6 +46,37 @@ importers:
         specifier: ^4.171.0
         version: 4.171.0(@types/node@22.20.7)(vitest@4.1.12(@types/node@22.20.7)(vite@8.4.1(@types/node@22.20.7)(esbuild@0.28.2)))
 
+  apps/cli:
+    dependencies:
+      '@bouncer/client':
+        specifier: ^0.6.0
+        version: 0.6.0
+      '@loopin/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.32.2
+        version: 1.32.2(zod@4.6.7)
+      '@noble/post-quantum':
+        specifier: ^0.7.1
+        version: 0.7.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.7
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+      vite:
+        specifier: ^8.4.1
+        version: 8.4.1(@types/node@22.20.7)(esbuild@0.28.2)
+      vitest:
+        specifier: ^4.1.0
+        version: 4.1.12(@types/node@22.20.7)(vite@8.4.1(@types/node@22.20.7)(esbuild@0.28.2))
+
   apps/extension:
     dependencies:
       '@bouncer/client':
@@ -82,6 +113,9 @@ importers:
 
   packages/protocol:
     dependencies:
+      '@noble/post-quantum':
+        specifier: ^0.7.1
+        version: 0.7.1
       zod:
         specifier: ^4.6.7
         version: 4.6.7

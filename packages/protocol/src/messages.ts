@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { CommandErrorSchema, TabCommandResultSchema, TabCommandSchema } from "./commands";
+import { EncryptedEnvelopeSchema } from "./e2ee";
+import { RelayErrorCodeSchema } from "./relay";
 
 export const AttachedTabSchema = z.object({
   tabKey: z.string().min(1),
@@ -75,6 +77,19 @@ export const ExtensionToServerMessageSchema = z.discriminatedUnion("type", [
     ok: z.literal(false),
     error: CommandErrorSchema,
   }),
+  z.object({
+    type: z.literal("tabs:clear_plaintext"),
+  }),
+  z.object({
+    type: z.literal("relay:response"),
+    envelope: EncryptedEnvelopeSchema,
+  }),
+  z.object({
+    type: z.literal("relay:error"),
+    envelopeId: z.string().min(8).max(128),
+    code: RelayErrorCodeSchema,
+    message: z.string(),
+  }),
 ]);
 
 export type ExtensionToServerMessage = z.infer<typeof ExtensionToServerMessageSchema>;
@@ -93,6 +108,10 @@ export const ServerToExtensionMessageSchema = z.discriminatedUnion("type", [
     commandId: z.string(),
     tabId: z.number().int().positive(),
     command: TabCommandSchema,
+  }),
+  z.object({
+    type: z.literal("relay:request"),
+    envelope: EncryptedEnvelopeSchema,
   }),
   z.object({
     type: z.literal("error"),

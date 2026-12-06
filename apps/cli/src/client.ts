@@ -1,0 +1,546 @@
+import { hostname } from "node:os";
+import { BouncerError, BouncerTokenClient, type TokenSession } from "@bouncer/client/token";
+import {
+  EncryptedRpcResponseSchema,
+  RelayPeersResponseSchema,
+  RelaySendResponseSchema,
+  formatKeyFingerprint,
+  openPairAckEnvelope,
+  openRpcResponseEnvelope,
+  parsePairingToken,
+  parseTabShareId,
+  sealPairHelloEnvelope,
+  sealRpcRequestEnvelope,
+  type CommandError,
+  type EncryptedEnvelope,
+  type EncryptedRpcRequest,
+  type EncryptedRpcResponse,
+  type EncryptedTabInfo,
+  type RelayPeerInfo,
+  type RelaySendResponse,
+  type TabCommand,
+  type TabCommandResult,
+} from "@loopin/protocol";
+import type { ConfigStore, PairedBrowser } from "./config";
+
+const SESSION_REFRESH_MARGIN_MS = 60_000;
+
+export interface ListedTab extends EncryptedTabInfo {
+  index: number;
+  browserPrefix: string;
+  browserName: string;
+}
+
+export interface TabsListOutcome {
+  onlinePeers: RelayPeerInfo[];
+  onlinePairedBrowsers: number;
+  unpairedOnlinePrefixes: string[];
+  currentShareId: string | null;
+  tabs: ListedTab[];
+}
+
+export type ExecuteCommandOutcome =
+  | {
+      ok: true;
+      browserPrefix: string;
+      tabId: number;
+      shareId: string;
+      result: TabCommandResult;
+    }
+  | {
+      ok: false;
+      error: CommandError;
+    };
+
+export interface LoopinRelayClientOptions {
+  store: ConfigStore;
+  origin?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export class LoopinRelayClient {
+  private readonly store: ConfigStore;
+  private readonly originOverride?: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: LoopinRelayClientOptions) {
+    this.store = options.store;
+    this.originOverride = options.origin?.replace(/\/+$/, "");
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  getOrigin(): string {
+    return this.originOverride ?? this.store.load().origin;
+  }
+
+  private bouncer(): BouncerTokenClient {
+    return new BouncerTokenClient({
+      appOrigin: this.getOrigin(),
+      fetch: this.fetchImpl,
+    });
+  }
+
+  async login(onDeviceCode: (info: { userCode: string; verificationUriComplete: string }) => void): Promise<TokenSession> {
+    const client = this.bouncer();
+    const start = await client.startDeviceLogin();
+    onDeviceCode({
+      userCode: start.userCode,
+      verificationUriComplete: start.verificationUriComplete,
+    });
+    const session = await client.pollDeviceLogin({
+      deviceToken: start.deviceToken,
+      interval: start.interval,
+    });
+    const cfg = this.store.load();
+    this.store.save({ ...cfg, origin: this.getOrigin(), session });
+    // Ensure post-quantum identity exists immediately on login.
+    await this.store.getOrCreateIdentity();
+    return session;
+  }
+
+  async logout(): Promise<void> {
+    const cfg = this.store.load();
+    if (cfg.session) {
+      try {
+        await this.bouncer().logout(cfg.session.token);
+      } catch {
+        // Best-effort remote revocation
+      }
+    }
+    this.store.save({ ...cfg, session: null });
+  }
+
+  async ensureValidSession(): Promise<TokenSession> {
+    const cfg = this.store.load();
+    const session = cfg.session;
+    if (!session) {
+      throw new Error("Not signed in. Run 'loopin login' first.");
+    }
+    if (session.refreshAt * 1000 - Date.now() > SESSION_REFRESH_MARGIN_MS) {
+      return session;
+    }
+    try {
+      const refreshed = await this.bouncer().refresh(session.token);
+      this.store.save({ ...cfg, session: refreshed });
+      return refreshed;
+    } catch (err) {
+      if (err instanceof BouncerError && err.status !== undefined && err.status < 500) {
+        this.store.save({ ...cfg, session: null });
+        throw new Error("Your loopin session expired. Run 'loopin login' again.");
+      }
+      throw err;
+    }
+  }
+
+  async listOnlinePeers(): Promise<RelayPeerInfo[]> {
+    const session = await this.ensureValidSession();
+    const res = await this.fetchImpl(`${this.getOrigin()}/relay/peers`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${session.token}`,
+      },
+    });
+    if (res.status === 401) {
+      throw new Error("Session rejected by relay. Run 'loopin login' again.");
+    }
+    if (!res.ok) {
+      throw new Error(`Relay /relay/peers failed with HTTP ${res.status}`);
+    }
+    const parsed = RelayPeersResponseSchema.parse(await res.json());
+    return parsed.peers;
+  }
+
+  private async sendRelayEnvelope(
+    browserPrefix: string,
+    envelope: EncryptedEnvelope,
+    timeoutMs?: number,
+  ): Promise<RelaySendResponse> {
+    const session = await this.ensureValidSession();
+    const res = await this.fetchImpl(`${this.getOrigin()}/relay/send`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${session.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ browserPrefix, envelope, timeoutMs }),
+    });
+    if (res.status === 401) {
+      throw new Error("Session rejected by relay. Run 'loopin login' again.");
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`Relay /relay/send failed with HTTP ${res.status}${text ? `: ${text}` : ""}`);
+    }
+    return RelaySendResponseSchema.parse(await res.json());
+  }
+
+  async pair(tokenInput: string, cliName?: string): Promise<PairedBrowser> {
+    const parsed = parsePairingToken(tokenInput);
+    if (!parsed) {
+      throw new Error(
+        "Invalid pairing token. Copy the 'loopin pair lp2....' command from the loopin browser popup.",
+      );
+    }
+
+    const identity = await this.store.getOrCreateIdentity();
+    const label = (cliName?.trim() || hostname() || "loopin-cli").slice(0, 128);
+
+    const { envelope, responseKey } = await sealPairHelloEnvelope({
+      cliIdentity: identity,
+      browserKeyId: parsed.browserKeyId,
+      pairingSecret: parsed.pairingSecret,
+      cliName: label,
+    });
+
+    const relayRes = await this.sendRelayEnvelope(parsed.browserPrefix, envelope, 20_000);
+    if (!relayRes.ok) {
+      throw new Error(`Pairing failed [${relayRes.error.code}]: ${relayRes.error.message}`);
+    }
+
+    const ack = await openPairAckEnvelope({
+      envelope: relayRes.envelope,
+      expectedEnvelopeId: envelope.envelopeId,
+      expectedBrowserKeyId: parsed.browserKeyId,
+      expectedBrowserPrefix: parsed.browserPrefix,
+      cliKeyId: identity.keyId,
+      responseKey,
+    });
+
+    const fingerprint = await formatKeyFingerprint(ack.browserKeyId);
+    const paired: PairedBrowser = {
+      browserPrefix: ack.browserPrefix,
+      browserName: ack.browserName,
+      browserKeyId: ack.browserKeyId,
+      browserKemPublicKey: ack.browserKemPublicKey,
+      browserSignPublicKey: ack.browserSignPublicKey,
+      fingerprint,
+      pairedAt: Date.now(),
+    };
+
+    const cfg = this.store.load();
+    cfg.pairedBrowsers[paired.browserPrefix] = paired;
+    this.store.save(cfg);
+    return paired;
+  }
+
+  unpair(target: string | "all"): string[] {
+    const cfg = this.store.load();
+    if (target === "all") {
+      const removed = Object.keys(cfg.pairedBrowsers);
+      cfg.pairedBrowsers = {};
+      cfg.currentTab = null;
+      this.store.save(cfg);
+      return removed;
+    }
+    const prefix = target.trim().toLowerCase();
+    if (!cfg.pairedBrowsers[prefix]) return [];
+    delete cfg.pairedBrowsers[prefix];
+    if (cfg.currentTab?.browserPrefix === prefix) {
+      cfg.currentTab = null;
+    }
+    this.store.save(cfg);
+    return [prefix];
+  }
+
+  private async sendEncryptedRpc(
+    browser: PairedBrowser,
+    payload: EncryptedRpcRequest,
+    timeoutMs?: number,
+  ): Promise<EncryptedRpcResponse> {
+    const identity = await this.store.getOrCreateIdentity();
+    const { envelope, responseKey, kemCiphertextHashB64u } = await sealRpcRequestEnvelope({
+      cliIdentity: identity,
+      browserKeyId: browser.browserKeyId,
+      browserKemPublicKey: browser.browserKemPublicKey,
+      payload,
+    });
+
+    const relayRes = await this.sendRelayEnvelope(browser.browserPrefix, envelope, timeoutMs);
+    if (!relayRes.ok) {
+      if (relayRes.error.code === "PEER_OFFLINE") {
+        return {
+          type: "tab:command:error",
+          error: {
+            code: "EXTENSION_OFFLINE",
+            message: relayRes.error.message,
+          },
+        };
+      }
+      if (relayRes.error.code === "PEER_DISCONNECTED") {
+        return {
+          type: "tab:command:error",
+          error: {
+            code: "EXTENSION_DISCONNECTED",
+            message: relayRes.error.message,
+          },
+        };
+      }
+      if (relayRes.error.code === "RELAY_TIMEOUT") {
+        return {
+          type: "tab:command:error",
+          error: {
+            code: "COMMAND_TIMEOUT",
+            message: relayRes.error.message,
+          },
+        };
+      }
+      return {
+        type: "tab:command:error",
+        error: {
+          code: "EXECUTION_FAILED",
+          message: `[${relayRes.error.code}] ${relayRes.error.message}`,
+        },
+      };
+    }
+
+    const opened = await openRpcResponseEnvelope<unknown>({
+      envelope: relayRes.envelope,
+      expectedEnvelopeId: envelope.envelopeId,
+      expectedBrowserKeyId: browser.browserKeyId,
+      browserSignPublicKey: browser.browserSignPublicKey,
+      cliKeyId: identity.keyId,
+      kemCiphertextHashB64u,
+      responseKey,
+    });
+
+    return EncryptedRpcResponseSchema.parse(opened.payload);
+  }
+
+  async listTabs(): Promise<TabsListOutcome> {
+    const cfg = this.store.load();
+    const onlinePeers = await this.listOnlinePeers();
+    const onlinePaired: PairedBrowser[] = [];
+    const unpairedOnlinePrefixes: string[] = [];
+
+    for (const peer of onlinePeers) {
+      const paired = cfg.pairedBrowsers[peer.browserPrefix];
+      if (paired) {
+        onlinePaired.push(paired);
+      } else {
+        unpairedOnlinePrefixes.push(peer.browserPrefix);
+      }
+    }
+
+    const results = await Promise.all(
+      onlinePaired.map(async (browser) => {
+        const res = await this.sendEncryptedRpc(browser, { type: "tabs:list" });
+        return { browser, res };
+      }),
+    );
+
+    const tabs: ListedTab[] = [];
+    for (const { res } of results) {
+      if (res.type !== "tabs:list") continue;
+      for (const tab of res.tabs) {
+        tabs.push({
+          ...tab,
+          index: tabs.length,
+          browserPrefix: res.browserPrefix,
+          browserName: res.browserName,
+        });
+      }
+    }
+
+    let currentShareId = cfg.currentTab?.shareId ?? null;
+    if (currentShareId && !tabs.some((t) => t.shareId === currentShareId)) {
+      currentShareId = null;
+    }
+    if (!currentShareId && tabs.length > 0) {
+      const fallback = tabs.find((t) => t.activeTabGranted) ?? tabs[0]!;
+      currentShareId = fallback.shareId;
+    }
+
+    return {
+      onlinePeers,
+      onlinePairedBrowsers: onlinePaired.length,
+      unpairedOnlinePrefixes,
+      currentShareId,
+      tabs,
+    };
+  }
+
+  async selectTab(target: number | string): Promise<{
+    ok: true;
+    tab: ListedTab;
+    tabsOutcome: TabsListOutcome;
+  } | {
+    ok: false;
+    message: string;
+  }> {
+    const listed = await this.listTabs();
+    let chosen: ListedTab | undefined;
+
+    if (typeof target === "number") {
+      chosen = listed.tabs[target];
+    } else {
+      const trimmed = target.trim();
+      const asNum = /^\d+$/.test(trimmed) ? Number(trimmed) : null;
+      if (asNum !== null && listed.tabs[asNum]) {
+        chosen = listed.tabs[asNum];
+      } else {
+        const parsedShare = parseTabShareId(trimmed);
+        if (parsedShare) {
+          chosen = listed.tabs.find(
+            (t) => t.browserPrefix === parsedShare.browserPrefix && t.tabId === parsedShare.tabId,
+          );
+        } else {
+          chosen = listed.tabs.find((t) => t.url === trimmed);
+        }
+      }
+    }
+
+    if (!chosen) {
+      return {
+        ok: false,
+        message:
+          listed.tabs.length === 0
+            ? listed.onlinePairedBrowsers === 0
+              ? "No paired browsers are connected. Pair your browser with 'loopin pair <token>' first."
+              : "No shared tabs available."
+            : `Tab ${JSON.stringify(target)} not found among ${listed.tabs.length} shared tab(s).`,
+      };
+    }
+
+    const cfg = this.store.load();
+    cfg.currentTab = {
+      browserPrefix: chosen.browserPrefix,
+      tabId: chosen.tabId,
+      shareId: chosen.shareId,
+    };
+    this.store.save(cfg);
+
+    return {
+      ok: true,
+      tab: chosen,
+      tabsOutcome: { ...listed, currentShareId: chosen.shareId },
+    };
+  }
+
+  async executeCommand(
+    command: TabCommand,
+    options: { tab?: string; timeoutMs?: number } = {},
+  ): Promise<ExecuteCommandOutcome> {
+    const cfg = this.store.load();
+    let targetBrowser: PairedBrowser | undefined;
+    let targetTabId: number | undefined;
+    let targetTabUrl: string | undefined;
+
+    if (options.tab) {
+      const trimmed = options.tab.trim();
+      const shareRef = parseTabShareId(trimmed);
+      if (shareRef) {
+        targetBrowser = cfg.pairedBrowsers[shareRef.browserPrefix];
+        if (!targetBrowser) {
+          return {
+            ok: false,
+            error: {
+              code: "EXTENSION_OFFLINE",
+              message: `Browser '${shareRef.browserPrefix}' is not paired with this CLI. Run 'loopin pair <token>' from that browser's loopin popup.`,
+            },
+          };
+        }
+        targetTabId = shareRef.tabId;
+      } else {
+        const listed = await this.listTabs();
+        const asIndex = /^\d+$/.test(trimmed) ? Number(trimmed) : null;
+        const matched =
+          (asIndex !== null ? listed.tabs[asIndex] : undefined) ??
+          listed.tabs.find((t) => t.url === trimmed);
+        if (!matched) {
+          return {
+            ok: false,
+            error: {
+              code: "TAB_NOT_FOUND",
+              message: `Tab ${JSON.stringify(trimmed)} is not shared in any online paired browser.`,
+            },
+          };
+        }
+        targetBrowser = cfg.pairedBrowsers[matched.browserPrefix];
+        targetTabId = matched.tabId;
+      }
+    } else if (cfg.currentTab && cfg.pairedBrowsers[cfg.currentTab.browserPrefix]) {
+      targetBrowser = cfg.pairedBrowsers[cfg.currentTab.browserPrefix];
+      targetTabId = cfg.currentTab.tabId;
+    } else {
+      const listed = await this.listTabs();
+      if (listed.tabs.length === 0) {
+        return {
+          ok: false,
+          error:
+            listed.onlinePairedBrowsers === 0
+              ? {
+                  code: "EXTENSION_OFFLINE",
+                  message:
+                    "No paired browser extension is connected. Run 'loopin pair <token>' using a pairing code from the loopin popup.",
+                }
+              : {
+                  code: "TAB_NOT_FOUND",
+                  message:
+                    "No browser tab is shared. Open the loopin extension popup on a tab and switch it on.",
+                },
+        };
+      }
+      const chosen = listed.tabs.find((t) => t.activeTabGranted) ?? listed.tabs[0]!;
+      targetBrowser = cfg.pairedBrowsers[chosen.browserPrefix];
+      targetTabId = chosen.tabId;
+    }
+
+    if (!targetBrowser) {
+      return {
+        ok: false,
+        error: {
+          code: "EXTENSION_OFFLINE",
+          message: "No paired browser available. Run 'loopin pair <token>' first.",
+        },
+      };
+    }
+
+    const rpcRes = await this.sendEncryptedRpc(
+      targetBrowser,
+      {
+        type: "tab:command",
+        tabId: targetTabId,
+        tabUrl: targetTabUrl,
+        command,
+      },
+      options.timeoutMs,
+    );
+
+    if (rpcRes.type === "tab:command:result") {
+      const latest = this.store.load();
+      latest.currentTab = {
+        browserPrefix: targetBrowser.browserPrefix,
+        tabId: rpcRes.tabId,
+        shareId: rpcRes.shareId,
+      };
+      this.store.save(latest);
+      return {
+        ok: true,
+        browserPrefix: targetBrowser.browserPrefix,
+        tabId: rpcRes.tabId,
+        shareId: rpcRes.shareId,
+        result: rpcRes.result,
+      };
+    }
+
+    if (rpcRes.type === "tab:command:error") {
+      // If cached currentTab is no longer shared and caller didn't explicitly pick a tab,
+      // clear currentTab and retry once against any live shared tab.
+      if (!options.tab && cfg.currentTab && rpcRes.error.code === "TAB_NOT_FOUND") {
+        const latest = this.store.load();
+        latest.currentTab = null;
+        this.store.save(latest);
+        return this.executeCommand(command, { timeoutMs: options.timeoutMs });
+      }
+      return { ok: false, error: rpcRes.error };
+    }
+
+    return {
+      ok: false,
+      error: {
+        code: "EXECUTION_FAILED",
+        message: "Unexpected response type from browser extension",
+      },
+    };
+  }
+}

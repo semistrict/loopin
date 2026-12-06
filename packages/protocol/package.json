@@ -15,6 +15,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@noble/post-quantum": "^0.7.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {

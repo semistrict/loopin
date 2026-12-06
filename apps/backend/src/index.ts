@@ -1,5 +1,5 @@
 import { BouncerError, createBouncerClientCache } from "@bouncer/client";
-import { formatTabShareId, parseTabShareId } from "@loopin/protocol";
+import { RelaySendRequestSchema, formatTabShareId, parseTabShareId } from "@loopin/protocol";
 import { createBouncerClient, mcpResourceUri } from "./auth";
 import { renderLandingHtml, renderPrivacyHtml } from "./landing";
 import { handleMcpRequest } from "./mcp";
@@ -150,6 +150,57 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
           const stub = env.USER_DO.getByName(auth.user.sub);
           const mcpResponse = await handleMcpRequest(request, stub, auth.user.sub);
           return withCors(request, mcpResponse);
+        }
+
+        // ---------------------------------------------------------------------
+        // End-to-End Encrypted Dumb Relay Endpoints (CLI <-> Extension)
+        // ---------------------------------------------------------------------
+        if (request.method === "GET" && pathname === "/relay/peers") {
+          const { user } = await bouncer.getSession(request);
+          if (!user) {
+            return jsonResponse(
+              request,
+              { error: "session_ended", message: "Missing or expired loopin session" },
+              401,
+            );
+          }
+          const stub = env.USER_DO.getByName(user.sub);
+          const peers = await stub.listRelayPeers();
+          return jsonResponse(request, { peers });
+        }
+
+        if (request.method === "POST" && pathname === "/relay/send") {
+          const { user } = await bouncer.getSession(request);
+          if (!user) {
+            return jsonResponse(
+              request,
+              { error: "session_ended", message: "Missing or expired loopin session" },
+              401,
+            );
+          }
+
+          let rawBody: unknown;
+          try {
+            rawBody = await request.json();
+          } catch {
+            return jsonResponse(request, { error: "invalid_json", message: "Invalid JSON body" }, 400);
+          }
+
+          const parsed = RelaySendRequestSchema.safeParse(rawBody);
+          if (!parsed.success) {
+            return jsonResponse(
+              request,
+              {
+                error: "invalid_request",
+                message: parsed.error.issues[0]?.message ?? "Invalid relay request",
+              },
+              400,
+            );
+          }
+
+          const stub = env.USER_DO.getByName(user.sub);
+          const result = await stub.relayEnvelope(parsed.data);
+          return jsonResponse(request, result);
         }
 
         // ---------------------------------------------------------------------

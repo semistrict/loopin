@@ -2,8 +2,9 @@
 
 Modern TypeScript pnpm monorepo for a Playwright-MCP-compatible AI agent browser-tab controller:
 
-- **Chrome MV3 Extension (`apps/extension`)**: strictly uses `activeTab` + `scripting` + `storage` with **zero `host_permissions`** and a pure-JS AST interpreter (`acorn`) for CSP-safe `browser_evaluate`.
-- **Cloudflare Workers + Per-User Durable Object MCP Server (`apps/backend`)**: Streamable HTTP MCP server (`POST /mcp`) + RFC 9728 Protected Resource metadata (`/.well-known/oauth-protected-resource`) backed by a per-user SQLite `UserDO` with WebSocket Hibernation.
+- **Chrome MV3 Extension (`apps/extension`)**: strictly uses `activeTab` + `scripting` + `storage` with **zero `host_permissions`**, a pure-JS AST interpreter (`acorn`) for CSP-safe `browser_evaluate`, and an optional **End-to-end encrypted (CLI only)** mode.
+- **Open-Source Post-Quantum E2EE CLI & Local MCP Bridge (`apps/cli`)**: optional local CLI (`loopin snapshot`, `loopin click`, `loopin tabs`, etc.) and local stdio MCP server (`loopin mcp`). Uses CNSA 2.0 Level 5 + hybrid post-quantum E2EE (**ML-KEM-1024 + P-384** hybrid KEM, **ML-DSA-87** mutual signatures, **HKDF-SHA-384**, **AES-256-GCM**) with out-of-band pairing (`lp2.<prefix>.<keyId>.<secret>`), turning the Cloudflare backend into a blind ciphertext relay.
+- **Cloudflare Workers + Per-User Durable Object (`apps/backend`)**: Streamable HTTP MCP server (`POST /mcp`) + blind E2EE relay (`GET /relay/peers`, `POST /relay/send`) + RFC 9728 Protected Resource metadata (`/.well-known/oauth-protected-resource`) backed by a per-user SQLite `UserDO` with WebSocket Hibernation.
 - **Bouncer OAuth 2.1 Authentication (`https://bouncer.semistrict.com`)**:
   - Extension signs in via RFC 8628 Device Flow (`@bouncer/client`).
   - MCP clients (Claude Code, Cursor, Codex, etc.) authenticate via Bouncer OAuth 2.1 (DCR / CIMD / static `client_credentials`) and send ML-DSA-65 `at+jwt` access tokens verified via `verifyAccessToken()` from `@bouncer/client`.
@@ -13,9 +14,10 @@ Modern TypeScript pnpm monorepo for a Playwright-MCP-compatible AI agent browser
 
 ```text
 packages/
-  protocol/     # @loopin/protocol — shared Playwright-MCP command, result, WS, and auth schemas
+  protocol/     # @loopin/protocol — shared Playwright-MCP command, PQ E2EE crypto, relay, WS, and auth schemas
 apps/
-  backend/      # @loopin/backend — Cloudflare Worker MCP server + per-user SQLite UserDO
+  backend/      # @loopin/backend — Cloudflare Worker MCP server + blind E2EE relay + per-user SQLite UserDO
+  cli/          # @loopin/cli — open-source post-quantum E2EE CLI (`loopin`) and local stdio MCP bridge (`loopin mcp`)
   extension/    # @loopin/extension — Chrome MV3 extension (activeTab only, no host_permissions)
 ```
 
@@ -46,6 +48,27 @@ pnpm test
 3. Load `~/.loopin/extension` once as an unpacked extension at `chrome://extensions`. To update it, run the command again from any worktree and reload loopin there. The manifest's `key` gives the build the published extension's ID wherever its directory is: the one origin the backend's `/auth` routes answer (`EXTENSION_ORIGINS`). `pnpm dev:extension` watches into `apps/extension/dist` instead, for a build you load from the worktree you are working in.
 4. Open the loopin popup on any webpage, click **Sign in**, then switch on **This tab**.
 5. Click **Copy** and paste the short share link (e.g. `https://loopin.semistrict.com/tab/k3v`) into your agent. The link serves agent instructions; its ID is this browser's one-character prefix plus the Chrome tab ID in base32.
+
+### Optional Post-Quantum End-to-End Encrypted CLI (Blind Relay Mode)
+
+If you want the Cloudflare backend to act strictly as a blind ciphertext proxy (unable to read URLs, titles, snapshots, screenshots, clicks, or typed text):
+
+1. Build and sign in with the open-source CLI:
+
+   ```bash
+   pnpm --filter @loopin/cli build
+   node apps/cli/dist/cli.js login
+   ```
+
+2. Open the loopin extension popup, switch on **Encrypted CLI only** (this blocks hosted `/mcp` commands and stops sending plaintext tab URLs/titles to Cloudflare), and click **Pair CLI**.
+3. Copy and run the one-time pairing command (`loopin pair lp2....`). The pairing secret never touches Cloudflare and binds the browser's **ML-KEM-1024 + P-384** and **ML-DSA-87** public keys via a SHA-384 commitment.
+4. Use either direct CLI subcommands or the local stdio MCP server:
+
+   ```bash
+   loopin tabs
+   loopin snapshot
+   loopin mcp    # Local stdio Playwright-MCP server over PQ E2EE (e.g. `claude mcp add loopin -- loopin mcp`)
+   ```
 
 ### Deploying Everything
 
