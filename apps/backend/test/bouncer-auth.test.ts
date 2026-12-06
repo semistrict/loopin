@@ -98,6 +98,45 @@ describe("MCP protected resource metadata", () => {
   });
 });
 
+describe("/mcp bearer auth", () => {
+  function mcpToolsList(token: string): Request<unknown, IncomingRequestCfProperties> {
+    return new Request(`${env.BOUNCER_ORIGIN}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }) as Request<unknown, IncomingRequestCfProperties>;
+  }
+
+  it("accepts an opaque bat_ access token by introspecting it with the app token", async () => {
+    const bouncer = await createTestBouncerIdentity();
+    const handler = createAppHandler({ fetchImpl: bouncer.mockFetch });
+
+    const res = await handler.fetch!(mcpToolsList(bouncer.issueOpaqueAccessToken("usr_opaque")), env, ctx);
+    expect(res.status).toBe(200);
+    expect(bouncer.introspectionRequests).toHaveLength(1);
+    expect(bouncer.introspectionRequests[0]!.authorization).toBe("Bearer bapp_test");
+    expect(bouncer.introspectionRequests[0]!.form.get("resource")).toBe(`${env.BOUNCER_ORIGIN}/mcp`);
+    // The app token came from a client_credentials grant signed with loopin's origin key.
+    const appTokenRequest = bouncer.tokenRequests.find((f) => f.get("grant_type") === "client_credentials");
+    expect(appTokenRequest?.get("client_assertion_type")).toBe(CLIENT_ASSERTION_TYPE);
+  });
+
+  it("rejects an opaque token Bouncer reports inactive", async () => {
+    const bouncer = await createTestBouncerIdentity();
+    const handler = createAppHandler({ fetchImpl: bouncer.mockFetch });
+
+    const res = await handler.fetch!(mcpToolsList("bat_unknown"), env, ctx);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("WWW-Authenticate")).toBe(
+      `Bearer error="invalid_token", error_description="The access token is invalid or expired", resource_metadata="${env.BOUNCER_ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
+    );
+  });
+});
+
 describe("extension token-mode session", () => {
   it("answers CORS preflights for the published extension only", async () => {
     const bouncer = await createTestBouncerIdentity();

@@ -24,9 +24,11 @@ export function tokenResponse(idToken: string, refreshToken: string): Response {
 
 /**
  * A stand-in Bouncer for tests: an ML-DSA-65 signing key (ID and access tokens), an ML-KEM-768
- * policy encryption key, and a `fetch` serving its JWKS, device authorization, and token
- * endpoints. Device codes approved with `approveDevice` complete at `/oauth/token`; any other
- * token request goes to `onTokenRequest` (default: `invalid_grant`).
+ * policy encryption key, and a `fetch` serving its JWKS, device authorization, token, and
+ * introspection endpoints. Device codes approved with `approveDevice` complete at `/oauth/token`,
+ * as does the app's `client_credentials` grant (its app token); any other token request goes to
+ * `onTokenRequest` (default: `invalid_grant`). Opaque access tokens from `issueOpaqueAccessToken`
+ * are active at `/oauth/introspect` for the app token.
  */
 export async function createTestBouncerIdentity(
   options: { onTokenRequest?: (form: URLSearchParams) => Response | Promise<Response> } = {},
@@ -116,6 +118,32 @@ export async function createTestBouncerIdentity(
   }
 
   const tokenRequests: URLSearchParams[] = [];
+  const APP_TOKEN = "bapp_test";
+  /** Opaque access token -> its introspection claims. */
+  const opaqueTokens = new Map<string, Record<string, unknown>>();
+  const introspectionRequests: Array<{ authorization: string | null; form: URLSearchParams }> = [];
+
+  /** Mints an opaque `bat_` access token for `sub`, issued for loopin's MCP resource. */
+  function issueOpaqueAccessToken(sub: string): string {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const token = `bat_${crypto.randomUUID()}`;
+    opaqueTokens.set(token, {
+      iss: env.BOUNCER_ISSUER,
+      aud: `${env.BOUNCER_ORIGIN}/mcp`,
+      sub,
+      client_id: "dcr_test_client",
+      scope: "openid",
+      actor_type: "user",
+      role: "member",
+      roles: ["member"],
+      permissions: [],
+      app_role: "member",
+      iat: nowSec,
+      exp: nowSec + 3600,
+    });
+    return token;
+  }
+
   /** user_code -> device_code for every device login started, and device_code -> approving sub. */
   const deviceCodes = new Map<string, string>();
   const approvals = new Map<string, string>();
@@ -131,6 +159,9 @@ export async function createTestBouncerIdentity(
     if (form.get("grant_type") === DEVICE_GRANT) {
       const sub = approvals.get(form.get("device_code") ?? "");
       return sub ? tokenResponse(signIdToken(sub), `rt_${sub}`) : oauthError("authorization_pending");
+    }
+    if (form.get("grant_type") === "client_credentials") {
+      return Response.json({ access_token: APP_TOKEN, token_type: "Bearer", expires_in: 600 });
     }
     return options.onTokenRequest ? options.onTokenRequest(form) : oauthError("invalid_grant");
   }
@@ -153,6 +184,18 @@ export async function createTestBouncerIdentity(
         interval: 5,
       });
     }
+    if (pathname === "/oauth/introspect") {
+      const form = new URLSearchParams(await request.text());
+      const authorization = request.headers.get("Authorization");
+      introspectionRequests.push({ authorization, form });
+      if (authorization !== `Bearer ${APP_TOKEN}`) return oauthError("invalid_client", 401);
+      const claims = opaqueTokens.get(form.get("token") ?? "");
+      return Response.json(
+        claims && claims.aud === form.get("resource")
+          ? { active: true, token_type: "Bearer", ...claims }
+          : { active: false },
+      );
+    }
     if (pathname === "/oauth/token") {
       const form = new URLSearchParams(await request.text());
       tokenRequests.push(form);
@@ -167,7 +210,9 @@ export async function createTestBouncerIdentity(
     signAccessToken,
     unsealPolicy,
     approveDevice,
+    issueOpaqueAccessToken,
     tokenRequests,
+    introspectionRequests,
     mockFetch,
   };
 }
