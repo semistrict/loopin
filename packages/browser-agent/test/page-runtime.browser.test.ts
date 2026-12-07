@@ -1,40 +1,22 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { chromium, type Browser } from "playwright-core";
-import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PAGE_RUNTIME_FILE_NAME, pageRuntimeViteConfig } from "../build/page-runtime-vite";
 import { PAGE_RUNTIME_VERSION, STOP_EVENT_NAME } from "../src/page/runtime-api";
-import type { TabSharingModel } from "../src/platform";
 import { createEvaluatePageScripting, type EvaluateInPage } from "../src/tabs/evaluate-page-scripting";
+import { buildPageRuntime } from "./page-bundles";
 
-const outDirs: string[] = [];
 /** The runtime as a `"chosen"` host (the Chrome extension) builds it; most tests use this one. */
 let runtimeJs: string;
 /** The runtime as an `"everyTab"` host (the Mac app) builds it. */
 let everyTabRuntimeJs: string;
 let browser: Browser;
 
-async function buildRuntime(tabSharing: TabSharingModel): Promise<string> {
-  const outDir = mkdtempSync(join(tmpdir(), "loopin-runtime-"));
-  outDirs.push(outDir);
-  await build({
-    ...pageRuntimeViteConfig({ outDir, emptyOutDir: true, tabSharing }),
-    configFile: false,
-    logLevel: "silent",
-  });
-  return readFileSync(join(outDir, PAGE_RUNTIME_FILE_NAME), "utf8");
-}
-
 beforeAll(async () => {
-  [runtimeJs, everyTabRuntimeJs] = await Promise.all([buildRuntime("chosen"), buildRuntime("everyTab")]);
+  [runtimeJs, everyTabRuntimeJs] = await Promise.all([buildPageRuntime("chosen"), buildPageRuntime("everyTab")]);
   browser = await chromium.launch();
 }, 60_000);
 
 afterAll(async () => {
   await browser?.close();
-  for (const outDir of outDirs) rmSync(outDir, { recursive: true, force: true });
 });
 
 describe("page runtime & on-page visual indicator", () => {

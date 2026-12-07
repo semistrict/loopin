@@ -6,7 +6,7 @@ import type { CommandError, TabCommandResult } from "@loopin/protocol";
 import type { ActivityKind } from "../state/activity";
 
 /** Bump whenever {@link LoopinPageRuntime} changes, so stale runtimes in open tabs get replaced. */
-export const PAGE_RUNTIME_VERSION = 6;
+export const PAGE_RUNTIME_VERSION = 7;
 
 /**
  * DOM event the runtime dispatches on `window` when the user presses Stop in the page overlay.
@@ -15,6 +15,24 @@ export const PAGE_RUNTIME_VERSION = 6;
 export const STOP_EVENT_NAME = "__loopin_user_stop__";
 
 export type RuntimeActionResult<T = { ok: true }> = T | { ok: false; error: CommandError };
+
+/** A rectangle in CSS pixels, relative to the viewport's top-left corner. */
+export interface ViewportRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Where an element sits in a viewport capture taken right after `prepareElementCapture`. */
+export interface ElementCapture {
+  /** The visible part of the element. */
+  clip: ViewportRect;
+  /** The viewport's size: a capture spans exactly this, at whatever pixel density. */
+  viewport: { width: number; height: number };
+  /** Whether part of the element lies outside the viewport, and so outside `clip`. */
+  truncated: boolean;
+}
 
 export interface LoopinPageRuntime {
   version: number;
@@ -42,6 +60,8 @@ export interface LoopinPageRuntime {
     ref: string | null,
     label?: string,
   ): Promise<RuntimeActionResult<{ ok: true; valueJson: string }>>;
+  /** Scrolls the element into view and reports where a viewport capture will show it. */
+  prepareElementCapture(ref: string): RuntimeActionResult<{ ok: true; capture: ElementCapture }>;
   indicate(kind: ActivityKind, label: string): RuntimeActionResult;
   /** The agent says it has finished: shows its summary with a green check until the next command. */
   done(label: string): RuntimeActionResult;

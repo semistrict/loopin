@@ -125,7 +125,7 @@ pnpm run deploy:extension # Build dist + .zip/.crx + upload & submit to CWS
 - `browser_type` — Type text into an editable element (`submit`, `slowly`)
 - `browser_press_key` — Press a keyboard key
 - `browser_navigate` / `browser_navigate_back` / `browser_navigate_forward` — Navigate the shared tab (same-origin navigations keep Chrome's `activeTab` grant and return a fresh snapshot; cross-origin navigations revoke it until the user clicks loopin once)
-- `browser_take_screenshot` — Capture the visible viewport as an MCP image (`png` or `jpeg`)
+- `browser_take_screenshot` — Capture the visible viewport, or one element by `ref` (scrolled into view), as an MCP image (`png` or `jpeg`)
 - `browser_wait_for` — Wait for time, text to appear, or text to disappear
 - `browser_evaluate` — Evaluate JavaScript on the page or a target `ref` using loopin's zero-`eval` JS-in-JS AST interpreter
 - `browser_done` — Tell the user you have finished in the tab: the page shows a green ✓ with your optional `message` (e.g. "Token created") and the toolbar badge reads `DONE`; any later command clears it

@@ -7,6 +7,8 @@
  * clean Upgrade Required response.
  */
 
+import type { TabCommand } from "./commands";
+
 export const EXTENSION_ID = "bckkdkglbcghhkppcpdigcpgjccdggig" as const;
 
 export const EXTENSION_STORE_URL =
@@ -193,6 +195,39 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
     supportsBrowserDone: true,
   },
 ] as const;
+
+/**
+ * The newest Chrome Web Store release that does not report its version on `/ws` (`?v=`). Every
+ * agent release after it does, so an unversioned connection is at most this release.
+ */
+export const LAST_UNVERSIONED_EXTENSION_VERSION = "0.7.0" as const;
+
+/** A command, or one of its options, that agent releases before `version` do not understand. */
+export interface CommandRequirement {
+  version: string;
+  /** What needs the newer release, for the error the agent sees. */
+  feature: string;
+}
+
+/**
+ * Which agent release `command` needs, or `null` when every supported release runs it as sent.
+ *
+ * Older releases parse commands with their own Zod schemas: an unknown command never runs, and an
+ * unknown option is stripped, so the command silently does less (a viewport screenshot instead of
+ * an element's). Callers that know the connected release refuse such commands up front.
+ */
+export function commandRequirement(command: TabCommand): CommandRequirement | null {
+  switch (command.type) {
+    case "browser_done":
+      return { version: "0.7.0", feature: "browser_done" };
+    case "browser_take_screenshot":
+      return command.ref === undefined
+        ? null
+        : { version: "0.8.0", feature: "browser_take_screenshot of an element (ref)" };
+    default:
+      return null;
+  }
+}
 
 export interface ExtensionVersionCheckInput {
   /** Value of the `?v=` query param if sent by the extension. */

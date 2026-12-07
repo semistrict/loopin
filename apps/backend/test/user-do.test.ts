@@ -104,7 +104,7 @@ describe("loopin MCP server & per-user UserDO", () => {
 
     // 2. Connect Alice's Chrome extension over /ws
     const wsRes = await handler.fetch!(
-      new Request(`http://127.0.0.1:8787/ws?session_token=${encodeURIComponent(aliceSession)}`, {
+      new Request(`http://127.0.0.1:8787/ws?session_token=${encodeURIComponent(aliceSession)}&v=0.8.0`, {
         headers: { Upgrade: "websocket" },
       }),
       env,
@@ -119,10 +119,26 @@ describe("loopin MCP server & per-user UserDO", () => {
       const msg = JSON.parse(event.data) as {
         type: string;
         commandId?: string;
-        command?: { type: string };
+        command?: { type: string; ref?: string };
       };
       if (msg.type === "command:dispatch" && msg.commandId) {
-        if (msg.command?.type === "browser_snapshot") {
+        if (msg.command?.type === "browser_take_screenshot" && msg.command.ref) {
+          extSocket.send(
+            JSON.stringify({
+              type: "command:response",
+              commandId: msg.commandId,
+              ok: true,
+              result: {
+                type: "screenshot",
+                mimeType: "image/png",
+                // Echo the ref, so the test sees which element was asked for. It must be real
+                // base64: the MCP SDK rejects image content that is not.
+                base64: btoa(msg.command.ref),
+                note: "The element does not fit in the viewport: the screenshot shows only its visible part.",
+              },
+            }),
+          );
+        } else if (msg.command?.type === "browser_snapshot") {
           extSocket.send(
             JSON.stringify({
               type: "command:response",
@@ -235,6 +251,25 @@ describe("loopin MCP server & per-user UserDO", () => {
       data: "AQID",
       mimeType: "image/jpeg",
     });
+
+    // An element screenshot reaches an extension that reports 0.8.0, ref and all
+    const elementShotRes = await handler.fetch!(
+      mcpPost(aliceAccessToken, {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "browser_take_screenshot", arguments: { element: "More information link", ref: "e2" } },
+      }),
+      env,
+      ctx,
+    );
+    const elementShotJson = (await elementShotRes.json()) as {
+      result: { content: Array<{ type: string; data?: string; text?: string }> };
+    };
+    expect(elementShotJson.result.content).toEqual([
+      { type: "image", data: btoa("e2"), mimeType: "image/png" },
+      { type: "text", text: "- Note: The element does not fit in the viewport: the screenshot shows only its visible part." },
+    ]);
 
     // 5. Bob's per-user DO is completely isolated (sees no connected extension)
     const bobRes = await handler.fetch!(

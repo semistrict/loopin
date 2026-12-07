@@ -46,7 +46,7 @@ Browser Commands (all encrypted end-to-end; Cloudflare acts strictly as a dumb r
   loopin navigate <url> [--tab <id>]
   loopin back [--tab <id>]
   loopin forward [--tab <id>]
-  loopin screenshot [--raw] [--out <file>] [--tab <id>]
+  loopin screenshot [--ref <ref>] [--element <desc>] [--raw] [--out <file>] [--tab <id>]
   loopin wait [--time <sec>] [--text <str>] [--text-gone <str>] [--tab <id>]
   loopin eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>]
   loopin done [<summary>] [--tab <id>]  Tell the user you have finished in this tab
@@ -102,6 +102,7 @@ function printCommandOutcome(
       } else {
         io.stdout(`data:${res.mimeType};base64,${res.base64}`);
       }
+      if (res.note) io.stdout(`\n${res.note}`);
       return 0;
 
     case "evaluate":
@@ -551,7 +552,12 @@ export async function runCli(
         const outFile = typeof parsed.values.out === "string" ? parsed.values.out : undefined;
         return printCommandOutcome(
           await client.executeCommand(
-            { type: "browser_take_screenshot", raw: parsed.values.raw === true ? true : undefined },
+            {
+              type: "browser_take_screenshot",
+              raw: parsed.values.raw === true ? true : undefined,
+              ref: typeof parsed.values.ref === "string" ? parsed.values.ref : undefined,
+              element: typeof parsed.values.element === "string" ? parsed.values.element : undefined,
+            },
             { tab: tabOpt },
           ),
           { json: jsonOpt, outFile },

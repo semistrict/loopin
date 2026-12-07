@@ -72,7 +72,11 @@ export function classifyCommand(command: TabCommand): { kind: ActivityKind; labe
     case "browser_snapshot":
       return { kind: "query", label: "Reading page" };
     case "browser_take_screenshot":
-      return { kind: "query", label: "Taking screenshot" };
+      if (command.ref === undefined) return { kind: "query", label: "Taking screenshot" };
+      return {
+        kind: "query",
+        label: command.element ? `Capturing "${truncateLabel(command.element, 20)}"` : "Capturing element",
+      };
     case "browser_wait_for":
       if (command.text) return { kind: "query", label: `Waiting for "${truncateLabel(command.text, 20)}"` };
       if (command.textGone) return { kind: "query", label: "Waiting for text to clear" };

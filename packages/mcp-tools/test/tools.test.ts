@@ -127,6 +127,15 @@ describe("formatCommandOutcome", () => {
     expect(single?.type === "text" && single.text).not.toContain("### Current tab");
   });
 
+  it("returns a screenshot as an image, followed by its note when it has one", () => {
+    const shot = { type: "screenshot", mimeType: "image/png", base64: "AQID" } as const;
+    const image = { type: "image", data: "AQID", mimeType: "image/png" };
+    expect(formatCommandOutcome({ ok: true, result: shot })).toEqual({ content: [image] });
+    expect(formatCommandOutcome({ ok: true, result: { ...shot, note: "Partly visible." } })).toEqual({
+      content: [image, { type: "text", text: "- Note: Partly visible." }],
+    });
+  });
+
   it("formats errors and done results", () => {
     expect(
       formatCommandOutcome({ ok: false, error: { code: "TAB_NOT_FOUND", message: "Stopped" } }),

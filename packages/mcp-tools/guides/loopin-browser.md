@@ -28,6 +28,7 @@ Extension access is `activeTab`: same-origin navigation keeps it, but a cross-or
 
 - `loopin --help` lists every command. Read with `snapshot` (`--interactive` to trim it) and act on its `[ref=eN]` refs; refs go stale after the page changes, so take a fresh snapshot.
 - Give every action an `--element "<label>"` the user can read: it shows next to the cursor on their screen ("Generate token", not "e14").
+- To see how something looks, `loopin screenshot --ref <ref> --out <file>` captures just that element; without `--ref` it captures the viewport.
 - Let the user complete passkeys, 2FA and payment confirmations themselves; wait with `loopin wait --text ...`.
 - When the task is done, `loopin done "<short summary>"`. The page shows a green check so the user knows they can take over.
 

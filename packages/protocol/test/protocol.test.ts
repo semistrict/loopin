@@ -48,6 +48,22 @@ describe("@loopin/protocol", () => {
     ).toBe(false);
   });
 
+  it("screenshots the viewport, or one element when given its ref", () => {
+    expect(TabCommandSchema.parse({ type: "browser_take_screenshot" })).toEqual({
+      type: "browser_take_screenshot",
+    });
+    expect(
+      TabCommandSchema.parse({ type: "browser_take_screenshot", element: "Pricing table", ref: "e7", raw: true }),
+    ).toEqual({ type: "browser_take_screenshot", element: "Pricing table", ref: "e7", raw: true });
+    expect(TabCommandSchema.parse({ type: "browser_take_screenshot", ref: "e7" })).toEqual({
+      type: "browser_take_screenshot",
+      ref: "e7",
+    });
+    const labelOnly = TabCommandSchema.safeParse({ type: "browser_take_screenshot", element: "Pricing table" });
+    expect(labelOnly.success).toBe(false);
+    expect(labelOnly.error?.issues[0]?.message).toContain("element requires ref");
+  });
+
   it("rejects invalid commands and non-http navigate URLs", () => {
     expect(TabCommandSchema.safeParse({ type: "browser_wait_for" }).success).toBe(false);
     expect(

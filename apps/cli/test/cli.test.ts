@@ -163,7 +163,7 @@ async function createMockDumbRelayAndBrowser() {
           result: {
             type: "screenshot",
             mimeType: "image/png",
-            base64: Buffer.from("PNG_BYTES").toString("base64"),
+            base64: Buffer.from(rpc.command.ref ? `PNG_OF_${rpc.command.ref}` : "PNG_BYTES").toString("base64"),
           },
         };
       } else {
@@ -281,6 +281,11 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       const shot = await run(["screenshot", "--raw", "--out", shotPath]);
       expect(shot.code).toBe(0);
       expect(readFileSync(shotPath, "utf8")).toBe("PNG_BYTES");
+
+      const elementShotPath = join(tmp, "button.png");
+      const elementShot = await run(["screenshot", "--ref", "e2", "--element", "Deploy", "--raw", "--out", elementShotPath]);
+      expect(elementShot.code).toBe(0);
+      expect(readFileSync(elementShotPath, "utf8")).toBe("PNG_OF_e2");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

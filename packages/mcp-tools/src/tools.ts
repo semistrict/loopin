@@ -111,7 +111,7 @@ const COMMAND_TOOLS: readonly CommandToolSpec[] = [
     schema: BrowserTakeScreenshotCommandSchema,
     title: "Take a screenshot",
     description:
-      "Take a screenshot of the current shared tab viewport. You can't perform actions based on the screenshot, use browser_snapshot for actions.",
+      "Take a screenshot of the current shared tab viewport, or of one element when given its ref. You can't perform actions based on the screenshot, use browser_snapshot for actions.",
     readOnly: true,
   },
   {

@@ -415,6 +415,41 @@ function createRuntime(): LoopinPageRuntime {
       }
     },
 
+    prepareElementCapture(ref) {
+      const target = resolveRef(ref);
+      if (!target) return notFound(ref);
+      const viewport = { width: window.innerWidth, height: window.innerHeight };
+      // Center an element that fits; otherwise show as much of it as fits, from its start.
+      const before = target.getBoundingClientRect();
+      target.scrollIntoView({
+        block: before.height <= viewport.height ? "center" : "start",
+        inline: before.width <= viewport.width ? "center" : "start",
+        behavior: "instant",
+      });
+      const rect = target.getBoundingClientRect();
+      const left = Math.max(0, rect.left);
+      const top = Math.max(0, rect.top);
+      const right = Math.min(viewport.width, rect.right);
+      const bottom = Math.min(viewport.height, rect.bottom);
+      if (right - left < 1 || bottom - top < 1) {
+        return {
+          ok: false,
+          error: {
+            code: "EXECUTION_FAILED",
+            message: `Ref "${ref}" (<${target.tagName.toLowerCase()}>) has no visible area to capture.`,
+          },
+        };
+      }
+      return {
+        ok: true,
+        capture: {
+          clip: { x: left, y: top, width: right - left, height: bottom - top },
+          viewport,
+          truncated: left > rect.left || top > rect.top || right < rect.right || bottom < rect.bottom,
+        },
+      };
+    },
+
     indicate(kind, label) {
       indicator.showActivity({ kind, label });
       return { ok: true };

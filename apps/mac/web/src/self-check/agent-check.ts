@@ -387,6 +387,30 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
     const backgroundYaml = await checks.run("command.snapshotBackground", async () => {
       return snapshotOf(await dispatch(tabB.tabId, { type: "browser_snapshot" }), "background snapshot").yaml;
     });
+    await checks.run("command.screenshotElementBackground", async () => {
+      const outcome = await dispatch(tabB.tabId, {
+        type: "browser_take_screenshot",
+        element: "Background button",
+        ref: refFor(backgroundYaml ?? "", "button", "Background button"),
+        raw: true,
+      });
+      assert(outcome.ok && outcome.result.type === "screenshot", JSON.stringify(outcome).slice(0, 300));
+      const button = await bridge.call("tabs.evaluate", {
+        tabId: tabB.tabId,
+        body: "const r = document.querySelector('button').getBoundingClientRect(); return { width: r.width, height: r.height };",
+        args: {},
+      });
+      assert(button !== null && typeof button === "object" && !Array.isArray(button), `button rect ${JSON.stringify(button)}`);
+      const css = { width: Number(button.width), height: Number(button.height) };
+      const { mimeType, base64 } = outcome.result;
+      artifacts["screenshot-element.png"] = base64;
+      const measured = await measureImage(base64, mimeType);
+      // The crop is the button at the snapshot's pixel density: its shape, at least its CSS size.
+      const aspect = { image: measured.width / measured.height, button: css.width / css.height };
+      assert(Math.abs(aspect.image - aspect.button) < 0.15, `aspect ${JSON.stringify(aspect)}`);
+      assert(measured.width >= css.width && measured.distinctColors > 1, `crop ${JSON.stringify(measured)}`);
+      return { mimeType, button: css, ...measured };
+    });
     await expectSnapshot(
       "command.clickInBackgroundTab",
       tabB.tabId,

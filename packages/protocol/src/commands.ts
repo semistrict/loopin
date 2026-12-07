@@ -97,13 +97,25 @@ export const BrowserNavigateForwardCommandSchema = z.object({
   type: z.literal("browser_navigate_forward"),
 });
 
-export const BrowserTakeScreenshotCommandSchema = z.object({
-  type: z.literal("browser_take_screenshot"),
-  raw: z
-    .boolean()
-    .optional()
-    .describe("Whether to return without compression (PNG format). Default is false (JPEG)."),
-});
+export const BrowserTakeScreenshotCommandSchema = z
+  .object({
+    type: z.literal("browser_take_screenshot"),
+    raw: z
+      .boolean()
+      .optional()
+      .describe("Whether to return without compression (PNG format). Default is false (JPEG)."),
+    element: elementField().optional(),
+    ref: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        "Exact element reference from the page snapshot. If provided, the screenshot shows only that element (scrolled into view); otherwise the whole viewport.",
+      ),
+  })
+  .refine((val) => val.element === undefined || val.ref !== undefined, {
+    message: "element requires ref: pass the ref of the element to capture",
+  });
 
 export const BrowserWaitForCommandSchema = z
   .object({
@@ -170,6 +182,7 @@ export const ScreenshotResultSchema = z.object({
   type: z.literal("screenshot"),
   mimeType: z.enum(["image/png", "image/jpeg"]),
   base64: z.string(),
+  note: z.string().optional(),
 });
 
 export const EvaluateResultSchema = z.object({

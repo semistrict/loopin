@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { PAGE_RUNTIME_VERSION } from "../src/page/runtime-api";
+import { PAGE_RUNTIME_VERSION, type ElementCapture } from "../src/page/runtime-api";
 import type { TabAccessModel } from "../src/platform";
 import { createPageRuntimeClient } from "../src/tabs/page-runtime-client";
 import { createTabCommandExecutor, type TabActionOutcome } from "../src/tabs/tab-actions";
+import type { CropToElement } from "../src/tabs/viewport-image";
 import { FakeBrowser } from "./fake-browser";
 
 const TAB = 42;
@@ -10,8 +11,14 @@ const TAB = 42;
 function setup(tabAccess: TabAccessModel, url = "https://github.com/settings/profile") {
   const browser = new FakeBrowser(tabAccess, PAGE_RUNTIME_VERSION);
   const tab = browser.openTab(TAB, url, "GitHub Settings");
-  const executor = createTabCommandExecutor(browser.platform, createPageRuntimeClient(browser.platform));
-  return { browser, tab, executor };
+  // Cropping needs a real canvas: element-screenshot.browser.test.ts covers it in Chromium.
+  const crops: Array<Parameters<CropToElement>> = [];
+  const crop: CropToElement = async (...args) => {
+    crops.push(args);
+    return "Q1JPUA==";
+  };
+  const executor = createTabCommandExecutor(browser.platform, createPageRuntimeClient(browser.platform), crop);
+  return { browser, tab, executor, crops };
 }
 
 function expectSnapshotOf(outcome: TabActionOutcome, url: string): void {
@@ -131,6 +138,59 @@ describe("page runtime sequencing", () => {
     expect(browser.callsTo("setOverlayHidden")).toEqual([]);
     // Only the post-capture indicator flash needs the runtime.
     expect(browser.injections).toEqual([TAB]);
+  });
+
+  it("captures an element losslessly, then crops it to the requested encoding", async () => {
+    const { browser, executor, crops } = setup("permanent");
+    const capture: ElementCapture = {
+      clip: { x: 10, y: 20, width: 100, height: 50 },
+      viewport: { width: 800, height: 600 },
+      truncated: false,
+    };
+    browser.runtime.prepareElementCapture = () => ({ ok: true, capture });
+
+    const outcome = await executor.execute(TAB, {
+      type: "browser_take_screenshot",
+      element: "Pricing table",
+      ref: "e7",
+    });
+
+    expect(outcome).toEqual({ ok: true, result: { type: "screenshot", mimeType: "image/jpeg", base64: "Q1JPUA==" } });
+    expect(browser.callsTo("prepareElementCapture").map((c) => c.args)).toEqual([["e7"]]);
+    expect(browser.screenshots).toEqual([{ tabId: TAB, format: "png", quality: undefined }]);
+    expect(crops).toEqual([["AQID", capture, { format: "jpeg", quality: 50 }]]);
+    expect(browser.callsTo("setOverlayHidden").map((c) => c.args)).toEqual([[true], [false]]);
+    expect(browser.callsTo("indicate").map((c) => c.args)).toEqual([["query", 'Capturing "Pricing table"']]);
+  });
+
+  it("says when an element screenshot shows only part of the element", async () => {
+    const { browser, executor, crops } = setup("permanent");
+    browser.runtime.prepareElementCapture = () => ({
+      ok: true,
+      capture: { clip: { x: 0, y: 0, width: 800, height: 600 }, viewport: { width: 800, height: 600 }, truncated: true },
+    });
+
+    const outcome = await executor.execute(TAB, { type: "browser_take_screenshot", ref: "e3", raw: true });
+
+    expect(outcome).toMatchObject({
+      ok: true,
+      result: { type: "screenshot", mimeType: "image/png", note: expect.stringContaining("only its visible part") },
+    });
+    expect(crops.map(([, , output]) => output)).toEqual([{ format: "png" }]);
+  });
+
+  it("reports an element it cannot find without capturing anything", async () => {
+    const { browser, executor, crops } = setup("permanent");
+    browser.runtime.prepareElementCapture = () => ({
+      ok: false,
+      error: { code: "ELEMENT_NOT_FOUND", message: 'Ref "e9" not found' },
+    });
+
+    const outcome = await executor.execute(TAB, { type: "browser_take_screenshot", ref: "e9" });
+
+    expect(outcome).toEqual({ ok: false, error: { code: "ELEMENT_NOT_FOUND", message: 'Ref "e9" not found' } });
+    expect(browser.screenshots).toEqual([]);
+    expect(crops).toEqual([]);
   });
 
   it("reports a closed tab as TAB_NOT_FOUND", async () => {

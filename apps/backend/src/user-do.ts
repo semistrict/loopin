@@ -1,7 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   BASE32_ALPHABET,
+  commandRequirement,
   ExtensionToServerMessageSchema,
+  LAST_UNVERSIONED_EXTENSION_VERSION,
   TabCommandResultSchema,
   formatTabShareId,
   isSemverAtLeast,
@@ -31,18 +33,21 @@ interface SocketAttachment {
 }
 
 /**
- * Returns true when the connected extension is definitely older than 0.7.0 (before `browser_done`
- * existed, so dispatching `browser_done` would be silently dropped by the extension's Zod schema
- * and hang until `COMMAND_TIMEOUT`).
+ * Returns true when the connected extension is definitely older than `required`, so a command
+ * needing that release would be dropped or stripped by the extension's Zod schema (see
+ * `commandRequirement`). Unknown versions get the benefit of the doubt.
  */
-function isKnownPreBrowserDoneExtension(att: SocketAttachment | null): boolean {
+function isKnownOlderThan(att: SocketAttachment | null, required: string): boolean {
   if (!att?.extensionVersion) return false;
   if (att.extensionVersionExplicit) {
-    return !isSemverAtLeast(att.extensionVersion, "0.7.0");
+    return !isSemverAtLeast(att.extensionVersion, required);
   }
-  // Unversioned `session_token` connections without a Bouncer device cert are pre-0.6.0
-  // (`0.3.0`–`0.5.1`), which cannot parse `browser_done`.
-  return !isSemverAtLeast(att.extensionVersion, "0.6.0") && !att.deviceCert;
+  // Unversioned connections are at most LAST_UNVERSIONED_EXTENSION_VERSION; `session_token` ones
+  // without a Bouncer device cert are pre-0.6.0 (`0.3.0`–`0.5.1`).
+  const predatesDeviceCerts = !isSemverAtLeast(att.extensionVersion, "0.6.0") && !att.deviceCert;
+  return predatesDeviceCerts
+    ? isSemverAtLeast(required, "0.6.0")
+    : !isSemverAtLeast(LAST_UNVERSIONED_EXTENSION_VERSION, required);
 }
 
 interface PendingWaiter {
@@ -478,10 +483,8 @@ export class UserDO extends DurableObject<Env> {
     }
 
     const socketAttachment = extensionSocket.deserializeAttachment() as SocketAttachment | null;
-    if (
-      request.command.type === "browser_done" &&
-      isKnownPreBrowserDoneExtension(socketAttachment)
-    ) {
+    const requirement = commandRequirement(request.command);
+    if (requirement && isKnownOlderThan(socketAttachment, requirement.version)) {
       return this.persistImmediateFailure(
         commandId,
         targetTab.tab_key,
@@ -489,8 +492,7 @@ export class UserDO extends DurableObject<Env> {
         request.command,
         {
           code: "UPGRADE_REQUIRED",
-          message:
-            "browser_done requires loopin Chrome extension v0.7.0 or newer. Ask the user to update the loopin extension.",
+          message: `${requirement.feature} requires loopin Chrome extension v${requirement.version} or newer. Ask the user to update the loopin extension.`,
         },
         now,
       );

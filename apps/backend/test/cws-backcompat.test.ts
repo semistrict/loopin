@@ -737,6 +737,24 @@ describe("Chrome Web Store release back-compat & upgrade ratchet", () => {
     };
     expect(doneJson.result.isError).not.toBe(true);
 
+    // Element screenshots (0.8.0) fail fast: 0.7.0 would strip the ref and capture the viewport
+    const elementShotRes = await handler.fetch!(
+      mcpPost(mcpToken, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "browser_take_screenshot", arguments: { element: "Heading", ref: "e1" } },
+      }),
+      env,
+      ctx,
+    );
+    const elementShotJson = (await elementShotRes.json()) as {
+      result: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    expect(elementShotJson.result.isError).toBe(true);
+    expect(elementShotJson.result.content[0]?.text).toContain("UPGRADE_REQUIRED");
+    expect(elementShotJson.result.content[0]?.text).toContain("v0.8.0 or newer");
+
     sock.close(1000, "done");
   });
 

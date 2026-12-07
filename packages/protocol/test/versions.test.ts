@@ -3,9 +3,11 @@ import {
   CWS_RELEASE_HISTORY,
   DEFAULT_MIN_EXTENSION_VERSION,
   EXTENSION_STORE_URL,
+  LAST_UNVERSIONED_EXTENSION_VERSION,
   ServerToExtensionMessageSchema,
   WS_CLOSE_UPGRADE_REQUIRED,
   checkExtensionVersion,
+  commandRequirement,
   compareSemver,
   isSemverAtLeast,
   parseSemver,
@@ -55,6 +57,22 @@ describe("semver & CWS release history", () => {
     expect(versions).toContain("0.6.0");
     expect(versions).toContain("0.6.1");
     expect(versions).toContain("0.7.0");
+  });
+
+  it("names the newest release that does not report its version", () => {
+    for (const release of CWS_RELEASE_HISTORY) {
+      expect(release.sendsVersionParam).toBe(!isSemverAtLeast(LAST_UNVERSIONED_EXTENSION_VERSION, release.version));
+    }
+    expect(CWS_RELEASE_HISTORY.map((r) => r.version)).toContain(LAST_UNVERSIONED_EXTENSION_VERSION);
+  });
+
+  it("names the release each command needs, down to its options", () => {
+    expect(commandRequirement({ type: "browser_snapshot" })).toBeNull();
+    expect(commandRequirement({ type: "browser_done" })).toEqual({ version: "0.7.0", feature: "browser_done" });
+    expect(commandRequirement({ type: "browser_take_screenshot", raw: true })).toBeNull();
+    expect(commandRequirement({ type: "browser_take_screenshot", ref: "e7" })).toMatchObject({
+      version: "0.8.0",
+    });
   });
 
   it("enforces the default 0.3.0 ratchet across every deployed CWS release profile", () => {

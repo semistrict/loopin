@@ -73,8 +73,10 @@ export function formatCommandOutcome(
       return textResult(lines.join("\n"));
     }
 
-    case "screenshot":
-      return { content: [{ type: "image", data: res.base64, mimeType: res.mimeType }] };
+    case "screenshot": {
+      const image = { type: "image" as const, data: res.base64, mimeType: res.mimeType };
+      return { content: res.note ? [image, { type: "text", text: `- Note: ${res.note}` }] : [image] };
+    }
 
     case "evaluate":
       return textResult(`- Result: ${res.valueJson}`);
