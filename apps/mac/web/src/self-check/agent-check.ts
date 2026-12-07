@@ -6,14 +6,13 @@
  * 2. Signed out: `get_state`, and a Bouncer device login whose verification page opens in a new
  *    tab, then is cancelled (completing it needs a human).
  * 3. Signed in against a fake backend: the page's `WebSocket` is replaced by `FakeBackend` and a
- *    stand-in device session is stored, so every `TabCommand` type runs through the core's real
- *    WebSocket dispatch (`command:dispatch` → `command:response`) on real tabs: the self-check
- *    fixture page, example.com and github.com (strict CSP).
+ *    stand-in device session is stored. Every tab is shared without being switched on, and
+ *    nothing can stop sharing one. Every `TabCommand` type runs through the core's real WebSocket
+ *    dispatch (`command:dispatch` → `command:response`) on real tabs: the self-check fixture page,
+ *    example.com and github.com (strict CSP).
  *    A second, background tab (a web view that is not on screen and renders no frames) gets a
  *    click, whose ghost-cursor glide must still end, and `browser_done`, whose summary the
- *    overlay must show.
- * 4. Leaves that second shared tab with the overlay showing, whose Stop button the app then
- *    clicks for real (`stopProbe`).
+ *    overlay must show, with no Stop button.
  *
  * The app runs a self-check with throwaway storage, so none of this touches the user's state.
  */
@@ -59,11 +58,10 @@ function standInDeviceSession() {
 
 /**
  * Installed in a tab's page world before loopin's runtime arrives: keeps the overlay's closed
- * shadow root reachable so the app can find the Stop button to click it like a user would, and
- * this check can read what the overlay's top bar says.
+ * shadow root reachable so this check can read what the overlay's top bar shows.
  */
-const STOP_BUTTON_PROBE = `
-  if (!window.__loopinSelfCheckStopButton) {
+const OVERLAY_PROBE = `
+  if (!window.__loopinSelfCheckOverlay) {
     const roots = new WeakMap();
     const attachShadow = Element.prototype.attachShadow;
     Element.prototype.attachShadow = function (init) {
@@ -71,17 +69,14 @@ const STOP_BUTTON_PROBE = `
       roots.set(this, root);
       return root;
     };
-    window.__loopinSelfCheckStopButton = () => {
-      const host = document.documentElement.querySelector(":scope > [data-loopin-overlay]");
-      const button = host && roots.get(host)?.querySelector(".bar-stop");
-      if (!button) return null;
-      const r = button.getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
-    };
-    window.__loopinSelfCheckOverlayStatus = () => {
+    window.__loopinSelfCheckOverlay = () => {
       const host = document.documentElement.querySelector(":scope > [data-loopin-overlay]");
       const root = host && roots.get(host);
-      return root ? (root.querySelector(".bar-status")?.textContent ?? null) : null;
+      if (!root) return null;
+      return {
+        status: root.querySelector(".bar-status")?.textContent ?? null,
+        stopButton: Boolean(root.querySelector(".bar-stop")),
+      };
     };
   }
   return true;
@@ -100,8 +95,6 @@ type Outcome = { ok: true; result: TabCommandResult } | { ok: false; error: Comm
 export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }: AgentSelfCheckContext): Promise<JSONValue> {
   const checks = new Checks();
   const artifacts: Record<string, string> = {};
-  /** The shared tab whose overlay Stop button the app clicks after this check. */
-  let stopTabId: number | null = null;
   const fixtureUrl = typeof options.fixtureUrl === "string" ? options.fixtureUrl : null;
 
   /** Every `tabs.updated` since the check started, so no load can complete unseen. */
@@ -153,10 +146,12 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
     assert(state.session === null, "fresh storage has no session");
     assert(state.browserName === "Loopin", `browserName ${state.browserName}`);
     assert(state.tabAccess === "permanent", `tabAccess ${state.tabAccess}`);
-    assert(state.attachedTabs.length === 0, "no shared tabs");
+    assert(state.tabSharing === "everyTab", `tabSharing ${state.tabSharing}`);
+    assert(state.attachedTabs.length === 0, "no shared tabs while signed out");
     return {
       browserName: state.browserName,
       tabAccess: state.tabAccess,
+      tabSharing: state.tabSharing,
       backendUrl: state.backendUrl,
       bouncerIssuer: state.bouncerIssuer,
       wsStatus: state.wsStatus,
@@ -216,11 +211,13 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
     return finish();
   }
 
-  const share = async (tab: TabInfo) =>
-    request({
-      type: "tab_attach",
-      tab: { tabId: tab.tabId, windowId: tab.windowId, url: tab.url, title: tab.title, favIconUrl: tab.favIconUrl },
-    });
+  /** Resolves once the agent has told the backend that `tabId` is shared. */
+  const announced = (tabId: number) => {
+    const match = (m: ExtensionToServerMessage) => (m.type === "tab:attached" && m.tab.tabId === tabId ? m.tab : undefined);
+    const seen = backend.received.map(match).find(Boolean);
+    if (seen) return Promise.resolve(seen);
+    return nextMatch((l: (message: ExtensionToServerMessage) => void) => backend.onMessage(l), match, `tab:attached for tab ${tabId}`);
+  };
 
   const open = async (url: string, active: boolean): Promise<TabInfo> => {
     const created = await bridge.call("tabs.create", { url, active });
@@ -259,11 +256,23 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
 
   const tabA = await checks.run("tabs.openFixture", () => open(new URL("index.html", fixtureUrl).href, true));
   if (!tabA) return finish();
-  await checks.run("share.fixtureTab", async () => {
-    const state = await share(tabA);
-    const attached = backend.received.find((m) => m.type === "tab:attached" && m.tab.tabId === tabA.tabId);
-    assert(attached?.type === "tab:attached" && attached.tab.browserName === "Loopin", "tab:attached names Loopin");
-    return { attachedTabs: state.attachedTabs.map((t) => t.tabId), announced: attached.tab };
+  await checks.run("share.everyTab", async () => {
+    // Nobody switches the tab on: it is shared because it is open.
+    const attached = await announced(tabA.tabId);
+    assert(attached.browserName === "Loopin", `tab:attached names ${attached.browserName}`);
+    const state = await request({ type: "get_state" });
+    const open = await bridge.call("tabs.list");
+    const shared = state.attachedTabs.map((t) => t.tabId);
+    assert(open.every((t) => shared.includes(t.tabId)), `open ${open.map((t) => t.tabId)} all in shared ${shared}`);
+    return { openTabs: open.map((t) => t.tabId), attachedTabs: shared, announced: attached };
+  });
+  await checks.run("share.nothingToStop", async () => {
+    const detach = await agent.handleRequest({ type: "tab_detach", tabId: tabA.tabId });
+    const detachAll = await agent.handleRequest({ type: "tab_detach_all" });
+    assert(!detach.ok && !detachAll.ok, `detach requests refused: ${JSON.stringify([detach, detachAll])}`);
+    const state = await request({ type: "get_state" });
+    assert(state.attachedTabs.some((t) => t.tabId === tabA.tabId), "the tab stays shared");
+    return { refused: detach.error };
   });
 
   // --- Interaction commands on the fixture page ---------------------------------------------
@@ -359,8 +368,8 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
   const tabB = await checks.run("tabs.openBackground", async () => {
     const tab = await open(new URL("second.html", fixtureUrl).href, false);
     assert(!tab.active, "opened in the background");
-    await bridge.call("tabs.evaluate", { tabId: tab.tabId, body: STOP_BUTTON_PROBE, args: {} });
-    await share(tab);
+    await bridge.call("tabs.evaluate", { tabId: tab.tabId, body: OVERLAY_PROBE, args: {} });
+    await announced(tab.tabId);
     return tab;
   });
   if (tabB) {
@@ -391,16 +400,19 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
     await checks.run("command.done", async () => {
       const outcome = await dispatch(tabB.tabId, { type: "browser_done", message: "Self-check finished" });
       assert(outcome.ok && outcome.result.type === "done", JSON.stringify(outcome));
-      const status = await bridge.call("tabs.evaluate", {
+      const overlay = await bridge.call("tabs.evaluate", {
         tabId: tabB.tabId,
-        body: "return window.__loopinSelfCheckOverlayStatus?.() ?? null;",
+        body: "return window.__loopinSelfCheckOverlay?.() ?? null;",
         args: {},
       });
-      assert(status === "✓ Self-check finished", `overlay says ${JSON.stringify(status)}`);
-      return { overlay: status };
+      assert(
+        overlay !== null && typeof overlay === "object" && !Array.isArray(overlay) && overlay.status === "✓ Self-check finished",
+        `overlay shows ${JSON.stringify(overlay)}`,
+      );
+      assert(overlay.stopButton === false, "the overlay has no Stop button");
+      return { overlay };
     });
-    const overlay = await expectSnapshot("command.snapshotShowsOverlay", tabB.tabId, () => ({ type: "browser_snapshot" }), "Second tab");
-    if (overlay) stopTabId = tabB.tabId;
+    await expectSnapshot("command.snapshotShowsOverlay", tabB.tabId, () => ({ type: "browser_snapshot" }), "Second tab");
   }
 
   // --- Errors as the agent reports them ----------------------------------------------------------
@@ -435,7 +447,6 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
       checks: checks.results,
       diagnostics: diagnostics as unknown as JSONValue,
       sharedTabs: state?.attachedTabs.map((t) => ({ tabId: t.tabId, url: t.url ?? null })) ?? [],
-      stopProbe: stopTabId === null ? null : { tabId: stopTabId },
       artifacts,
     } as JSONValue;
   }

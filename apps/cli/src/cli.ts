@@ -1,12 +1,18 @@
-import { realpathSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { formatKeyFingerprint, PQ_RPC_SUITE, type TabCommand } from "@loopin/protocol";
 import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
 import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
 import { formatTabsListMarkdown, runStdioMcpServer } from "./mcp-stdio";
+import skillGuide from "./skill-guide.md?raw";
 
 const VERSION = "0.1.0";
+
+/**
+ * The last line of `loopin skill`. The installed loopin-browser skill tells agents to look for it:
+ * without it, the guide they read was cut short.
+ */
+export const SKILL_GUIDE_END = `[loopin:skill] end of guide (loopin ${VERSION})`;
 
 const HELP_TEXT = `loopin ${VERSION} — Post-quantum end-to-end encrypted CLI & local MCP bridge
 Suite: ${PQ_RPC_SUITE} (ML-KEM-1024 + P-384 + ML-DSA-87 + HKDF-SHA-384 + AES-256-GCM)
@@ -20,6 +26,9 @@ Setup & Auth:
   loopin status                                  Show login, fingerprint, and connected browsers
   loopin pair <lp2...> [--name <label>]          Optional manual offline pairing fallback
   loopin unpair <prefix | --all>                 Remove a manually paired browser locally
+
+Agents:
+  loopin skill                          Print the agent guide for this version (the loopin-browser skill)
 
 Local E2EE MCP Bridge:
   loopin mcp                            Run a local stdio MCP server (Playwright-MCP tools over PQ E2EE)
@@ -127,6 +136,12 @@ export async function runCli(
   }
 
   const command = argv[0]!;
+
+  // Needs no session, config or network: agents run it first, before anything is set up.
+  if (command === "skill") {
+    io.stdout(`${skillGuide.trimEnd()}\n\n${SKILL_GUIDE_END}`);
+    return 0;
+  }
   const rest = argv.slice(1);
 
   const parsed = parseArgs({
@@ -600,19 +615,4 @@ export async function runCli(
     io.stderr(err instanceof Error ? err.message : String(err));
     return 1;
   }
-}
-
-function isDirectExecution(): boolean {
-  if (typeof process === "undefined" || !process.argv[1]) return false;
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-}
-
-if (isDirectExecution()) {
-  void runCli(process.argv.slice(2)).then((code) => {
-    if (code !== 0) process.exit(code);
-  });
 }

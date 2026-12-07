@@ -23,10 +23,12 @@ function setup(loadPageRuntime = vi.fn(async () => FAKE_RUNTIME)) {
 }
 
 describe("Mac platform", () => {
-  it("identifies the app and its permanent tab access", () => {
+  it("identifies the app, its permanent tab access, and that it shares every tab with no Stop", () => {
     const { platform } = setup();
     expect(platform.browserName).toBe("Loopin");
     expect(platform.tabAccess).toBe("permanent");
+    expect(platform.tabSharing).toBe("everyTab");
+    expect(platform.channel.onStopRequested).toBeUndefined();
   });
 
   it("words its own update prompts: the backend's names the Chrome extension and its store page", () => {
@@ -64,23 +66,25 @@ describe("Mac platform", () => {
     });
     await expect(platform.tabs.get(9)).rejects.toThrow("No tab with id 9");
 
+    bridge.openTab(4, "https://c.test/", "C");
+    expect((await platform.tabs.list()).map((t) => [t.tabId, t.url])).toEqual([
+      [3, "https://a.test/"],
+      [4, "https://c.test/"],
+    ]);
+
     const updates: unknown[] = [];
     const removed: number[] = [];
-    const stops: number[] = [];
     platform.tabs.onUpdated((tabId, change, tab) => updates.push({ tabId, change, url: tab.url }));
-    platform.tabs.onRemoved((tabId) => removed.push(tabId));
-    const unsubscribe = platform.channel.onStopRequested((tabId) => stops.push(tabId));
+    const unsubscribe = platform.tabs.onRemoved((tabId) => removed.push(tabId));
 
     const tab = { tabId: 3, windowId: 1, url: "https://b.test/", title: "B", status: "loading" as const, active: true };
     bridge.emit("tabs.updated", { tabId: 3, changeInfo: { status: "loading" }, tab });
     bridge.emit("tabs.removed", { tabId: 3 });
-    bridge.emit("tabs.stopRequested", { tabId: 3 });
     unsubscribe();
-    bridge.emit("tabs.stopRequested", { tabId: 3 });
+    bridge.emit("tabs.removed", { tabId: 4 });
 
     expect(updates).toEqual([{ tabId: 3, change: { status: "loading" }, url: "https://b.test/" }]);
     expect(removed).toEqual([3]);
-    expect(stops).toEqual([3]);
   });
 
   it("opens and navigates tabs through the bridge", async () => {
@@ -169,8 +173,8 @@ describe("the agent core on the Mac platform", () => {
     vi.unstubAllGlobals();
   });
 
-  /** A signed-in agent (its WebSocket never opens) with tab 7 shared. */
-  async function sharedTab() {
+  /** A signed-in agent (its WebSocket never opens) in an app with tab 7 open. */
+  async function signedInAgent() {
     vi.stubGlobal(
       "WebSocket",
       class {
@@ -193,43 +197,49 @@ describe("the agent core on the Mac platform", () => {
       deviceCertExp: Math.floor(Date.now() / 1000) + 86_400,
       fingerprint: "f",
     });
-    const tab = bridge.openTab(7, "https://a.test/", "A");
+    bridge.openTab(7, "https://a.test/", "A");
     agent = startAgent(platform);
     await agent.ready;
-    const response = await coreSlot.__loopinCore!.handleRequest({
-      type: "tab_attach",
-      tab: { tabId: 7, windowId: 1, url: tab.url, title: tab.title },
-    });
-    expect(response).toMatchObject({ ok: true, data: { browserName: "Loopin", attachedTabs: [{ tabId: 7 }] } });
-    return { bridge, coreSlot, platform, tab };
+    return { bridge, coreSlot, platform };
   }
 
-  it("marks a shared tab with its own indicator state, and clears it when the user presses Stop", async () => {
-    const { bridge, coreSlot } = await sharedTab();
+  const sharedTabIds = async (coreSlot: { __loopinCore?: LoopinCore }): Promise<number[]> => {
+    const response = (await coreSlot.__loopinCore!.handleRequest({ type: "get_state" })) as {
+      data: { attachedTabs: Array<{ tabId: number }> };
+    };
+    return response.data.attachedTabs.map((t) => t.tabId);
+  };
+
+  it("shares every tab, open or opened later, and marks each with its own indicator state", async () => {
+    const { bridge, coreSlot } = await signedInAgent();
+    expect(await sharedTabIds(coreSlot)).toEqual([7]);
     await vi.waitFor(() => expect(bridge.indicators.get(7)).toMatchObject({ badgeText: expect.any(String) }));
 
-    bridge.emit("tabs.stopRequested", { tabId: 7 });
+    const opened = bridge.openTab(8, "https://b.test/", "B");
+    bridge.emit("tabs.updated", { tabId: 8, changeInfo: { status: "loading" }, tab: opened });
 
-    await vi.waitFor(() => expect(bridge.indicators.get(7)).toBeNull());
-    expect(bridge.indicators.get(null)).toBeNull();
-    const state = await coreSlot.__loopinCore!.handleRequest({ type: "get_state" });
-    expect(state).toMatchObject({ ok: true, data: { attachedTabs: [] } });
+    await vi.waitFor(async () => expect(await sharedTabIds(coreSlot)).toEqual([7, 8]));
+    await vi.waitFor(() => expect(bridge.indicators.get(8)).toMatchObject({ badgeText: expect.any(String) }));
   });
 
   it("forgets shared tabs after a relaunch, when tab ids start over", async () => {
-    const { bridge } = await sharedTab();
+    const { bridge } = await signedInAgent();
     agent?.stop();
 
+    // The new launch has tabs of its own, numbered from scratch.
     bridge.sessionId = "launch-2";
+    bridge.tabs.clear();
     bridge.indicators.clear();
+    bridge.openTab(1, "https://b.test/", "B");
     const coreSlot: { __loopinCore?: LoopinCore } = {};
     agent = startAgent(createMacPlatform({ bridge, coreSlot, loadPageRuntime: async () => FAKE_RUNTIME }));
     await agent.ready;
 
     expect(await coreSlot.__loopinCore!.handleRequest({ type: "get_state" })).toMatchObject({
       ok: true,
-      data: { attachedTabs: [] },
+      data: { attachedTabs: [{ tabId: 1, url: "https://b.test/" }] },
     });
+    expect(await sharedTabIds(coreSlot)).toEqual([1]);
     expect(bridge.indicators.has(7)).toBe(false);
   });
 });

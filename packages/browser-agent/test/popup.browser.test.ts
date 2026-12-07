@@ -59,6 +59,7 @@ function snapshot(overrides: Partial<AgentStateSnapshot>): AgentStateSnapshot {
     mcpUrl: `${BACKEND}/mcp`,
     browserName: "Chrome",
     tabAccess: "activeTab",
+    tabSharing: "chosen",
     session: {
       kind: "device",
       accessToken: "bat_test",
@@ -550,6 +551,38 @@ describe("popup", () => {
     );
     expect(await encrypted.locator("#current-hint").textContent()).toBe(
       "Paste the link into your agent. End-to-end encrypted via CLI; stays active until you switch it off.",
+    );
+    await encrypted.close();
+  });
+
+  it("offers nothing to switch off where every tab is shared", async () => {
+    const everyTab = (state: Partial<AgentStateSnapshot>): Scenario => ({
+      activeTab: ACTIVE_TAB,
+      state: {
+        ...sharingWithOthers.state,
+        browserName: "Loopin",
+        tabAccess: "permanent",
+        tabSharing: "everyTab",
+        attachedTabs: sharingWithOthers.state.attachedTabs.map((t) => ({ ...t, activeTabGranted: true })),
+        ...state,
+      },
+    });
+
+    const page = await openPopup(everyTab({}), "light", "every-tab");
+    expect(await page.locator("#current-switch").isVisible()).toBe(false);
+    expect(await page.locator("#share-url").textContent()).toBe(`loopin.example.com/tab/${SHARE_ID}`);
+    expect(await page.locator("#current-hint").textContent()).toBe(
+      "Every Loopin tab is shared with your agent. Paste the link to point your agent at this one.",
+    );
+    expect(await page.locator("#stop-all-btn").isVisible()).toBe(false);
+    await page.locator("#others-label").click();
+    expect(await page.locator("#others-list .row").count()).toBe(2);
+    expect(await page.locator("#others-list .switch").count()).toBe(0);
+    await page.close();
+
+    const encrypted = await openPopup(everyTab({ e2eeOnly: true }), "light", "every-tab-e2ee");
+    expect(await encrypted.locator("#current-hint").textContent()).toBe(
+      "Every Loopin tab is shared with your agent, end-to-end encrypted via CLI. Paste the link to point your agent at this one.",
     );
     await encrypted.close();
   });

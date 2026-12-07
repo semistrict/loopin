@@ -121,11 +121,6 @@ export interface HostEvents {
   "tabs.removed": { tabId: number };
   /** The tab became its window's selected tab. */
   "tabs.activated": { tabId: number };
-  /**
-   * The user pressed Stop in the loopin overlay of the tab's page: its
-   * `STOP_EVENT_NAME` window event, observed from loopin's own content world.
-   */
-  "tabs.stopRequested": { tabId: number };
   "storage.changed": { keys: string[] };
 }
 

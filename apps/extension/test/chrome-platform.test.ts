@@ -59,13 +59,20 @@ describe("Chrome platform", () => {
     });
   });
 
+  it("shares only the tabs the user chooses, each of which the page overlay can stop", () => {
+    stubChrome();
+    const platform = createChromePlatform();
+    expect(platform.tabSharing).toBe("chosen");
+    expect(platform.channel.onStopRequested).toBeTypeOf("function");
+  });
+
   it("routes the page stop bridge's message to the stop signal, with the sending tab", () => {
     const { deliver } = stubChrome();
     const platform = createChromePlatform();
     const stopped: number[] = [];
     const handler = vi.fn();
     platform.channel.onRequest(handler);
-    platform.channel.onStopRequested((tabId) => stopped.push(tabId));
+    platform.channel.onStopRequested!((tabId) => stopped.push(tabId));
 
     const { responses } = deliver({ type: "tab_detach_self" }, { tab: { id: 5 } });
 
@@ -80,7 +87,7 @@ describe("Chrome platform", () => {
     const answer = { ok: false as const, error: "nope" };
     const unsubscribe = platform.channel.onRequest(async () => answer);
     const stopped = vi.fn();
-    platform.channel.onStopRequested(stopped);
+    platform.channel.onStopRequested!(stopped);
 
     const { responses, keptOpen } = deliver({ type: "get_state" });
     expect(keptOpen).toContain(true);

@@ -18,11 +18,10 @@ final class AppEnvironment {
     let clipboard = PasteboardClipboard()
     let router: BridgeRouter
     let windows: WindowCoordinator
-    private let stopSignal = StopSignal()
 
     init(webRoot: URL, storageURL: URL) {
         store = KeyValueStore(fileURL: storageURL)
-        let browser = Browser(configuration: BrowsingConfiguration(stopSignal: stopSignal))
+        let browser = Browser(configuration: BrowsingConfiguration())
         self.browser = browser
         pages = InternalPageFactory(webRoot: webRoot)
         broadcaster = BridgeEventBroadcaster(browser: browser)
@@ -33,16 +32,35 @@ final class AppEnvironment {
         popup.router = router
         windows = WindowCoordinator(browser: browser, indicator: indicator, popup: popup)
         pages.onOpenWebLink = { [weak self] url, source in self?.openWebLink(url, from: source) }
-        stopSignal.onStop = { [weak self] webView in self?.userStoppedSharing(in: webView) }
     }
 
-    /// Starts the agent page and opens the first window.
-    func start() {
+    /// Starts the agent page and opens the first window, showing `urls` if the app was launched to
+    /// open some (see `open(_:)`), else a blank page.
+    func start(opening urls: [URL] = []) {
         agent.start(factory: pages, router: router)
         if let agentView = agent.webView {
             broadcaster.register(agentView)
         }
-        browser.openWindow()
+        browser.openWindow(with: urls.first)
+        open(Array(urls.dropFirst()))
+    }
+
+    /// Opens URLs another app handed us (`open -b com.semistrict.loopin.browser <url>`, a link
+    /// clicked elsewhere with Loopin as the default browser), each in a new selected tab of the
+    /// front window, and brings the app forward. Every tab is shared, so the agent can use them.
+    func open(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        for url in urls {
+            browser.openTabInFocusedWindow(url)
+        }
+        frontWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    /// The AppKit window of the browser window the user last focused, whether or not the app is
+    /// active (e.g. launched in the background).
+    var frontWindow: NSWindow? {
+        browser.focusedWindow.flatMap { browser.presenter?.browser(browser, nsWindowFor: $0.id) }
     }
 
     /// A web link an internal page opened (the popup's `target="_blank"` links): it opens in a new
@@ -52,12 +70,6 @@ final class AppEnvironment {
         if source === popup.webView {
             popup.closePopup()
         }
-    }
-
-    /// The overlay's Stop button: tell the agent core, which stops sharing the tab.
-    private func userStoppedSharing(in webView: WKWebView) {
-        guard let tab = browser.tab(for: webView) else { return }
-        broadcaster.emit(.tabStopRequested(tabId: tab.id))
     }
 
     /// Where loopin's state (session, keys, shared tabs) lives across launches.

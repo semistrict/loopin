@@ -10,7 +10,7 @@ Modern TypeScript pnpm monorepo for a Playwright-MCP-compatible AI agent browser
   - MCP clients (Claude Code, Cursor, Codex, etc.) authenticate via Bouncer OAuth 2.1 (DCR / CIMD / static `client_credentials`) and send ML-DSA-65 `at+jwt` access tokens verified via `verifyAccessToken()` from `@bouncer/client`.
 - **Shared Protocol (`packages/protocol`)**: Zod schemas & discriminated TypeScript types shared between the extension and backend.
 - **Host-independent Browser Agent (`packages/browser-agent`)**: the browser-side agent core (session, WebSocket, hosted commands, PQ E2EE relay), the in-page runtime (`page-runtime.js`) and the popup UI, written against a `BrowserPlatform` interface (`src/platform.ts`) that each host implements: the Chrome extension (`activeTab` access) and the Mac browser (permanent access).
-- **Loopin for Mac (`apps/mac`)**: a native Swift/WKWebView tabbed browser with loopin built in. A hidden agent page runs `@loopin/browser-agent` over a native bridge (`web/src/host-bridge.ts`); the toolbar button opens the shared popup in a popover.
+- **Loopin for Mac (`apps/mac`)**: a native Swift/WKWebView tabbed browser with loopin built in, in which every tab is shared with your agents. A hidden agent page runs `@loopin/browser-agent` over a native bridge (`web/src/host-bridge.ts`); the toolbar button opens the shared popup in a popover. It ships the `loopin` CLI (as a standalone binary) and the agent skills in `skills/`.
 
 ## Monorepo Layout
 
@@ -58,7 +58,7 @@ pnpm test
 
 ### Loopin for Mac
 
-Requires macOS 15+ and a Swift 6 toolchain (Xcode or the command line tools).
+Requires macOS 15+, a Swift 6 toolchain (Xcode or the command line tools) and Node 25.5+ to build the bundled CLI (`node --build-sea`).
 
 ```bash
 pnpm start:mac        # build the web pages and Loopin.app (apps/mac/build/), then open it
@@ -67,9 +67,17 @@ pnpm test:swift       # Swift unit tests (bridge contract, storage, tab order, a
 pnpm self-check:mac   # bundle, then drive the real agent core in the real app (below)
 ```
 
-In the app, click the loopin toolbar button, **Sign in** (Bouncer opens in a new tab), and switch on **This tab**. Shared tabs are marked in the sidebar; the agent can use them until you switch them off or press **Stop** on the page. Sharing ends when the app quits, since tab IDs start over on every launch.
+In the app, click the loopin toolbar button and **Sign in** (Bouncer opens in a new tab). From then on every tab is shared with your agents, from the moment it opens: there is no per-tab switch and no Stop button, and the sidebar marks every tab. Tab IDs start over on every launch.
 
-The self-check (`apps/mac/scripts/self-check.mjs`) launches the app with throwaway storage and `--self-check`: the agent page boots the core, starts and cancels a Bouncer device login, then, signed in with a stand-in session against an in-page fake backend, runs every agent command through the core's WebSocket dispatch on a local fixture page, example.com and github.com; the app clicks the popover's Copy button and a link, and the page overlay's Stop button, like a user. It prints each check and writes `apps/mac/self-check/out/report.json` with popover, tab and toolbar images. It needs network access.
+Other apps (and agents) open pages in Loopin like in any browser: `open -b com.semistrict.loopin.browser https://example.com` opens a new selected tab, which the agent then finds with `loopin tabs`. Loopin also offers itself as a default browser for `http`/`https` links.
+
+#### Agent tools
+
+Loopin.app carries everything a coding agent needs: `Contents/Helpers/loopin` is the CLI built as a Node single executable (`pnpm --filter @loopin/cli build:sea`), and `Contents/Resources/skills/` holds the repository's `skills/`. At startup the app offers to install them (and **Loopin → Install Command-Line Tool & Agent Skills…** does it any time) as symlinks into the app: `~/.local/bin/loopin`, `~/.agents/skills/<name>`, and `~/.claude/skills/<name>` when Claude Code is set up. It never replaces a file or link that isn't its own.
+
+The `loopin-browser` skill is a stub that runs `loopin skill`, which prints the guide built into that CLI version (`apps/cli/src/skill-guide.md`), so the instructions always match the installed app. Then "open example.com in Loopin" is all an agent needs to hear.
+
+The self-check (`apps/mac/scripts/self-check.mjs`) launches the app with throwaway storage and `--self-check`: the agent page boots the core, starts and cancels a Bouncer device login, then, signed in with a stand-in session against an in-page fake backend, checks that every tab is shared and nothing can stop sharing one, and runs every agent command through the core's WebSocket dispatch on a local fixture page, example.com and github.com; the app clicks the popover's Copy button and a link like a user. A URL is also handed to the app as `open` does (a GetURL Apple event), which must open in a selected tab that the agent shares. It prints each check and writes `apps/mac/self-check/out/report.json` with popover, tab and toolbar images. It needs network access.
 
 ### Optional Post-Quantum End-to-End Encrypted CLI (Blind Relay Mode)
 

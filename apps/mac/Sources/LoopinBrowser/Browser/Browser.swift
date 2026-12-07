@@ -77,10 +77,6 @@ final class Browser {
         return nil
     }
 
-    func tab(for webView: WKWebView) -> BrowserTab? {
-        allWindows.lazy.flatMap(\.orderedTabs).first { $0.webView === webView }
-    }
-
     func info(_ tab: BrowserTab, in window: BrowserWindowModel) -> TabInfo {
         tab.info(windowId: window.id, active: window.order.selected == tab.id)
     }

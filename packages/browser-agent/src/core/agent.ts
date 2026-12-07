@@ -56,6 +56,7 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
         if (current && isDeviceSession(current)) {
           connection.send({ type: "peer:announce", deviceCert: current.deviceCert });
         }
+        await sharedTabs.shareOpenTabs();
         await sharedTabs.announceAll();
         await indicators.refresh();
       })();
@@ -95,19 +96,23 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     deviceLogin,
     indicators,
     sharedTabs,
-    runtime,
   });
 
   const subscriptions: Unsubscribe[] = [
     platform.tabs.onRemoved((tabId) => void sharedTabs.handleTabRemoved(tabId)),
     platform.tabs.onUpdated((tabId, change, tab) => void sharedTabs.handleTabUpdated(tabId, change, tab)),
     platform.channel.onRequest((request) => requests.handle(request)),
-    // The page already removed its overlay when the user pressed Stop.
-    platform.channel.onStopRequested((tabId) => void sharedTabs.detach(tabId, { clearOverlay: false })),
   ];
+  if (platform.channel.onStopRequested) {
+    subscriptions.push(
+      // The page already removed its overlay when the user pressed Stop.
+      platform.channel.onStopRequested((tabId) => void sharedTabs.detach(tabId, { clearOverlay: false })),
+    );
+  }
 
   const ready = (async () => {
     await sharedTabs.forgetClosed();
+    await sharedTabs.shareOpenTabs();
     const state = await store.read();
     await indicators.refresh();
     if (shouldKeepConnected(state)) await connection.ensureConnected();

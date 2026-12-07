@@ -2,7 +2,6 @@
 import { formatKeyFingerprint, formatPairingToken, generatePairingSecret } from "@loopin/protocol";
 import type { ActivePairingSnapshot, AgentRequest, AgentResponse, AgentStateSnapshot } from "../agent-api";
 import { isDeviceSession } from "../state/store";
-import type { PageRuntimeClient } from "../tabs/page-runtime-client";
 import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
 import type { DeviceLogin } from "./device-login";
@@ -25,11 +24,10 @@ export function createRequestHandler(
     deviceLogin: DeviceLogin;
     indicators: ActivityIndicators;
     sharedTabs: SharedTabs;
-    runtime: PageRuntimeClient;
   },
 ): RequestHandler {
   const { store, config, platform } = ctx;
-  const { connection, session, deviceLogin, indicators, sharedTabs, runtime } = deps;
+  const { connection, session, deviceLogin, indicators, sharedTabs } = deps;
 
   const snapshot = async (): Promise<AgentStateSnapshot> => {
     const state = await store.read();
@@ -59,6 +57,7 @@ export function createRequestHandler(
       mcpUrl: `${config.backendUrl}/mcp`,
       browserName: platform.browserName,
       tabAccess: platform.tabAccess,
+      tabSharing: platform.tabSharing,
       ...rest,
       wsStatus: connection.status,
       lastError: ctx.lastError,
@@ -71,20 +70,17 @@ export function createRequestHandler(
 
   const signOut = async (): Promise<void> => {
     deviceLogin.stop();
-    indicators.forgetAll();
     const state = await store.read();
     if (state.session) await session.revoke(state.session);
-    for (const tab of state.attachedTabs) {
-      void runtime.destroyOverlay(tab.tabId);
-      await indicators.resetTab(tab.tabId);
-    }
     connection.disconnect();
+    // The session goes first: without it an `"everyTab"` host shares no newly opened tab, so
+    // clearing the shared tabs leaves none behind.
     await store.saveSession(null);
+    await sharedTabs.clear();
     await store.saveBrowserPrefix(null);
     await store.savePendingDeviceLogin(null);
     await store.savePendingPairing(null);
     await store.saveKnownCertifiedDevices([]);
-    await store.saveAttachedTabs([]);
     ctx.lastError = null;
     await indicators.refresh();
   };
@@ -99,6 +95,12 @@ export function createRequestHandler(
 
   const requireSession = async (message: string): Promise<void> => {
     if (!(await store.read()).session) throw new Error(message);
+  };
+
+  const requireChosenSharing = (): void => {
+    if (platform.tabSharing === "everyTab") {
+      throw new Error(`Every tab in ${platform.browserName} is shared; there is nothing to stop.`);
+    }
   };
 
   /** Performs the request's side effects; the caller answers with a snapshot. */
@@ -120,8 +122,10 @@ export function createRequestHandler(
         await requireSession("Sign in first to share a tab.");
         return sharedTabs.attach(request.tab);
       case "tab_detach":
+        requireChosenSharing();
         return sharedTabs.detach(request.tabId, { clearOverlay: true });
       case "tab_detach_all":
+        requireChosenSharing();
         return sharedTabs.detachAll();
       case "set_e2ee_only":
         return setE2eeOnly(request.enabled);

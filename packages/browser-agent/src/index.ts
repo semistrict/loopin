@@ -15,6 +15,7 @@ export type {
   PageScripting,
   ScreenshotFormat,
   TabAccessModel,
+  TabSharingModel,
   TabChangeInfo,
   TabInfo,
   TabLoadStatus,

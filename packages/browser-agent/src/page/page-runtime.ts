@@ -1,5 +1,6 @@
 import type { CommandError } from "@loopin/protocol";
 import { InjectedScript, type PlaywrightInjectedScriptInstance } from "virtual:playwright-injected-script";
+import type { TabSharingModel } from "../platform";
 import { evaluateJsInJs } from "./js-interpreter";
 import { createPageIndicator } from "./page-indicator";
 import { PAGE_RUNTIME_VERSION, type LoopinPageRuntime } from "./runtime-api";
@@ -11,6 +12,9 @@ import { filterPlaywrightSnapshot } from "./snapshot-filter";
  * reports a `Chrome/` token alongside `AppleWebKit/`; Safari and WKWebView report neither
  * `Chrome/` nor `Firefox/`.
  */
+/** The host's `BrowserPlatform.tabSharing`, fixed by the page-runtime build (`pageRuntimeViteConfig`). */
+declare const __LOOPIN_TAB_SHARING__: TabSharingModel;
+
 function detectEngine(): "chromium" | "webkit" | "firefox" {
   const ua = navigator.userAgent;
   if (ua.includes("Firefox/")) return "firefox";
@@ -23,9 +27,14 @@ function createRuntime(): LoopinPageRuntime {
   let lastRefs = new Map<string, Element>();
   let stopGeneration = 0;
 
-  const indicator = createPageIndicator(() => {
-    stopGeneration += 1;
-  });
+  // Only where the user picks the tabs to share can they stop sharing one from the page.
+  const indicator = createPageIndicator(
+    __LOOPIN_TAB_SHARING__ === "chosen"
+      ? () => {
+          stopGeneration += 1;
+        }
+      : undefined,
+  );
 
   const getInjected = (): PlaywrightInjectedScriptInstance => {
     if (!injected) {

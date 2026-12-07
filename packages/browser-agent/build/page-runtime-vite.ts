@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import type { Plugin, UserConfig } from "vite";
+import type { TabSharingModel } from "../src/platform";
 
 /** File name of the built runtime inside the chosen `outDir`. */
 export const PAGE_RUNTIME_FILE_NAME = "page-runtime.js";
@@ -74,13 +75,23 @@ export interface PageRuntimeBuildOptions {
   outDir: string;
   /** Whether to empty `outDir` first (default false, so it can share a host's output). */
   emptyOutDir?: boolean;
+  /**
+   * The host's `BrowserPlatform.tabSharing`. The page overlay offers a Stop button only on
+   * `"chosen"` hosts: on `"everyTab"` hosts there is no sharing to stop.
+   */
+  tabSharing: TabSharingModel;
 }
 
 /** Vite config that builds `page-runtime.js` into `outDir`. */
-export function pageRuntimeViteConfig({ outDir, emptyOutDir = false }: PageRuntimeBuildOptions): UserConfig {
+export function pageRuntimeViteConfig({
+  outDir,
+  emptyOutDir = false,
+  tabSharing,
+}: PageRuntimeBuildOptions): UserConfig {
   return {
     publicDir: false,
     plugins: [playwrightInjectedScriptPlugin()],
+    define: { __LOOPIN_TAB_SHARING__: JSON.stringify(tabSharing) },
     build: {
       outDir,
       emptyOutDir,

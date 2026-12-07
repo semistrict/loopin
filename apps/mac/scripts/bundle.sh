@@ -9,6 +9,10 @@
 # agent.html and popup.html at its root; everything else in it (ES modules,
 # CSS, icons, page-runtime.js) is copied alongside and served from
 # loopin://app/ with relative URLs.
+#
+# Agent tools (installed from the app's Loopin menu, see AgentToolsInstaller.swift): the `loopin`
+# CLI as a standalone binary in Contents/Helpers/ (apps/cli `build:sea`, needs Node 25.5+), and
+# the repository's skills/ in Contents/Resources/skills/.
 set -euo pipefail
 
 configuration="${1:-release}"
@@ -27,12 +31,17 @@ for page in agent.html popup.html page-runtime.js; do
   }
 done
 
+cli_binary="$(pnpm --dir "$repo_dir" --silent --filter @loopin/cli build:sea | tail -n 1)"
+[[ -x "$cli_binary" ]] || { echo "error: the loopin CLI binary was not built" >&2; exit 1; }
+
 swift build --package-path "$mac_dir" -c "$configuration"
 binary="$(swift build --package-path "$mac_dir" -c "$configuration" --show-bin-path)/LoopinBrowser"
 
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/Loopin"
+cp "$cli_binary" "$app/Contents/Helpers/loopin"
+rsync -a --delete --exclude '.DS_Store' "$repo_dir/skills/" "$app/Contents/Resources/skills/"
 cp "$mac_dir/Resources/Info.plist" "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 rsync -a --delete --exclude '.DS_Store' "$web_dir/" "$app/Contents/Resources/web/"
@@ -54,6 +63,9 @@ if [[ -f "$icon_source" ]]; then
   rm -rf "$iconset"
 fi
 
+# Nested code first: the CLI (signed when built, re-signed here in place), then the app.
+codesign --force --sign - --timestamp=none "$app/Contents/Helpers/loopin"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
+"$app/Contents/Helpers/loopin" --version >/dev/null
 echo "$app"

@@ -18,6 +18,22 @@
 	<string>Loopin</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<!-- Opens web pages handed to it: `open -b com.semistrict.loopin.browser <url>`, or links
+	     clicked in other apps when chosen as the default browser. -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Web page</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>http</string>
+				<string>https</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleShortVersionString</key>
 	<string>0.1.0</string>
 	<key>CFBundleVersion</key>

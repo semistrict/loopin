@@ -29,6 +29,16 @@ export type Unsubscribe = () => void;
  */
 export type TabAccessModel = "activeTab" | "permanent";
 
+/**
+ * Which tabs the agent may use.
+ *
+ * - `"chosen"` (Chrome): only the tabs the user shares one by one from the popup.
+ * - `"everyTab"` (native browser): the browser exists to be shared with agents, so every tab is
+ *   shared, from the moment it opens, for as long as the user is signed in. There is nothing to
+ *   switch off: the popup offers no per-tab switch and the page overlay no Stop button.
+ */
+export type TabSharingModel = "chosen" | "everyTab";
+
 // -----------------------------------------------------------------------------
 // Storage
 // -----------------------------------------------------------------------------
@@ -73,6 +83,8 @@ export interface BrowserTabs {
    * whenever they may have; the agent forgets shared tabs recorded in an earlier session.
    */
   sessionId(): Promise<string>;
+  /** Every open tab. On `activeTab` hosts, tabs without a live grant come without `url` and `title`. */
+  list(): Promise<TabInfo[]>;
   /** Rejects when the tab no longer exists. */
   get(tabId: number): Promise<TabInfo>;
   /** Opens `url` in a new foreground tab (used to show Bouncer's sign-in page). */
@@ -140,12 +152,13 @@ export interface AgentChannel {
   /** Routes every request from the popup UI to `handler` and delivers its response back. */
   onRequest(handler: (request: AgentRequest) => Promise<AgentResponse>): Unsubscribe;
   /**
-   * Fires when the user pressed Stop in the page overlay of `tabId`. The overlay dispatches
+   * Fires when the user pressed Stop in the page overlay of `tabId`. Only `"chosen"` hosts have
+   * one (see `pageRuntimeViteConfig`); `"everyTab"` hosts leave this out. The overlay dispatches
    * `STOP_EVENT_NAME` on the page's `window`; the host listens for it from a world page scripts
-   * cannot reach (Chrome: an isolated-world listener its `ensureRuntime` installs; the Mac app: a
-   * document-start script in its own content world) and reports the tab here.
+   * cannot reach (Chrome: an isolated-world listener its `ensureRuntime` installs) and reports the
+   * tab here.
    */
-  onStopRequested(listener: (tabId: number) => void): Unsubscribe;
+  onStopRequested?(listener: (tabId: number) => void): Unsubscribe;
 }
 
 // -----------------------------------------------------------------------------
@@ -181,6 +194,7 @@ export interface BrowserPlatform {
   readonly browserName: string;
   readonly distribution: HostDistribution;
   readonly tabAccess: TabAccessModel;
+  readonly tabSharing: TabSharingModel;
   readonly storage: KeyValueStorage;
   readonly tabs: BrowserTabs;
   readonly scripting: PageScripting;

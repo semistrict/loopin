@@ -506,6 +506,10 @@ function elementCenter(el: Element): { x: number; y: number; rect: DOMRect } | n
   return { x, y, rect };
 }
 
+/**
+ * The on-page overlay. With `onStop`, its top bar has a Stop button that removes the overlay, calls
+ * `onStop` and dispatches `STOP_EVENT_NAME` for the host; without it, the bar has no Stop button.
+ */
 export function createPageIndicator(onStop?: () => void): PageIndicator {
   let host: HTMLDivElement | null = null;
   let root: HTMLDivElement | null = null;
@@ -570,20 +574,23 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
     barSep.textContent = "·";
     barStatus = document.createElement("span");
     barStatus.className = "bar-status";
-    const barStop = document.createElement("button");
-    barStop.type = "button";
-    barStop.className = "bar-stop";
-    barStop.textContent = "Stop";
-    barStop.title = "Stop sharing this tab with your agent";
-    barStop.addEventListener("click", (event) => {
-      if (!event.isTrusted) return;
-      event.preventDefault();
-      event.stopPropagation();
-      api.destroy();
-      onStop?.();
-      window.dispatchEvent(new CustomEvent(STOP_EVENT_NAME));
-    });
-    topBar.append(barDot, barBrand, barSep, barStatus, barStop);
+    topBar.append(barDot, barBrand, barSep, barStatus);
+    if (onStop) {
+      const barStop = document.createElement("button");
+      barStop.type = "button";
+      barStop.className = "bar-stop";
+      barStop.textContent = "Stop";
+      barStop.title = "Stop sharing this tab with your agent";
+      barStop.addEventListener("click", (event) => {
+        if (!event.isTrusted) return;
+        event.preventDefault();
+        event.stopPropagation();
+        api.destroy();
+        onStop();
+        window.dispatchEvent(new CustomEvent(STOP_EVENT_NAME));
+      });
+      topBar.append(barStop);
+    }
 
     targetBox = document.createElement("div");
     targetBox.className = "target-box";

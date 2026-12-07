@@ -12,6 +12,7 @@
   ],
   "scripts": {
     "build": "vite build && chmod +x dist/cli.js",
+    "build:sea": "scripts/build-sea.sh",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },

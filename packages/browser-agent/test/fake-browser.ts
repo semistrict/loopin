@@ -1,6 +1,6 @@
 /**
- * An in-memory `BrowserPlatform`: tabs with origins and load events, a scripted page runtime, and
- * either access model. `activeTab` mode mimics Chrome: a cross-origin navigation revokes access,
+ * An in-memory `BrowserPlatform`: tabs with origins and load events, a scripted page runtime,
+ * either sharing model, and either access model. `activeTab` mode mimics Chrome: a cross-origin navigation revokes access,
  * after which tab URLs are withheld and scripting throws.
  */
 import type { CommandError } from "@loopin/protocol";
@@ -11,6 +11,7 @@ import type {
   ScreenshotFormat,
   TabAccessModel,
   TabChangeInfo,
+  TabSharingModel,
   TabInfo,
   ToolbarIndicatorState,
 } from "../src/platform";
@@ -68,14 +69,21 @@ export class FakeBrowser {
   readonly platform: BrowserPlatform;
 
   readonly distribution: HostDistribution;
+  readonly tabSharing: TabSharingModel;
 
-  constructor(tabAccess: TabAccessModel, runtimeVersion: number, distribution = STORE_DISTRIBUTION) {
+  constructor(
+    tabAccess: TabAccessModel,
+    runtimeVersion: number,
+    options: { distribution?: HostDistribution; tabSharing?: TabSharingModel } = {},
+  ) {
     this.tabAccess = tabAccess;
     this.runtimeVersion = runtimeVersion;
-    this.distribution = distribution;
+    this.distribution = options.distribution ?? STORE_DISTRIBUTION;
+    this.tabSharing = options.tabSharing ?? "chosen";
     this.platform = this.createPlatform();
   }
 
+  /** Adds a tab that is already open and loaded, without announcing it. */
   openTab(tabId: number, url: string, title = "Page"): FakeTab {
     const tab: FakeTab = {
       tabId,
@@ -87,6 +95,18 @@ export class FakeBrowser {
       runtimeVersion: null,
     };
     this.tabsById.set(tabId, tab);
+    return tab;
+  }
+
+  /** Opens a tab the way a browser does: it reports loading `url`, then completion. */
+  createTab(tabId: number, url: string, title = "New page"): FakeTab {
+    const tab = this.openTab(tabId, url, title);
+    tab.status = "loading";
+    this.emitUpdated(tab, { status: "loading", url });
+    setTimeout(() => {
+      tab.status = "complete";
+      this.emitUpdated(tab, { status: "complete", title });
+    }, 5);
     return tab;
   }
 
@@ -166,6 +186,7 @@ export class FakeBrowser {
       browserName: "FakeBrowser",
       distribution: this.distribution,
       tabAccess: this.tabAccess,
+      tabSharing: this.tabSharing,
       storage: {
         get: async (keys) => {
           const out: Record<string, unknown> = {};
@@ -183,6 +204,7 @@ export class FakeBrowser {
       },
       tabs: {
         sessionId: async () => this.sessionId,
+        list: async () => [...this.tabsById.values()].map((tab) => this.info(tab)),
         get: async (tabId) => this.info(this.requireTab(tabId)),
         create: async (url) => {
           this.createdTabs.push(url);
@@ -228,10 +250,13 @@ export class FakeBrowser {
             this.requestHandler = null;
           };
         },
-        onStopRequested: (listener) => {
-          this.stopListeners.add(listener);
-          return () => this.stopListeners.delete(listener);
-        },
+        // Like the hosts: only `"chosen"` hosts have a Stop button to report.
+        ...(this.tabSharing === "chosen" && {
+          onStopRequested: (listener: (tabId: number) => void) => {
+            this.stopListeners.add(listener);
+            return () => this.stopListeners.delete(listener);
+          },
+        }),
       },
       captureScreenshot: async (tabId, format, quality) => {
         this.scriptableTab(tabId);

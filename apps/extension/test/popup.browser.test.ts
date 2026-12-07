@@ -19,6 +19,7 @@ const STATE: AgentStateSnapshot = {
   mcpUrl: "https://loopin.example.com/mcp",
   browserName: "Chrome",
   tabAccess: "activeTab",
+  tabSharing: "chosen",
   session: { token: "legacy", refreshAt: Math.floor(Date.now() / 1000) + 3600 } as AgentStateSnapshot["session"],
   pendingDeviceLogin: null,
   attachedTabs: [

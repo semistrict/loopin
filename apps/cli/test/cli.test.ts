@@ -28,8 +28,8 @@ import {
   sealRpcResponseEnvelope,
   type RelaySendResponse,
 } from "@loopin/protocol";
-import { describe, expect, it } from "vitest";
-import { runCli } from "../src/cli";
+import { describe, expect, it, vi } from "vitest";
+import { runCli, SKILL_GUIDE_END } from "../src/cli";
 import { LoopinRelayClient } from "../src/client";
 import { createMemoryConfigStore } from "../src/config";
 import { createLocalE2eeMcpServer } from "../src/mcp-stdio";
@@ -219,6 +219,23 @@ function makeSignedInStore() {
 }
 
 describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
+  it("prints the agent guide, ending with the line the skill checks for, before any setup", async () => {
+    const out: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>();
+    const code = await runCli(["skill"], {
+      store: createMemoryConfigStore(),
+      fetchImpl,
+      io: { stdout: (t) => out.push(t), stderr: (t) => out.push(t) },
+    });
+
+    expect(code).toBe(0);
+    const guide = out.join("\n");
+    expect(guide).toMatch(/^# loopin browser guide/);
+    expect(guide).toContain("open -b com.semistrict.loopin.browser");
+    expect(guide.trimEnd().endsWith(SKILL_GUIDE_END)).toBe(true);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("pairs, lists tabs, snapshots, evaluates, saves screenshots, and keeps relay completely blind", async () => {
     const { pairingToken, mockFetch, relayInterceptedBodies } = await createMockDumbRelayAndBrowser();
     const store = makeSignedInStore();

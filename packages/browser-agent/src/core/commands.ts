@@ -152,7 +152,9 @@ export function createCommandRunner(
           message:
             rpc.tabId !== undefined
               ? `Tab ${formatTabShareId(browserPrefix, rpc.tabId)} is not shared in this browser.`
-              : "No browser tab is shared. Ask the user to open loopin on a tab and switch it on.",
+              : platform.tabSharing === "everyTab"
+                ? `No tab is open in ${platform.browserName}. Open a page in it first.`
+                : "No browser tab is shared. Ask the user to open loopin on a tab and switch it on.",
         };
         return { type: "tab:command:error", tabId: rpc.tabId, error };
       }

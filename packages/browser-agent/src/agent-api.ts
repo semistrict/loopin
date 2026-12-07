@@ -1,6 +1,6 @@
 /** Messages between the popup UI and the agent core, carried by the host's `AgentChannel`. */
 import type { UpgradeRequiredInfo } from "./core/ws-protocol";
-import type { TabAccessModel } from "./platform";
+import type { TabAccessModel, TabSharingModel } from "./platform";
 import type { AgentState, TabDescriptor } from "./state/store";
 
 export type { UpgradeRequiredInfo };
@@ -37,6 +37,7 @@ export interface AgentStateSnapshot extends Omit<AgentState, "pendingPairing"> {
   mcpUrl: string;
   browserName: string;
   tabAccess: TabAccessModel;
+  tabSharing: TabSharingModel;
   wsStatus: WsConnectionStatus;
   lastError: string | null;
   /** Set while the backend refuses this loopin release; the popup asks the user to update. */

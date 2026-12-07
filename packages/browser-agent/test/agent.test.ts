@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentStateSnapshot } from "../src/agent-api";
 import { startAgent, type Agent } from "../src/core/agent";
 import { PAGE_RUNTIME_VERSION } from "../src/page/runtime-api";
-import type { TabAccessModel } from "../src/platform";
+import type { TabAccessModel, TabSharingModel } from "../src/platform";
 import type { DeviceSession, LocalAttachedTab } from "../src/state/store";
 import { AGENT_VERSION } from "../src/version";
 import { FakeBrowser, STORE_DISTRIBUTION } from "./fake-browser";
@@ -48,8 +48,11 @@ afterEach(() => {
 });
 
 /** A signed-in browser with one open tab, its agent booted and connected to the backend. */
-async function connectedAgent(tabAccess: TabAccessModel, options: { e2eeOnly?: boolean } = {}) {
-  const browser = new FakeBrowser(tabAccess, PAGE_RUNTIME_VERSION);
+async function connectedAgent(
+  tabAccess: TabAccessModel,
+  options: { e2eeOnly?: boolean; tabSharing?: TabSharingModel } = {},
+) {
+  const browser = new FakeBrowser(tabAccess, PAGE_RUNTIME_VERSION, { tabSharing: options.tabSharing });
   browser.storageData.set("loopin_bouncer_session", deviceSession());
   if (options.e2eeOnly) browser.storageData.set("loopin_e2ee_only", true);
   browser.openTab(TAB, TAB_URL, "GitHub Settings");
@@ -261,10 +264,12 @@ describe("agent core", () => {
 
   it("words its own update prompt on hosts the backend's prompt does not describe", async () => {
     const browser = new FakeBrowser("permanent", PAGE_RUNTIME_VERSION, {
-      productName: "Mac app",
-      shortProductName: "app",
-      updateUrl: null,
-      usesBackendUpgradePrompt: false,
+      distribution: {
+        productName: "Mac app",
+        shortProductName: "app",
+        updateUrl: null,
+        usesBackendUpgradePrompt: false,
+      },
     });
     browser.storageData.set("loopin_bouncer_session", deviceSession());
     agent = startAgent(browser.platform);
@@ -433,5 +438,105 @@ describe("tab access model", () => {
 
     expect(state).toMatchObject({ ok: true, data: { attachedTabs: [{ activeTabGranted: true }] } });
     expect(socket.messages().map((m) => m.type)).not.toContain("tab:grant_revoked");
+  });
+});
+
+describe("every-tab sharing (the Mac app)", () => {
+  const OTHER = 8;
+  const OTHER_URL = "https://example.com/";
+
+  const everyTabAgent = (options: { e2eeOnly?: boolean } = {}) =>
+    connectedAgent("permanent", { ...options, tabSharing: "everyTab" });
+
+  const attachedIds = (browser: FakeBrowser): number[] =>
+    ((browser.storageData.get("loopin_attached_tabs") as LocalAttachedTab[] | undefined) ?? []).map((t) => t.tabId);
+
+  const announcedIds = (socket: FakeWebSocket): number[] =>
+    socket.messages().flatMap((m) => (m.type === "tab:attached" ? [(m.tab as { tabId: number }).tabId] : []));
+
+  it("shares every open tab once connected, and says so in its state", async () => {
+    const { browser, socket } = await everyTabAgent();
+
+    await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB]));
+    await vi.waitFor(() => expect(announcedIds(socket)).toEqual([TAB]));
+    const state = await browser.request({ type: "get_state" });
+    expect(state).toMatchObject({
+      ok: true,
+      data: { tabSharing: "everyTab", attachedTabs: [{ tabId: TAB, url: TAB_URL, activeTabGranted: true }] },
+    });
+  });
+
+  it("shares a tab as it opens, once, however many events it reports", async () => {
+    const { browser, socket } = await everyTabAgent();
+    await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB]));
+
+    browser.createTab(OTHER, OTHER_URL, "Example Domain");
+
+    await vi.waitFor(() =>
+      expect(browser.storageData.get("loopin_attached_tabs")).toContainEqual(
+        expect.objectContaining({ tabId: OTHER, url: OTHER_URL, title: "Example Domain" }),
+      ),
+    );
+    expect(attachedIds(browser)).toEqual([TAB, OTHER]);
+    expect(announcedIds(socket).filter((id) => id === OTHER).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("runs commands in a tab nobody switched on", async () => {
+    const { browser, socket } = await everyTabAgent();
+    browser.createTab(OTHER, OTHER_URL, "Example Domain");
+    await vi.waitFor(() => expect(attachedIds(browser)).toContain(OTHER));
+
+    socket.serverSends({ type: "command:dispatch", commandId: "c1", tabId: OTHER, command: { type: "browser_snapshot" } });
+
+    await vi.waitFor(() =>
+      expect(socket.messages()).toContainEqual(
+        expect.objectContaining({ type: "command:response", commandId: "c1", ok: true }),
+      ),
+    );
+  });
+
+  it("forgets a tab when it closes", async () => {
+    const { browser, socket } = await everyTabAgent();
+    await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB]));
+
+    browser.closeTab(TAB);
+
+    await vi.waitFor(() => expect(attachedIds(browser)).toEqual([]));
+    expect(socket.messages()).toContainEqual({ type: "tab:detached", tabId: TAB });
+  });
+
+  it("offers nothing to stop: refuses detach requests and has no Stop button to listen to", async () => {
+    const { browser } = await everyTabAgent();
+    await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB]));
+
+    expect(browser.platform.channel.onStopRequested).toBeUndefined();
+    expect(await browser.request({ type: "tab_detach", tabId: TAB })).toEqual({
+      ok: false,
+      error: "Every tab in FakeBrowser is shared; there is nothing to stop.",
+    });
+    expect(await browser.request({ type: "tab_detach_all" })).toMatchObject({ ok: false });
+    expect(attachedIds(browser)).toEqual([TAB]);
+  });
+
+  it("shares nothing while signed out, and stops sharing when the user signs out", async () => {
+    const { browser } = await everyTabAgent();
+    await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB]));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 200 })));
+
+    expect(await browser.request({ type: "auth_logout" })).toMatchObject({ ok: true, data: { attachedTabs: [] } });
+    browser.createTab(OTHER, OTHER_URL);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const state = await browser.request({ type: "get_state" });
+    expect(state).toMatchObject({ ok: true, data: { session: null, attachedTabs: [] } });
+  });
+
+  it("keeps tab metadata off the server in E2EE-only mode", async () => {
+    const { browser, socket } = await everyTabAgent({ e2eeOnly: true });
+    await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB]));
+    browser.createTab(OTHER, OTHER_URL);
+    await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB, OTHER]));
+
+    expect(announcedIds(socket)).toEqual([]);
   });
 });

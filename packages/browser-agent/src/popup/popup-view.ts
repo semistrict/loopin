@@ -1,6 +1,6 @@
 import { formatTabShareId } from "@loopin/protocol";
 import type { AgentRequest, AgentStateSnapshot } from "../agent-api";
-import type { TabAccessModel, TabInfo } from "../platform";
+import type { TabInfo } from "../platform";
 import { describeRecentActivity, getRecentActivityKind } from "../state/activity";
 import type { LocalAttachedTab, PairedCliClient, TabDescriptor } from "../state/store";
 import { buildTabShareMessage, buildTabShareUrl } from "./agent-instructions";
@@ -16,8 +16,24 @@ interface CurrentTabHints {
   sharedEncrypted: string;
 }
 
-/** Explains the current tab's sharing state; only `activeTab` hosts lose access on site changes. */
-function currentTabHints(tabAccess: TabAccessModel): CurrentTabHints {
+/**
+ * Explains the current tab's sharing state. On `"everyTab"` hosts every tab is shared; elsewhere
+ * the user switches tabs on, and only `activeTab` hosts lose access on site changes.
+ */
+function currentTabHints({
+  tabSharing,
+  tabAccess,
+  browserName,
+}: Pick<AgentStateSnapshot, "tabSharing" | "tabAccess" | "browserName">): CurrentTabHints {
+  if (tabSharing === "everyTab") {
+    const pointAt = "Paste the link to point your agent at this one.";
+    return {
+      unshareable: "Open a page to share it with your agent.",
+      unshared: "Sharing this tab…",
+      shared: `Every ${browserName} tab is shared with your agent. ${pointAt}`,
+      sharedEncrypted: `Every ${browserName} tab is shared with your agent, end-to-end encrypted via CLI. ${pointAt}`,
+    };
+  }
   if (tabAccess === "activeTab") {
     const persistence = "Stays active on this site; switching sites pauses access.";
     return {
@@ -255,12 +271,15 @@ export function mountPopup(host: PopupHost): void {
   function renderCurrentTab(state: AgentStateSnapshot): void {
     const tab = currentActiveTab;
     const entry = state.attachedTabs.find((t) => t.tabId === tab?.tabId);
-    const shareable = tab !== null && isScriptableUrl(tab.url);
-    const hints = currentTabHints(state.tabAccess);
+    const everyTab = state.tabSharing === "everyTab";
+    const shareable = tab !== null && (everyTab || isScriptableUrl(tab.url));
+    const hints = currentTabHints(state);
     const host = formatHost(tab?.url) || "Browser page";
 
     renderTabIcon(currentIcon, tab?.url, tab?.favIconUrl ?? entry?.favIconUrl);
     currentTitle.textContent = tab?.title || "Current tab";
+    // Where every tab is shared there is nothing to switch.
+    currentSwitch.classList.toggle("hidden", everyTab);
     setSwitch(currentSwitch, entry);
     currentSwitch.disabled = !shareable;
     shareRow.classList.toggle("hidden", !entry?.activeTabGranted);
@@ -296,7 +315,7 @@ export function mountPopup(host: PopupHost): void {
     }
   }
 
-  function renderOtherTab(tab: LocalAttachedTab): HTMLLIElement {
+  function renderOtherTab(tab: LocalAttachedTab, canStop: boolean): HTMLLIElement {
     const li = document.createElement("li");
     li.className = "row";
 
@@ -319,6 +338,8 @@ export function mountPopup(host: PopupHost): void {
     sub.className = "row-sub";
     statusSub(sub, formatHost(tab.url) || "Tab", tab);
     text.append(title, sub);
+    li.append(icon, text);
+    if (!canStop) return li;
 
     const toggle = document.createElement("button");
     toggle.type = "button";
@@ -328,19 +349,21 @@ export function mountPopup(host: PopupHost): void {
     setSwitch(toggle, tab);
     toggle.addEventListener("click", () => act(() => detachTab(tab.tabId)));
 
-    li.append(icon, text, toggle);
+    li.append(toggle);
     return li;
   }
 
   function renderOtherTabs(state: AgentStateSnapshot): void {
     const activeId = currentActiveTab?.tabId;
     const otherTabs = state.attachedTabs.filter((t) => t.tabId !== activeId);
+    const canStop = state.tabSharing === "chosen";
+    stopAllBtn.classList.toggle("hidden", !canStop);
     others.classList.toggle("hidden", otherTabs.length === 0);
     if (otherTabs.length === 0) return;
 
     const currentShared = otherTabs.length < state.attachedTabs.length;
     othersLabel.textContent = `${currentShared ? "Other shared tabs" : "Shared tabs"} · ${otherTabs.length}`;
-    othersList.replaceChildren(...otherTabs.map(renderOtherTab));
+    othersList.replaceChildren(...otherTabs.map((tab) => renderOtherTab(tab, canStop)));
   }
 
   function renderPairedClient(client: PairedCliClient): HTMLLIElement {

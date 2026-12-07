@@ -131,8 +131,6 @@ import Testing
         ])
         #expect(BridgeEvent.tabRemoved(tabId: 3).name == "tabs.removed")
         #expect(BridgeEvent.tabActivated(tabId: 3).payload == ["tabId": 3])
-        #expect(BridgeEvent.tabStopRequested(tabId: 3).name == "tabs.stopRequested")
-        #expect(BridgeEvent.tabStopRequested(tabId: 3).payload == ["tabId": 3])
         #expect(BridgeEvent.storageChanged(keys: ["a"]).payload == ["keys": ["a"]])
     }
 }

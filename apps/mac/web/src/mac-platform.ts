@@ -50,6 +50,7 @@ export function createMacPlatform({ bridge, coreSlot, loadPageRuntime }: MacPlat
     browserName: MAC_BROWSER_NAME,
     distribution: MAC_DISTRIBUTION,
     tabAccess: "permanent",
+    tabSharing: "everyTab",
 
     storage: {
       get: (keys) => call("storage.get", { keys: [...keys] }),
@@ -63,6 +64,7 @@ export function createMacPlatform({ bridge, coreSlot, loadPageRuntime }: MacPlat
 
     tabs: {
       sessionId: () => call("tabs.sessionId"),
+      list: async () => (await call("tabs.list")).map(toTabInfo),
       get: async (tabId) => toTabInfo(await call("tabs.get", { tabId })),
       async create(url) {
         await call("tabs.create", { url });
@@ -106,7 +108,7 @@ export function createMacPlatform({ bridge, coreSlot, loadPageRuntime }: MacPlat
           if (coreSlot.__loopinCore === core) delete coreSlot.__loopinCore;
         };
       },
-      onStopRequested: (listener) => on("tabs.stopRequested", ({ tabId }) => listener(tabId)),
+      // Every tab is shared (`tabSharing`), so the page overlay has no Stop button to report.
     },
 
     async captureScreenshot(tabId, format, quality) {

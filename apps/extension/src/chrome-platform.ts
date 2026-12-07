@@ -121,6 +121,7 @@ export function createChromePlatform(): BrowserPlatform {
     browserName: detectBrowserName(),
     distribution: CHROME_WEB_STORE_DISTRIBUTION,
     tabAccess: "activeTab",
+    tabSharing: "chosen",
 
     storage: {
       get: (keys) => chrome.storage.local.get([...keys]),
@@ -130,6 +131,10 @@ export function createChromePlatform(): BrowserPlatform {
 
     tabs: {
       sessionId: browserSessionId,
+      async list() {
+        const tabs = await chrome.tabs.query({});
+        return tabs.flatMap((tab) => (tab.id === undefined ? [] : [toTabInfo({ ...tab, id: tab.id })]));
+      },
       async get(tabId) {
         const tab = await chrome.tabs.get(tabId);
         return toTabInfo({ ...tab, id: tabId });

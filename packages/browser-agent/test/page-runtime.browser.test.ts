@@ -6,22 +6,35 @@ import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PAGE_RUNTIME_FILE_NAME, pageRuntimeViteConfig } from "../build/page-runtime-vite";
 import { PAGE_RUNTIME_VERSION, STOP_EVENT_NAME } from "../src/page/runtime-api";
+import type { TabSharingModel } from "../src/platform";
 import { createEvaluatePageScripting, type EvaluateInPage } from "../src/tabs/evaluate-page-scripting";
 
-let outDir: string;
+const outDirs: string[] = [];
+/** The runtime as a `"chosen"` host (the Chrome extension) builds it; most tests use this one. */
 let runtimeJs: string;
+/** The runtime as an `"everyTab"` host (the Mac app) builds it. */
+let everyTabRuntimeJs: string;
 let browser: Browser;
 
+async function buildRuntime(tabSharing: TabSharingModel): Promise<string> {
+  const outDir = mkdtempSync(join(tmpdir(), "loopin-runtime-"));
+  outDirs.push(outDir);
+  await build({
+    ...pageRuntimeViteConfig({ outDir, emptyOutDir: true, tabSharing }),
+    configFile: false,
+    logLevel: "silent",
+  });
+  return readFileSync(join(outDir, PAGE_RUNTIME_FILE_NAME), "utf8");
+}
+
 beforeAll(async () => {
-  outDir = mkdtempSync(join(tmpdir(), "loopin-runtime-"));
-  await build({ ...pageRuntimeViteConfig({ outDir, emptyOutDir: true }), configFile: false, logLevel: "silent" });
-  runtimeJs = readFileSync(join(outDir, PAGE_RUNTIME_FILE_NAME), "utf8");
+  [runtimeJs, everyTabRuntimeJs] = await Promise.all([buildRuntime("chosen"), buildRuntime("everyTab")]);
   browser = await chromium.launch();
 }, 60_000);
 
 afterAll(async () => {
   await browser?.close();
-  rmSync(outDir, { recursive: true, force: true });
+  for (const outDir of outDirs) rmSync(outDir, { recursive: true, force: true });
 });
 
 describe("page runtime & on-page visual indicator", () => {
@@ -137,6 +150,32 @@ describe("page runtime & on-page visual indicator", () => {
       stoppedCount: (window as unknown as { __stoppedCount: number }).__stoppedCount,
     }));
     expect(afterStop).toEqual({ overlayPresent: false, stoppedCount: 1 });
+
+    await page.close();
+  });
+
+  it("has no Stop button where every tab is shared", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.setContent(`<!doctype html><html><body><button>Go</button></body></html>`);
+    await page.evaluate(() => {
+      const orig = Element.prototype.attachShadow;
+      Element.prototype.attachShadow = function (init: ShadowRootInit) {
+        const sr = orig.call(this, init);
+        (window as unknown as { __testShadowRoot: ShadowRoot }).__testShadowRoot = sr;
+        return sr;
+      };
+    });
+    await page.addScriptTag({ content: everyTabRuntimeJs });
+
+    await page.evaluate(() => window.__loopin!.snapshot(false, null, true));
+    const bar = await page.evaluate(() => {
+      const sr = (window as unknown as { __testShadowRoot?: ShadowRoot }).__testShadowRoot;
+      return {
+        topBar: Boolean(sr?.querySelector(".top-bar")),
+        stopButton: Boolean(sr?.querySelector(".bar-stop")),
+      };
+    });
+    expect(bar).toEqual({ topBar: true, stopButton: false });
 
     await page.close();
   });

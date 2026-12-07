@@ -7,6 +7,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var environment: AppEnvironment?
     private var selfCheck: SelfCheckRunner?
+    private let agentTools = AgentToolsInstaller()
+    /// URLs macOS asked us to open before the browser existed: a launch to open them.
+    private var urlsToOpenAtLaunch: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.build()
@@ -29,13 +32,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             : FileManager.default.temporaryDirectory.appendingPathComponent("loopin-self-check-\(UUID().uuidString).json")
         let environment = AppEnvironment(webRoot: webRoot, storageURL: storageURL)
         self.environment = environment
-        environment.start()
+        environment.start(opening: urlsToOpenAtLaunch)
+        urlsToOpenAtLaunch = []
 
         if let reportPath {
             let runner = SelfCheckRunner(environment: environment, reportURL: URL(fileURLWithPath: reportPath),
                                          arguments: arguments)
             selfCheck = runner
             runner.start()
+        } else {
+            // Once the first window is on screen, as a sheet on it.
+            DispatchQueue.main.async { [weak self] in
+                self?.agentTools.suggestIfNeeded(on: environment.frontWindow)
+            }
+        }
+    }
+
+    /// URLs from other apps (`open`, links while Loopin is the default browser). Only web pages:
+    /// the URL types in Info.plist are http and https.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let pages = urls.filter { url in
+            let isWebPage = ["http", "https"].contains(url.scheme?.lowercased()) && url.host?.isEmpty == false
+            if !isWebPage { Self.log.error("Not opening \(url.absoluteString, privacy: .public): not a web page") }
+            return isWebPage
+        }
+        if let environment {
+            environment.open(pages)
+        } else {
+            urlsToOpenAtLaunch += pages
         }
     }
 
@@ -54,6 +78,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
     // MARK: - Actions that reach the delegate when no browser window is key
+
+    @objc func installAgentTools(_ sender: Any?) {
+        agentTools.installFromMenu()
+    }
 
     @objc func newWindow(_ sender: Any?) {
         environment?.browser.openWindow()

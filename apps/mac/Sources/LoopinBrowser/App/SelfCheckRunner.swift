@@ -15,7 +15,8 @@ import WebKit
 /// 4. the popover, signed in: its check, a snapshot image, a real click on a `target="_blank"`
 ///    link (a tab must open and the popover close), then in a reopened popover a real click on
 ///    its Copy button (the pasteboard must receive the share link and the popover close);
-/// 5. a real click on the overlay's Stop button in a shared tab: the agent must stop sharing it;
+/// 5. a URL handed over the way `open` does (a GetURL Apple event): it must open in a selected tab
+///    that the agent shares without anyone switching it on;
 /// 6. window images, then the sidebar and tab shortcuts through the real menu key equivalents.
 ///
 /// A page result's `artifacts` ({name: base64}) are written next to the report as files and
@@ -68,10 +69,10 @@ final class SelfCheckRunner {
 
         report["popupSignedIn"] = await popupPhase("signedIn")
 
-        if let stopTab = agentReport["stopProbe"]?["tabId"]?.numberValue.flatMap({ TabID(exactly: $0) }) {
-            report["stopButton"] = await pressStop(in: stopTab)
+        if let fixtureURL, let page = URL(string: "second.html?opened-by=open", relativeTo: URL(string: fixtureURL)) {
+            report["openURL"] = await openFromAnotherApp(page.absoluteURL)
         } else {
-            report["stopButton"] = ["ok": false, "error": "the agent check left no shared tab to stop"]
+            report["openURL"] = ["ok": false, "error": "no fixture URL to open"]
         }
         report["indicatorAtEnd"] = indicatorReport(name: "toolbar-at-end")
         report["windowImages"] = await windowImages()
@@ -184,52 +185,46 @@ final class SelfCheckRunner {
                 "openedURL": .string(change.url ?? ""), "popoverClosed": .bool(didClose)]
     }
 
-    // MARK: - Stop button
+    // MARK: - Opening URLs from other apps
 
-    /// Selects the shared tab and clicks the Stop button of its loopin overlay like a user.
-    private func pressStop(in tabId: TabID) async -> JSONValue {
-        guard let (tab, window) = environment.browser.tab(tabId),
-              let controller = environment.windows.controller(for: window.id)
-        else { return ["ok": false, "error": .string("tab \(tabId) is gone")] }
-        environment.browser.selectTab(tabId)
-        controller.window?.makeKeyAndOrderFront(nil)
-
-        let probe: JSONValue
-        do {
-            probe = try await tab.evaluate(body: "return window.__loopinSelfCheckStopButton?.() ?? null;",
-                                           arguments: [:], world: .page)
-        } catch {
-            return ["ok": false, "error": .string("locating the Stop button: \(error)")]
-        }
-        guard let point = cssPoint(probe) else {
-            return ["ok": false, "error": "the overlay shows no Stop button", "probe": probe]
-        }
+    /// Sends this process the GetURL Apple event that `open -b com.semistrict.loopin.browser <url>`
+    /// (or a link clicked in another app) delivers, then waits for the page: it must open in a new
+    /// selected tab of the front window, and the agent must share it (the sidebar marks it).
+    private func openFromAnotherApp(_ url: URL) async -> JSONValue {
+        let browser = environment.browser
         let indicator = environment.indicator
-        let cleared = NextEvent(on: indicator.changes) { changed in
-            changed == tabId && indicator.board.perTab[tabId] == nil
+        let opened = NextEvent(on: browser.changes) { change in
+            if case .tabOpened = change { true } else { false }
         }
-        let markedBefore = indicator.board.isShared(tabId)
-        click(tab.webView, at: point)
-        let didClear = await cleared.value(within: Self.deadline) != nil
-
-        var result: [String: JSONValue] = [
-            "tabId": .number(Double(tabId)), "clickedAt": probe, "sidebarMarkedBefore": .bool(markedBefore),
-            "sidebarMarkCleared": .bool(didClear && !indicator.board.isShared(tabId)),
-        ]
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kInternetEventClass), eventID: AEEventID(kAEGetURL),
+            targetDescriptor: NSAppleEventDescriptor(processIdentifier: ProcessInfo.processInfo.processIdentifier),
+            returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+        event.setParam(NSAppleEventDescriptor(string: url.absoluteString), forKeyword: keyDirectObject)
         do {
-            let overlay = try await tab.evaluate(
-                body: "return Boolean(document.documentElement.querySelector(':scope > [data-loopin-overlay]'));",
-                arguments: [:], world: .page)
-            result["overlayRemoved"] = .bool(overlay == false)
-            let state = try await environment.agent.handleRequest(["type": "get_state"])
-            let shared = state["data"]?["attachedTabs"]?.arrayValue?.compactMap { $0["tabId"]?.numberValue } ?? []
-            result["stillShared"] = .array(shared.map(JSONValue.number))
-            result["detached"] = .bool(!shared.contains(Double(tabId)))
+            try event.sendEvent(options: [.noReply], timeout: Self.deadline)
         } catch {
-            result["error"] = .string(String(describing: error))
+            opened.cancel()
+            return ["ok": false, "error": .string("sending the GetURL event: \(error)")]
         }
-        result["ok"] = .bool(didClear && result["overlayRemoved"] == true && result["detached"] == true)
-        return .object(result)
+        guard case .tabOpened(let tabId, window: let windowId)? = await opened.value(within: Self.deadline) else {
+            return ["ok": false, "error": "no tab opened"]
+        }
+        let shared = NextEvent(on: indicator.changes) { changed in changed == tabId && indicator.board.isShared(tabId) }
+        var isShared = indicator.board.isShared(tabId)
+        if isShared {
+            shared.cancel()
+        } else {
+            isShared = await shared.value(within: Self.deadline) != nil
+        }
+        guard let (tab, window) = browser.tab(tabId) else { return ["ok": false, "error": "the opened tab closed"] }
+        let info = browser.info(tab, in: window)
+        let selected = window.id == windowId && info.active && browser.focusedWindow?.id == window.id
+        return [
+            "ok": .bool(info.url == url.absoluteString && selected && isShared),
+            "tabId": .number(Double(tabId)), "url": .string(info.url), "selectedInFrontWindow": .bool(selected),
+            "sharedInSidebar": .bool(isShared),
+        ]
     }
 
     // MARK: - Clicks

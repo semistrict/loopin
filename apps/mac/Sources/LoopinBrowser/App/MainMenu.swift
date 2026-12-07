@@ -22,6 +22,8 @@ enum MainMenu {
         let menu = NSMenu(title: name)
         menu.addItem(withTitle: "About \(name)", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
                      keyEquivalent: "")
+        menu.addItem(withTitle: "Install Command-Line Tool & Agent Skills…",
+                     action: #selector(AppDelegate.installAgentTools(_:)), keyEquivalent: "")
         menu.addItem(.separator())
         let services = NSMenu(title: "Services")
         menu.addItem(submenu(services, title: "Services"))

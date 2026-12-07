@@ -56,11 +56,15 @@ export async function runPopupSelfCheck({ bridge, diagnostics, options }: PopupS
     const response = (await bridge.call("core.request", { request: { type: "get_state" } })) as unknown as AgentResponse;
     assert(response.ok, `get_state: ${JSON.stringify(response)}`);
     const s = response.data;
-    assert(s.browserName === "Loopin" && s.tabAccess === "permanent", `${s.browserName} ${s.tabAccess}`);
+    assert(
+      s.browserName === "Loopin" && s.tabAccess === "permanent" && s.tabSharing === "everyTab",
+      `${s.browserName} ${s.tabAccess} ${s.tabSharing}`,
+    );
     return {
       signedIn: s.session !== null,
       browserName: s.browserName,
       tabAccess: s.tabAccess,
+      tabSharing: s.tabSharing,
       wsStatus: s.wsStatus,
       browserPrefix: s.browserPrefix,
       attachedTabs: s.attachedTabs.map((t) => ({ tabId: t.tabId, url: t.url ?? null, activeTabGranted: t.activeTabGranted })),
@@ -95,9 +99,14 @@ export async function runPopupSelfCheck({ bridge, diagnostics, options }: PopupS
         "signed-in view with a share link",
       );
       const hint = element("current-hint").textContent ?? "";
-      assert(hint === "Paste the link into your agent. Stays active until you switch it off.", `hint: ${hint}`);
+      assert(
+        hint === "Every Loopin tab is shared with your agent. Paste the link to point your agent at this one.",
+        `hint: ${hint}`,
+      );
       assert(element("browser-label").textContent === "Loopin", "footer names Loopin");
-      assert(element("current-switch").getAttribute("aria-checked") === "true", "this tab is switched on");
+      // Every tab is shared: there is no switch to turn this one off, nor a Stop all.
+      assert(!isShown("current-switch"), "no switch for this tab");
+      assert(!isShown("stop-all-btn"), "no Stop all");
       return {
         currentTitle: element("current-title").textContent,
         currentSub: element("current-sub").textContent,
