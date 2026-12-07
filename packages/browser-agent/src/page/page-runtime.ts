@@ -22,6 +22,81 @@ function detectEngine(): "chromium" | "webkit" | "firefox" {
   return "chromium";
 }
 
+/** A rectangle in the layout viewport's coordinates (those of `getBoundingClientRect`), in CSS px. */
+interface Box {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+const intersect = (a: Box, b: Box): Box => ({
+  left: Math.max(a.left, b.left),
+  top: Math.max(a.top, b.top),
+  right: Math.min(a.right, b.right),
+  bottom: Math.min(a.bottom, b.bottom),
+});
+
+/** The part of the page on screen: the visual viewport, which pinch zoom shrinks and pans. */
+function visibleArea(): Box {
+  const visual = window.visualViewport;
+  if (!visual) return { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+  return {
+    left: visual.offsetLeft,
+    top: visual.offsetTop,
+    right: visual.offsetLeft + visual.width,
+    bottom: visual.offsetTop + visual.height,
+  };
+}
+
+/** An element's parent in the flat tree: through slots and out of shadow roots. */
+function flatTreeParent(element: Element): Element | null {
+  if (element.assignedSlot) return element.assignedSlot;
+  if (element.parentElement) return element.parentElement;
+  const root = element.getRootNode();
+  return root instanceof ShadowRoot ? root.host : null;
+}
+
+/**
+ * The padding boxes of the ancestors whose overflow clips `element` (scroll panes, `overflow:
+ * hidden` cards), innermost first. Ancestors an absolutely positioned element escapes (those
+ * below its containing block) do not clip it, nor does any ancestor clip a fixed element. The
+ * root and body are left to the viewport.
+ */
+function clippingBoxes(element: Element): Box[] {
+  const boxes: Box[] = [];
+  let position = getComputedStyle(element).position;
+  for (let node = flatTreeParent(element); node; node = flatTreeParent(node)) {
+    if (position === "fixed" || node === document.documentElement || node === document.body) break;
+    const style = getComputedStyle(node);
+    const containsPositioned = position !== "absolute" || style.position !== "static";
+    if (!containsPositioned) continue;
+    position = style.position;
+    if (style.display === "inline" || (style.overflowX === "visible" && style.overflowY === "visible")) continue;
+    const rect = node.getBoundingClientRect();
+    const left = rect.left + node.clientLeft;
+    const top = rect.top + node.clientTop;
+    boxes.push({ left, top, right: left + node.clientWidth, bottom: top + node.clientHeight });
+  }
+  return boxes;
+}
+
+/** Resolves once `count` frames have rendered, or after a short while in pages that render none. */
+function framesRendered(count: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, 100);
+    const next = (left: number) =>
+      requestAnimationFrame(() => {
+        if (left > 1) next(left - 1);
+        else {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    next(count);
+  });
+}
+
 function createRuntime(): LoopinPageRuntime {
   let injected: PlaywrightInjectedScriptInstance | null = null;
   let lastRefs = new Map<string, Element>();
@@ -415,23 +490,24 @@ function createRuntime(): LoopinPageRuntime {
       }
     },
 
-    prepareElementCapture(ref) {
+    async prepareElementCapture(ref) {
       const target = resolveRef(ref);
       if (!target) return notFound(ref);
-      const viewport = { width: window.innerWidth, height: window.innerHeight };
-      // Center an element that fits; otherwise show as much of it as fits, from its start.
+      // Center an element that fits on screen; otherwise show as much of it as fits, from its start.
       const before = target.getBoundingClientRect();
+      const fits = visibleArea();
       target.scrollIntoView({
-        block: before.height <= viewport.height ? "center" : "start",
-        inline: before.width <= viewport.width ? "center" : "start",
+        block: before.height <= fits.bottom - fits.top ? "center" : "start",
+        inline: before.width <= fits.right - fits.left ? "center" : "start",
         behavior: "instant",
       });
+      // Scroll handlers run on the next frame and may move the element (a header that collapses).
+      await framesRendered(2);
+
       const rect = target.getBoundingClientRect();
-      const left = Math.max(0, rect.left);
-      const top = Math.max(0, rect.top);
-      const right = Math.min(viewport.width, rect.right);
-      const bottom = Math.min(viewport.height, rect.bottom);
-      if (right - left < 1 || bottom - top < 1) {
+      let visible: Box = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+      for (const box of [visibleArea(), ...clippingBoxes(target)]) visible = intersect(visible, box);
+      if (visible.right - visible.left < 1 || visible.bottom - visible.top < 1) {
         return {
           ok: false,
           error: {
@@ -440,12 +516,25 @@ function createRuntime(): LoopinPageRuntime {
           },
         };
       }
+      // A capture shows the visual viewport: under pinch zoom, a panned part of the layout viewport.
+      const visual = window.visualViewport;
+      const scale = visual?.scale ?? 1;
+      const origin = { x: visual?.offsetLeft ?? 0, y: visual?.offsetTop ?? 0 };
       return {
         ok: true,
         capture: {
-          clip: { x: left, y: top, width: right - left, height: bottom - top },
-          viewport,
-          truncated: left > rect.left || top > rect.top || right < rect.right || bottom < rect.bottom,
+          clip: {
+            x: visible.left - origin.x,
+            y: visible.top - origin.y,
+            width: visible.right - visible.left,
+            height: visible.bottom - visible.top,
+          },
+          viewport: { width: window.innerWidth / scale, height: window.innerHeight / scale },
+          truncated:
+            visible.left > rect.left ||
+            visible.top > rect.top ||
+            visible.right < rect.right ||
+            visible.bottom < rect.bottom,
         },
       };
     },

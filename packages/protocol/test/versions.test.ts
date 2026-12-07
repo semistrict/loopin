@@ -9,6 +9,7 @@ import {
   checkExtensionVersion,
   commandRequirement,
   compareSemver,
+  outdatedAgentError,
   isSemverAtLeast,
   parseSemver,
 } from "../src/index";
@@ -73,6 +74,18 @@ describe("semver & CWS release history", () => {
     expect(commandRequirement({ type: "browser_take_screenshot", ref: "e7" })).toMatchObject({
       version: "0.8.0",
     });
+  });
+
+  it("tells an element screenshot from an outdated agent's viewport screenshot", () => {
+    const shot = { type: "screenshot", mimeType: "image/png", base64: "AQID" } as const;
+    const element = { type: "browser_take_screenshot", ref: "e7" } as const;
+    expect(outdatedAgentError(element, { ...shot, ref: "e7" })).toBeNull();
+    expect(outdatedAgentError(element, shot)).toMatchObject({
+      code: "UPGRADE_REQUIRED",
+      message: expect.stringContaining("v0.8.0 or newer"),
+    });
+    expect(outdatedAgentError({ type: "browser_take_screenshot" }, shot)).toBeNull();
+    expect(outdatedAgentError({ type: "browser_done" }, { type: "done" })).toBeNull();
   });
 
   it("enforces the default 0.3.0 ratchet across every deployed CWS release profile", () => {

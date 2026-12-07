@@ -182,6 +182,8 @@ export const ScreenshotResultSchema = z.object({
   type: z.literal("screenshot"),
   mimeType: z.enum(["image/png", "image/jpeg"]),
   base64: z.string(),
+  /** The element shown, when the command named one; agents before 0.8.0 never set it. */
+  ref: z.string().optional(),
   note: z.string().optional(),
 });
 

@@ -9,6 +9,7 @@ import {
   isSemverAtLeast,
   parseTabShareId,
   TabCommandSchema,
+  upgradeRequiredError,
   type AttachedTab,
   type CommandError,
   type CommandRecord,
@@ -490,10 +491,7 @@ export class UserDO extends DurableObject<Env> {
         targetTab.tab_key,
         targetTab.tab_id,
         request.command,
-        {
-          code: "UPGRADE_REQUIRED",
-          message: `${requirement.feature} requires loopin Chrome extension v${requirement.version} or newer. Ask the user to update the loopin extension.`,
-        },
+        upgradeRequiredError(requirement),
         now,
       );
     }

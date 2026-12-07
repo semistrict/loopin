@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -45,6 +45,8 @@ async function createMockDumbRelayAndBrowser() {
   });
   const pairedClients = new Map<string, string>();
   const relayInterceptedBodies: string[] = [];
+  /** Set to act like an agent before 0.8.0, whose schema strips options it does not know. */
+  const agent = { stripsElementRef: false };
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -160,11 +162,15 @@ async function createMockDumbRelayAndBrowser() {
           type: "tab:command:result",
           tabId: 11,
           shareId: formatTabShareId(browserPrefix, 11),
-          result: {
-            type: "screenshot",
-            mimeType: "image/png",
-            base64: Buffer.from(rpc.command.ref ? `PNG_OF_${rpc.command.ref}` : "PNG_BYTES").toString("base64"),
-          },
+          result: (() => {
+            const ref = agent.stripsElementRef ? undefined : rpc.command.ref;
+            return {
+              type: "screenshot",
+              mimeType: "image/png",
+              base64: Buffer.from(ref ? `PNG_OF_${ref}` : "PNG_BYTES").toString("base64"),
+              ...(ref && { ref }),
+            };
+          })(),
         };
       } else {
         responsePayload = {
@@ -196,7 +202,7 @@ async function createMockDumbRelayAndBrowser() {
     return new Response("Not found", { status: 404 });
   };
 
-  return { pairingToken, browserPrefix, mockFetch, relayInterceptedBodies };
+  return { pairingToken, browserPrefix, mockFetch, relayInterceptedBodies, agent };
 }
 
 function makeSignedInStore() {
@@ -237,7 +243,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
   });
 
   it("pairs, lists tabs, snapshots, evaluates, saves screenshots, and keeps relay completely blind", async () => {
-    const { pairingToken, mockFetch, relayInterceptedBodies } = await createMockDumbRelayAndBrowser();
+    const { pairingToken, mockFetch, relayInterceptedBodies, agent } = await createMockDumbRelayAndBrowser();
     const store = makeSignedInStore();
 
     const run = async (argv: string[]) => {
@@ -286,6 +292,15 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       const elementShot = await run(["screenshot", "--ref", "e2", "--element", "Deploy", "--raw", "--out", elementShotPath]);
       expect(elementShot.code).toBe(0);
       expect(readFileSync(elementShotPath, "utf8")).toBe("PNG_OF_e2");
+
+      // A browser too old for element screenshots answers with the whole viewport: refuse it.
+      agent.stripsElementRef = true;
+      const outdatedPath = join(tmp, "outdated.png");
+      const outdated = await run(["screenshot", "--ref", "e2", "--out", outdatedPath]);
+      expect(outdated.code).not.toBe(0);
+      expect(outdated.stderr).toContain("UPGRADE_REQUIRED");
+      expect(existsSync(outdatedPath)).toBe(false);
+      agent.stripsElementRef = false;
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

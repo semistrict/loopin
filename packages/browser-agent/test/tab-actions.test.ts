@@ -141,7 +141,8 @@ describe("page runtime sequencing", () => {
   });
 
   it("captures an element losslessly, then crops it to the requested encoding", async () => {
-    const { browser, executor, crops } = setup("permanent");
+    const { browser, tab, executor, crops } = setup("permanent");
+    tab.runtimeVersion = PAGE_RUNTIME_VERSION;
     const capture: ElementCapture = {
       clip: { x: 10, y: 20, width: 100, height: 50 },
       viewport: { width: 800, height: 600 },
@@ -155,10 +156,20 @@ describe("page runtime sequencing", () => {
       ref: "e7",
     });
 
-    expect(outcome).toEqual({ ok: true, result: { type: "screenshot", mimeType: "image/jpeg", base64: "Q1JPUA==" } });
+    expect(outcome).toEqual({
+      ok: true,
+      result: { type: "screenshot", mimeType: "image/jpeg", base64: "Q1JPUA==", ref: "e7" },
+    });
     expect(browser.callsTo("prepareElementCapture").map((c) => c.args)).toEqual([["e7"]]);
     expect(browser.screenshots).toEqual([{ tabId: TAB, format: "png", quality: undefined }]);
     expect(crops).toEqual([["AQID", capture, { format: "jpeg", quality: 50 }]]);
+    // The element is measured with the overlay already hidden, right before the capture.
+    expect(browser.runtimeCalls.map((c) => c.method)).toEqual([
+      "setOverlayHidden",
+      "prepareElementCapture",
+      "setOverlayHidden",
+      "indicate",
+    ]);
     expect(browser.callsTo("setOverlayHidden").map((c) => c.args)).toEqual([[true], [false]]);
     expect(browser.callsTo("indicate").map((c) => c.args)).toEqual([["query", 'Capturing "Pricing table"']]);
   });
@@ -180,7 +191,8 @@ describe("page runtime sequencing", () => {
   });
 
   it("reports an element it cannot find without capturing anything", async () => {
-    const { browser, executor, crops } = setup("permanent");
+    const { browser, tab, executor, crops } = setup("permanent");
+    tab.runtimeVersion = PAGE_RUNTIME_VERSION;
     browser.runtime.prepareElementCapture = () => ({
       ok: false,
       error: { code: "ELEMENT_NOT_FOUND", message: 'Ref "e9" not found' },
@@ -191,6 +203,7 @@ describe("page runtime sequencing", () => {
     expect(outcome).toEqual({ ok: false, error: { code: "ELEMENT_NOT_FOUND", message: 'Ref "e9" not found' } });
     expect(browser.screenshots).toEqual([]);
     expect(crops).toEqual([]);
+    expect(browser.callsTo("setOverlayHidden").map((c) => c.args)).toEqual([[true], [false]]);
   });
 
   it("reports a closed tab as TAB_NOT_FOUND", async () => {

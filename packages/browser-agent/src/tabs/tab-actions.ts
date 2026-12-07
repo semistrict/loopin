@@ -137,42 +137,55 @@ export function createTabCommandExecutor(
     }
   };
 
-  /** Captures the viewport with loopin's own overlay hidden, so it never covers the page. */
-  const captureViewport = async (tabId: number, encoding: ImageEncoding): Promise<string> => {
+  /** Runs `work` with loopin's own overlay hidden, so captures never show it over the page. */
+  const withOverlayHidden = async <T>(tabId: number, work: () => Promise<T>): Promise<T> => {
     await runtime.setOverlayHidden(tabId, true);
-    await sleep(60);
     try {
-      return await platform.captureScreenshot(tabId, encoding.format, encoding.quality);
+      return await work();
     } finally {
       await runtime.setOverlayHidden(tabId, false);
     }
   };
 
-  const screenshot = async (tabId: number, command: ScreenshotCommand, label: string): Promise<TabActionOutcome> => {
-    const encoding: ImageEncoding = command.raw ? { format: "png" } : { format: "jpeg", quality: 50 };
-    let base64: string;
-    let note: string | undefined;
-    if (command.ref === undefined) {
-      base64 = await captureViewport(tabId, encoding);
-    } else {
-      const prepared = await runtime.call(tabId, "prepareElementCapture", [command.ref]);
+  const captureViewport = (tabId: number, encoding: ImageEncoding): Promise<TabActionOutcome> =>
+    withOverlayHidden(tabId, async () => {
+      await sleep(60);
+      const base64 = await platform.captureScreenshot(tabId, encoding.format, encoding.quality);
+      return { ok: true, result: { type: "screenshot", mimeType: IMAGE_MIME_TYPES[encoding.format], base64 } };
+    });
+
+  const captureElement = (tabId: number, ref: string, encoding: ImageEncoding): Promise<TabActionOutcome> =>
+    withOverlayHidden(tabId, async () => {
+      // The runtime measures once the page has settled (and repainted without the overlay):
+      // capture right away, before anything moves.
+      const prepared = await runtime.call(tabId, "prepareElementCapture", [ref]);
       if (!prepared.ok) return prepared;
       const { capture } = prepared;
       // Capture losslessly, so the crop is the only lossy encoding.
-      base64 = await crop(await captureViewport(tabId, { format: "png" }), capture, encoding);
-      if (capture.truncated) {
-        note = "The element does not fit in the viewport: the screenshot shows only its visible part.";
-      }
-    }
+      const png = await platform.captureScreenshot(tabId, "png");
+      const base64 = await crop(png, capture, encoding);
+      const note = capture.truncated
+        ? "Part of the element is off screen or scrolled out of its container: the screenshot shows only its visible part."
+        : undefined;
+      return {
+        ok: true,
+        result: { type: "screenshot", mimeType: IMAGE_MIME_TYPES[encoding.format], base64, ref, ...(note && { note }) },
+      };
+    });
+
+  const screenshot = async (tabId: number, command: ScreenshotCommand, label: string): Promise<TabActionOutcome> => {
+    const encoding: ImageEncoding = command.raw ? { format: "png" } : { format: "jpeg", quality: 50 };
+    const outcome =
+      command.ref === undefined
+        ? await captureViewport(tabId, encoding)
+        : await captureElement(tabId, command.ref, encoding);
+    if (!outcome.ok) return outcome;
     try {
       await runtime.call(tabId, "indicate", ["query", label]);
     } catch {
       // Best-effort visual feedback after capture
     }
-    return {
-      ok: true,
-      result: { type: "screenshot", mimeType: IMAGE_MIME_TYPES[encoding.format], base64, ...(note && { note }) },
-    };
+    return outcome;
   };
 
   const run = async (tabId: number, command: TabCommand): Promise<TabActionOutcome> => {

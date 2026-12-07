@@ -17,6 +17,7 @@ import {
   formatKeyFingerprint,
   openPairAckEnvelope,
   openRpcResponseEnvelope,
+  outdatedAgentError,
   parsePairingToken,
   parseTabShareId,
   sealPairHelloEnvelope,
@@ -728,6 +729,9 @@ export class LoopinRelayClient {
     );
 
     if (rpcRes.type === "tab:command:result") {
+      // The relay is blind, so no one checked the browser's release before sending.
+      const outdated = outdatedAgentError(command, rpcRes.result);
+      if (outdated) return { ok: false, error: outdated };
       const latest = this.store.load();
       latest.currentTab = {
         browserPrefix: targetBrowser.browserPrefix,

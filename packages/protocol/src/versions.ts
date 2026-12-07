@@ -7,7 +7,7 @@
  * clean Upgrade Required response.
  */
 
-import type { TabCommand } from "./commands";
+import type { CommandError, TabCommand, TabCommandResult } from "./commands";
 
 export const EXTENSION_ID = "bckkdkglbcghhkppcpdigcpgjccdggig" as const;
 
@@ -227,6 +227,27 @@ export function commandRequirement(command: TabCommand): CommandRequirement | nu
     default:
       return null;
   }
+}
+
+/** What to tell the agent when the connected release is too old for its command. */
+export function upgradeRequiredError(requirement: CommandRequirement): CommandError {
+  return {
+    code: "UPGRADE_REQUIRED",
+    message: `${requirement.feature} requires loopin Chrome extension v${requirement.version} or newer. Ask the user to update the loopin extension.`,
+  };
+}
+
+/**
+ * Checks that `result` shows the agent ran `command` as sent, for callers that cannot tell the
+ * agent's release beforehand (the end-to-end encrypted relay hides it): a release too old for an
+ * option drops it and answers without it. Returns the error to report instead, or `null`.
+ */
+export function outdatedAgentError(command: TabCommand, result: TabCommandResult): CommandError | null {
+  const requirement = commandRequirement(command);
+  if (!requirement) return null;
+  const honored =
+    command.type !== "browser_take_screenshot" || (result.type === "screenshot" && result.ref === command.ref);
+  return honored ? null : upgradeRequiredError(requirement);
 }
 
 export interface ExtensionVersionCheckInput {
