@@ -194,6 +194,17 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
     supportsDeviceCertE2ee: true,
     supportsBrowserDone: true,
   },
+  {
+    version: "0.8.0",
+    commit: "c1b7574",
+    wsAuthParam: "access_token",
+    sendsBrowserId: true,
+    sendsVersionParam: true,
+    supportsShortShareIds: true,
+    supportsManualE2ee: true,
+    supportsDeviceCertE2ee: true,
+    supportsBrowserDone: true,
+  },
 ] as const;
 
 /**
