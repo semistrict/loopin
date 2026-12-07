@@ -73,10 +73,16 @@ function clippingBoxes(element: Element): Box[] {
     if (!containsPositioned) continue;
     position = style.position;
     if (style.display === "inline" || (style.overflowX === "visible" && style.overflowY === "visible")) continue;
+    // client* sizes ignore CSS transforms, while the bounding rect has them: scale the padding
+    // box by how much the border box was scaled, so a `scale(0.5)` pane clips at its visible edge.
     const rect = node.getBoundingClientRect();
-    const left = rect.left + node.clientLeft;
-    const top = rect.top + node.clientTop;
-    boxes.push({ left, top, right: left + node.clientWidth, bottom: top + node.clientHeight });
+    const layoutWidth = node instanceof HTMLElement ? node.offsetWidth : rect.width;
+    const layoutHeight = node instanceof HTMLElement ? node.offsetHeight : rect.height;
+    const scaleX = layoutWidth > 0 ? rect.width / layoutWidth : 1;
+    const scaleY = layoutHeight > 0 ? rect.height / layoutHeight : 1;
+    const left = rect.left + node.clientLeft * scaleX;
+    const top = rect.top + node.clientTop * scaleY;
+    boxes.push({ left, top, right: left + node.clientWidth * scaleX, bottom: top + node.clientHeight * scaleY });
   }
   return boxes;
 }

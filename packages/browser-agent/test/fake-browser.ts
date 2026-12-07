@@ -51,6 +51,8 @@ export class FakeBrowser {
   /** What `tabs.sessionId()` answers; change it to simulate a browser restart. */
   sessionId = "session-1";
   readonly screenshots: Array<{ tabId: number; format: ScreenshotFormat; quality?: number }> = [];
+  /** Tabs `showForCapture` brought to the front, in order. */
+  readonly shownForCapture: number[] = [];
   /** Per-method page runtime overrides; unlisted methods answer `{ ok: true }`. */
   readonly runtime: Record<string, RuntimeBehavior> = {
     snapshot: (tab) => ({
@@ -257,6 +259,10 @@ export class FakeBrowser {
             return () => this.stopListeners.delete(listener);
           },
         }),
+      },
+      showForCapture: async (tabId) => {
+        this.requireTab(tabId);
+        this.shownForCapture.push(tabId);
       },
       captureScreenshot: async (tabId, format, quality) => {
         this.scriptableTab(tabId);

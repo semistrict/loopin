@@ -14,7 +14,7 @@ export type TabActionOutcome =
 /** The part of the platform that executing tab commands needs. */
 export type TabActionPlatform = Pick<
   BrowserPlatform,
-  "tabAccess" | "tabs" | "captureScreenshot" | "classifyError" | "isTransientNavigationError"
+  "tabAccess" | "tabs" | "showForCapture" | "captureScreenshot" | "classifyError" | "isTransientNavigationError"
 >;
 
 export interface TabCommandExecutor {
@@ -137,8 +137,12 @@ export function createTabCommandExecutor(
     }
   };
 
-  /** Runs `work` with loopin's own overlay hidden, so captures never show it over the page. */
-  const withOverlayHidden = async <T>(tabId: number, work: () => Promise<T>): Promise<T> => {
+  /**
+   * Runs `work`, which captures the tab, once the tab is on show (where the host can only capture
+   * that) and with loopin's own overlay hidden, so captures never show it over the page.
+   */
+  const whileCapturable = async <T>(tabId: number, work: () => Promise<T>): Promise<T> => {
+    await platform.showForCapture?.(tabId);
     await runtime.setOverlayHidden(tabId, true);
     try {
       return await work();
@@ -148,14 +152,14 @@ export function createTabCommandExecutor(
   };
 
   const captureViewport = (tabId: number, encoding: ImageEncoding): Promise<TabActionOutcome> =>
-    withOverlayHidden(tabId, async () => {
+    whileCapturable(tabId, async () => {
       await sleep(60);
       const base64 = await platform.captureScreenshot(tabId, encoding.format, encoding.quality);
       return { ok: true, result: { type: "screenshot", mimeType: IMAGE_MIME_TYPES[encoding.format], base64 } };
     });
 
   const captureElement = (tabId: number, ref: string, encoding: ImageEncoding): Promise<TabActionOutcome> =>
-    withOverlayHidden(tabId, async () => {
+    whileCapturable(tabId, async () => {
       // The runtime measures once the page has settled (and repainted without the overlay):
       // capture right away, before anything moves.
       const prepared = await runtime.call(tabId, "prepareElementCapture", [ref]);

@@ -191,9 +191,12 @@ export function createChromePlatform(): BrowserPlatform {
       },
     },
 
-    async captureScreenshot(tabId, format, quality) {
-      // Chrome captures what a window shows: select the tab first (without focusing the window).
+    // Chrome captures what a window shows: select the tab (without focusing the window).
+    async showForCapture(tabId) {
       await chrome.tabs.update(tabId, { active: true });
+    },
+
+    async captureScreenshot(tabId, format, quality) {
       const { windowId } = await chrome.tabs.get(tabId);
       const dataUrl = await chrome.tabs.captureVisibleTab(
         windowId,

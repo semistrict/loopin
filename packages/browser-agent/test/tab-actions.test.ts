@@ -126,6 +126,7 @@ describe("page runtime sequencing", () => {
     const outcome = await executor.execute(TAB, { type: "browser_take_screenshot" });
 
     expect(outcome).toEqual({ ok: true, result: { type: "screenshot", mimeType: "image/jpeg", base64: "AQID" } });
+    expect(browser.shownForCapture).toEqual([TAB]);
     expect(browser.screenshots).toEqual([{ tabId: TAB, format: "jpeg", quality: 50 }]);
     expect(browser.callsTo("setOverlayHidden").map((c) => c.args)).toEqual([[true], [false]]);
     expect(browser.callsTo("indicate").map((c) => c.args)).toEqual([["query", "Taking screenshot"]]);
@@ -148,7 +149,12 @@ describe("page runtime sequencing", () => {
       viewport: { width: 800, height: 600 },
       truncated: false,
     };
-    browser.runtime.prepareElementCapture = () => ({ ok: true, capture });
+    // Showing a tab can change its layout (Chrome selects it to capture it): measure after that.
+    let shownWhenMeasured: number[] = [];
+    browser.runtime.prepareElementCapture = () => {
+      shownWhenMeasured = [...browser.shownForCapture];
+      return { ok: true, capture };
+    };
 
     const outcome = await executor.execute(TAB, {
       type: "browser_take_screenshot",
@@ -161,6 +167,7 @@ describe("page runtime sequencing", () => {
       result: { type: "screenshot", mimeType: "image/jpeg", base64: "Q1JPUA==", ref: "e7" },
     });
     expect(browser.callsTo("prepareElementCapture").map((c) => c.args)).toEqual([["e7"]]);
+    expect(shownWhenMeasured).toEqual([TAB]);
     expect(browser.screenshots).toEqual([{ tabId: TAB, format: "png", quality: undefined }]);
     expect(crops).toEqual([["AQID", capture, { format: "jpeg", quality: 50 }]]);
     // The element is measured with the overlay already hidden, right before the capture.

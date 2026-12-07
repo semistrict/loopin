@@ -119,11 +119,13 @@ describe("Chrome platform", () => {
     expect(chromeStub.action.setTitle).toHaveBeenLastCalledWith({ title: "loopin — Control Active Tab" });
   });
 
-  it("selects the tab, captures its window and strips the data URL prefix", async () => {
+  it("selects the tab to show it for capture, then captures its window and strips the data URL prefix", async () => {
     const { chromeStub } = stubChrome();
     const platform = createChromePlatform();
-    expect(await platform.captureScreenshot(4, "jpeg", 50)).toBe("iVBOR");
+    await platform.showForCapture!(4);
     expect(chromeStub.tabs.update).toHaveBeenCalledWith(4, { active: true });
+    expect(await platform.captureScreenshot(4, "jpeg", 50)).toBe("iVBOR");
+    expect(chromeStub.tabs.update).toHaveBeenCalledTimes(1);
     expect(chromeStub.tabs.captureVisibleTab).toHaveBeenCalledWith(9, { format: "jpeg", quality: 50 });
   });
 

@@ -141,6 +141,22 @@ describe("element screenshots", () => {
     await page.close();
   });
 
+  it("clips by a scaled container at its visible edge", async () => {
+    const { page, refs } = await openPage(`
+      <div style="height: 100px"></div>
+      <div style="width: 200px; height: 100px; overflow: hidden; border: 10px solid rgb(0, 255, 0); transform: scale(0.5); transform-origin: 0 0">
+        <section aria-label="Shrunk" style="width: 100px; height: 300px; background: rgb(255, 0, 0)"></section>
+      </div>
+      <div style="height: 1000px"></div>
+    `);
+    const shot = await screenshotElement(page, refs.get("Shrunk")!, { format: "png" });
+
+    // The pane's padding box shows at half size: 100×50 CSS px inside a 5px border, from (5, 105).
+    expect(shot.capture).toMatchObject({ clip: { x: 5, y: 105, width: 50, height: 50 }, truncated: true });
+    for (const pixel of shot.pixels) expect(pixel).toEqual(RED);
+    await page.close();
+  });
+
   it("does not clip an absolutely positioned element by an ancestor it escapes", async () => {
     const { page, refs } = await openPage(`
       <div style="position: relative; height: 200px">

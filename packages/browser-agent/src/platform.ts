@@ -201,9 +201,15 @@ export interface BrowserPlatform {
   readonly toolbar: ToolbarIndicator;
   readonly channel: AgentChannel;
   /**
-   * Captures the visible viewport of `tabId` as base64 (no `data:` prefix), whether or not it is
-   * the selected tab of its window (a host that can only capture what a window shows selects the
-   * tab first). The agent hides its overlay first. `quality` (0–100) applies to JPEG only.
+   * Makes `tabId` what its window shows, on hosts that can only capture that (Chrome). The agent
+   * calls it before measuring anything a capture will show, since a page's layout can change as
+   * it becomes visible. Hosts that capture background tabs as they are leave it out.
+   */
+  showForCapture?(tabId: number): Promise<void>;
+  /**
+   * Captures the visible viewport of `tabId` as base64 (no `data:` prefix), once `showForCapture`
+   * (where the host has it) has shown it. The agent hides its overlay first. `quality` (0–100)
+   * applies to JPEG only.
    */
   captureScreenshot(tabId: number, format: ScreenshotFormat, quality?: number): Promise<string>;
   /** Maps an error thrown by this platform's tab, scripting or capture calls to a command error. */
