@@ -138,3 +138,47 @@ jobs:
           pnpm install --frozen-lockfile
       - name: Run CLI tests
         run: pnpm --filter @loopin/cli test
+
+  # Every push to main deploys the backend Worker (apps/backend/wrangler.jsonc) to
+  # loopin.semistrict.com once the jobs covering it pass. Run CI by hand from the
+  # Actions tab on main to redeploy. The extension's Chrome Web Store release stays manual.
+  deploy-backend:
+    name: Deploy Backend
+    needs: [typecheck-and-build, test-protocol, test-backend]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    environment:
+      name: production
+      url: https://loopin.semistrict.com
+    # One deploy at a time, in push order; a running deploy is never cancelled halfway.
+    concurrency:
+      group: deploy-backend
+      cancel-in-progress: false
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: |
+          if ! command -v pnpm >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local/bin"
+            corepack enable --install-directory "$HOME/.local/bin" pnpm
+            export PATH="$HOME/.local/bin:$PATH"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+          pnpm install --frozen-lockfile
+      # Secrets (BOUNCER_ORIGIN_SEED) stay as deployed: wrangler deploy keeps existing secret values.
+      - name: Deploy
+        working-directory: apps/backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          DEPLOY_MESSAGE: "${{ github.sha }}: ${{ github.event.head_commit.message || 'manual redeploy' }}"
+        run: |
+          first_line="${DEPLOY_MESSAGE%%$'\n'*}"
+          pnpm exec wrangler deploy --message "${first_line:0:100}"
