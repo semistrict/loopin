@@ -1,10 +1,10 @@
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { skillGuide } from "@loopin/mcp-tools";
 import { formatKeyFingerprint, PQ_RPC_SUITE, type TabCommand } from "@loopin/protocol";
 import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
 import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
 import { formatTabsListMarkdown, runStdioMcpServer } from "./mcp-stdio";
-import skillGuide from "./skill-guide.md?raw";
 
 const VERSION = "0.1.0";
 
@@ -139,7 +139,7 @@ export async function runCli(
 
   // Needs no session, config or network: agents run it first, before anything is set up.
   if (command === "skill") {
-    io.stdout(`${skillGuide.trimEnd()}\n\n${SKILL_GUIDE_END}`);
+    io.stdout(`${skillGuide("loopin-browser").trimEnd()}\n\n${SKILL_GUIDE_END}`);
     return 0;
   }
   const rest = argv.slice(1);

@@ -18,7 +18,7 @@ Modern TypeScript pnpm monorepo for a Playwright-MCP-compatible AI agent browser
 packages/
   protocol/       # @loopin/protocol — shared Playwright-MCP command, PQ E2EE crypto, relay, WS, and auth schemas
   browser-agent/  # @loopin/browser-agent — host-independent agent core, page runtime, and popup UI
-  mcp-tools/      # @loopin/mcp-tools — MCP tool registry and result formatting shared by the hosted and CLI MCP servers
+  mcp-tools/      # @loopin/mcp-tools — MCP tools, result formatting and agent skills shared by the hosted and CLI MCP servers
 apps/
   backend/      # @loopin/backend — Cloudflare Worker MCP server + blind E2EE relay + per-user SQLite UserDO
   cli/          # @loopin/cli — open-source post-quantum E2EE CLI (`loopin`) and local stdio MCP bridge (`loopin mcp`)
@@ -75,7 +75,11 @@ Other apps (and agents) open pages in Loopin like in any browser: `open -b com.s
 
 Loopin.app carries everything a coding agent needs: `Contents/Helpers/loopin` is the CLI built as a Node single executable (`pnpm --filter @loopin/cli build:sea`), and `Contents/Resources/skills/` holds the repository's `skills/`. At startup the app offers to install them (and **Loopin → Install Command-Line Tool & Agent Skills…** does it any time) as symlinks into the app: `~/.local/bin/loopin`, `~/.agents/skills/<name>`, and `~/.claude/skills/<name>` when Claude Code is set up. It never replaces a file or link that isn't its own.
 
-The `loopin-browser` skill is a stub that runs `loopin skill`, which prints the guide built into that CLI version (`apps/cli/src/skill-guide.md`), so the instructions always match the installed app. Then "open example.com in Loopin" is all an agent needs to hear.
+The `loopin-browser` skill is a stub that runs `loopin skill`, which prints the guide built into that CLI version (`packages/mcp-tools/guides/loopin-browser.md`), so the instructions always match the installed app. Then "open example.com in Loopin" is all an agent needs to hear.
+
+#### Skills over MCP
+
+Both MCP servers (hosted `/mcp` and the local `loopin mcp`) serve the same skills through the [MCP Skills Extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills) (`io.modelcontextprotocol/skills`): they declare it, answer `skills/list` and `skills/get`, and serve `skill://loopin-browser/SKILL.md` through `resources/read`. Over MCP the SKILL.md carries the guide itself under the installable skill's frontmatter, and the servers' `instructions` point at it for clients without the extension. `@loopin/mcp-tools` generates `src/skills.generated.ts` (contents, sizes, `sha256` digests) from `guides/` and `skills/`: after editing either, run `pnpm --filter @loopin/mcp-tools generate` (a test fails while it is stale).
 
 The self-check (`apps/mac/scripts/self-check.mjs`) launches the app with throwaway storage and `--self-check`: the agent page boots the core, starts and cancels a Bouncer device login, then, signed in with a stand-in session against an in-page fake backend, checks that every tab is shared and nothing can stop sharing one, and runs every agent command through the core's WebSocket dispatch on a local fixture page, example.com and github.com; the app clicks the popover's Copy button and a link like a user. A URL is also handed to the app as `open` does (a GetURL Apple event), which must open in a selected tab that the agent shares. It prints each check and writes `apps/mac/self-check/out/report.json` with popover, tab and toolbar images. It needs network access.
 

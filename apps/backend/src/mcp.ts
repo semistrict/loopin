@@ -6,6 +6,8 @@ import {
   type SharedTabsListing,
   formatCommandOutcome,
   registerBrowserTools,
+  registerSkills,
+  SKILLS_INSTRUCTIONS,
 } from "@loopin/mcp-tools";
 import type { UserDO } from "./user-do";
 
@@ -43,7 +45,8 @@ function recordOutcome(record: CommandRecord): CommandOutcome {
 }
 
 function createLoopinMcpServer(stub: DurableObjectStub<UserDO>, userSub: string): McpServer {
-  const server = new McpServer({ name: "loopin", version: "0.1.0" });
+  const server = new McpServer({ name: "loopin", version: "0.1.0" }, { instructions: SKILLS_INSTRUCTIONS });
+  registerSkills(server);
 
   registerBrowserTools(server, {
     tabParamDescription:

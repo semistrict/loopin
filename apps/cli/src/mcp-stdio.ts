@@ -5,6 +5,8 @@ import {
   formatCommandOutcome,
   formatSharedTabs,
   registerBrowserTools,
+  registerSkills,
+  SKILLS_INSTRUCTIONS,
 } from "@loopin/mcp-tools";
 import type { LoopinRelayClient, TabsListOutcome } from "./client";
 
@@ -36,7 +38,8 @@ export function formatTabsListMarkdown(outcome: TabsListOutcome): string {
 }
 
 export function createLocalE2eeMcpServer(client: LoopinRelayClient): McpServer {
-  const server = new McpServer({ name: "loopin-e2ee", version: "0.1.0" });
+  const server = new McpServer({ name: "loopin-e2ee", version: "0.1.0" }, { instructions: SKILLS_INSTRUCTIONS });
+  registerSkills(server);
 
   registerBrowserTools(server, {
     tabParamDescription: "Optional target tab share ID (e.g. k3v), index, or URL to snapshot and select",
