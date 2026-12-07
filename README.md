@@ -58,13 +58,15 @@ pnpm test
 
 ### Loopin for Mac
 
-Requires macOS 15+, a Swift 6 toolchain (Xcode or the command line tools) and Node 25.5+ to build the bundled CLI (`node --build-sea`).
+Download the notarized app (Apple silicon, macOS 15+) from [Releases](https://github.com/semistrict/loopin/releases), or build it yourself. Building requires macOS 15+, a Swift 6 toolchain (Xcode or the command line tools) and Node 25.5+ to build the bundled CLI (`node --build-sea`).
 
 ```bash
 pnpm start:mac        # build the web pages and Loopin.app (apps/mac/build/), then open it
 pnpm bundle:mac       # just build apps/mac/build/Loopin.app
 pnpm test:swift       # Swift unit tests (bridge contract, storage, tab order, address bar)
 pnpm self-check:mac   # bundle, then drive the real agent core in the real app (below)
+NOTARY_KEYCHAIN_PROFILE=<profile> pnpm --filter @loopin/mac package
+                      # Developer ID-signed, notarized Loopin-<version>-macOS-<arch>.dmg in apps/mac/build/
 ```
 
 In the app, click the loopin toolbar button and **Sign in** (Bouncer opens in a new tab). From then on every tab is shared with your agents, from the moment it opens: there is no per-tab switch and no Stop button, and the sidebar marks every tab. Tab IDs start over on every launch.
@@ -130,3 +132,7 @@ pnpm run deploy:extension # Build dist + .zip/.crx + upload & submit to CWS
 - `browser_evaluate` — Evaluate JavaScript on the page or a target `ref` using loopin's zero-`eval` JS-in-JS AST interpreter
 - `browser_done` — Tell the user you have finished in the tab: the page shows a green ✓ with your optional `message` (e.g. "Token created") and the toolbar badge reads `DONE`; any later command clears it
 - `browser_tabs` — Inspect extension connection status and shared tab state
+
+## License
+
+BSD 3-Clause. See [LICENSE](LICENSE).

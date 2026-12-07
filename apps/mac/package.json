@@ -1,6 +1,7 @@
 {
   "name": "@loopin/mac",
   "version": "0.1.0",
+  "license": "BSD-3-Clause",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,6 +12,7 @@
     "swift:test": "swift test",
     "bundle": "pnpm build && scripts/bundle.sh",
     "start": "pnpm bundle && open build/Loopin.app",
+    "package": "pnpm bundle && scripts/package.sh",
     "self-check": "pnpm bundle && node scripts/self-check.mjs"
   },
   "dependencies": {
