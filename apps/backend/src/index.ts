@@ -8,7 +8,7 @@ import {
   parseTabShareId,
   type ServerToExtensionMessage,
 } from "@loopin/protocol";
-import { createBouncerClient, mcpResourceUri } from "./auth";
+import { createBouncerClient, handleWellKnownBouncerRequest, mcpResourceUri } from "./auth";
 import { renderLandingHtml } from "./site/landing";
 import { renderPrivacyHtml } from "./site/privacy";
 import { handleMcpRequest } from "./mcp";
@@ -198,9 +198,15 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
       const bouncer = createBouncerClient(env, { fetch: deps.fetchImpl, cache });
 
       try {
-        // bouncer.json, MCP protected resource metadata, and the extension's /auth/* routes. These
-        // fail (500) when the origin seed is unusable rather than publish a document Bouncer
-        // would reject.
+        // bouncer.json (with Loopin's appearance policy), MCP protected resource metadata, and the
+        // extension's /auth/* routes. These fail (500) when the origin seed is unusable rather than
+        // publish a document Bouncer would reject.
+        const wellKnown = await handleWellKnownBouncerRequest(request, env, {
+          fetch: deps.fetchImpl,
+          cache,
+        });
+        if (wellKnown) return wellKnown;
+
         const handled = await bouncer.handleRequest(request);
         if (handled) return handled;
 

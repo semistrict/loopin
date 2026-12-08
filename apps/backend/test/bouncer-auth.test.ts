@@ -46,6 +46,32 @@ describe("/.well-known/bouncer.json", () => {
       v: 1,
       name: "loopin",
       native_clients: true,
+      appearance: {
+        style: "clean",
+        radius: "lg",
+        color_scheme: "auto",
+        background_style: "mesh",
+        fonts: {
+          display: "Bricolage Grotesque",
+          sans: "Inter",
+          mono: "JetBrains Mono",
+        },
+        light: {
+          background: "#f2f2f5",
+          card: "#ffffff",
+          primary: "#2563eb",
+          accent: "#16a34a",
+          border: "#dcdce2",
+        },
+        dark: {
+          background: "#0a0b0e",
+          card: "#13151b",
+          primary: "#3b82f6",
+          accent: "#22c55e",
+          border: "#262a35",
+        },
+        icon_url: `${env.BOUNCER_ORIGIN}/icon.png`,
+      },
     });
   });
 
