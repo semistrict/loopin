@@ -1,0 +1,58 @@
+import { EXTENSION_STORE_URL } from "@loopin/protocol";
+import { env } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import { createAppHandler } from "../src/index";
+import { MAC_DOWNLOAD_URL } from "../src/site/page";
+import { createTestBouncerIdentity } from "./bouncer-identity";
+
+const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+
+async function get(path: string, method = "GET"): Promise<Response> {
+  const bouncer = await createTestBouncerIdentity();
+  const handler = createAppHandler({ fetchImpl: bouncer.mockFetch });
+  return handler.fetch!(new Request(`${env.BOUNCER_ORIGIN}${path}`, { method }), env, ctx);
+}
+
+describe("landing page", () => {
+  it.each(["/", "/support"])("%s links to the Chrome Web Store and the Mac app", async (path) => {
+    const res = await get(path);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    expect(res.headers.get("Cache-Control")).toBe("public, max-age=60");
+
+    const html = await res.text();
+    expect(html).toContain(`href="${EXTENSION_STORE_URL}"`);
+    expect(html).toContain(`href="${MAC_DOWNLOAD_URL}"`);
+  });
+
+  it("shows this deployment's MCP endpoint", async () => {
+    const html = await (await get("/")).text();
+    expect(html).toContain(`<code id="mcp-url">${env.BOUNCER_ORIGIN}/mcp</code>`);
+    expect(html).toContain(`claude mcp add --transport http loopin ${env.BOUNCER_ORIGIN}/mcp`);
+  });
+
+  it("loads no third-party fonts, scripts or styles", async () => {
+    const html = await (await get("/")).text();
+    const external = [...html.matchAll(/<(?:link|script)\b[^>]*\b(?:href|src)="(https?:[^"]+)"/g)]
+      .map((match) => match[1])
+      .filter((url) => !url!.startsWith(env.BOUNCER_ORIGIN));
+    expect(external).toEqual([]);
+    expect(html).not.toMatch(/url\(\s*["']?https?:/);
+  });
+
+  it("answers HEAD with the same headers and no body", async () => {
+    const res = await get("/", "HEAD");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    expect(await res.text()).toBe("");
+  });
+});
+
+describe("privacy page", () => {
+  it("serves the policy", async () => {
+    const res = await get("/privacy");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("public, max-age=300");
+    expect(await res.text()).toContain("<h1>Privacy Policy</h1>");
+  });
+});
