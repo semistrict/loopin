@@ -8,6 +8,8 @@ const icon = {
   window: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01"/></svg>`,
   pause: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/></svg>`,
   lock: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg>`,
+  check: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>`,
+  key: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m11 12 8.5-8.5M16.5 6.5l2.5 2.5M14 9l2 2"/></svg>`,
   code: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M13.5 4.5l-3 15"/></svg>`,
 };
 
@@ -122,6 +124,11 @@ h1 {
 .loop-word circle { fill: var(--green); transform-box: fill-box; transform-origin: center; transform: scale(0); animation: pop 0.45s cubic-bezier(0.3, 1.6, 0.5, 1) 1.5s forwards; }
 .lead { margin: 46px 0 0; max-width: 34em; color: var(--ink-2); font-size: clamp(16.5px, 1.6vw, 19px); line-height: 1.6; text-wrap: pretty; }
 .cta { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 34px; }
+.proof { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 24px 0 0; padding: 0; list-style: none; font-size: 14px; }
+.proof li { display: inline-flex; align-items: center; gap: 7px; color: var(--ink-2); }
+.proof .ico { width: 16px; height: 16px; stroke-width: 2.4; color: var(--green); }
+.proof a { color: inherit; text-decoration: none; border-bottom: 1px dashed var(--line-strong); transition: color 0.2s, border-color 0.2s; }
+.proof a:hover { color: var(--ink); border-color: currentColor; }
 .fine { margin: 18px 0 0; color: var(--ink-3); font-size: 13px; }
 .fine a { color: var(--ink-2); text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
 .fine a:hover { color: var(--ink); }
@@ -256,6 +263,62 @@ details pre { margin: 0; padding: 0 14px 14px; color: var(--ink-2); font-size: 1
 .algos { display: flex; flex-wrap: wrap; gap: 6px; }
 .algos code { padding: 3px 8px; border-radius: 6px; font-size: 11.5px; color: var(--ink-2); background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line); }
 
+/* Why */
+.features { display: grid; gap: 18px; margin-top: 52px; }
+.feature {
+  display: grid; gap: 40px; align-items: center; scroll-margin-top: 24px;
+  padding: clamp(24px, 4.4vw, 56px); border-radius: 28px; border: 1px solid var(--line-strong);
+  background: radial-gradient(70% 90% at 0% 0%, rgba(59, 130, 246, 0.13), transparent 60%), var(--surface);
+}
+.feature-e2ee { background: radial-gradient(70% 90% at 100% 100%, rgba(34, 197, 94, 0.12), transparent 60%), var(--surface); }
+@media (min-width: 940px) { .feature { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 64px; } }
+.feature-copy { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.feature h3 { margin: 0 0 4px; font-size: clamp(38px, 5vw, 64px); font-weight: 740; line-height: 0.98; letter-spacing: -0.045em; }
+.zero, .enc { background-clip: text; -webkit-background-clip: text; color: transparent; }
+.zero { background-image: linear-gradient(170deg, #fff 20%, var(--blue-soft)); font-size: 1.5em; line-height: 0.8; vertical-align: -0.06em; }
+.enc { background-image: linear-gradient(170deg, #fff 10%, var(--green-soft)); }
+.feature p { margin: 0; color: var(--ink-2); font-size: 16.5px; }
+.feature .note { color: var(--ink-3); font-size: 14px; }
+.dialogs { position: relative; display: grid; min-width: 0; padding: 14px 0 0; }
+.dialog {
+  position: relative; padding: 18px 20px 16px; border-radius: 14px; font-size: 13.5px; color: #e8eaed;
+  background: #202124; border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 0 30px 60px -30px rgba(0, 0, 0, 0.9);
+}
+.dialog-typical { width: 92%; opacity: 0.5; filter: saturate(0.5); transform: rotate(-1.6deg); }
+.dialog-loopin {
+  z-index: 1; width: 86%; justify-self: end; margin-top: -34px;
+  border-color: rgba(34, 197, 94, 0.5); box-shadow: 0 0 0 5px rgba(34, 197, 94, 0.08), 0 34px 70px -24px rgba(0, 0, 0, 0.95);
+}
+.dialog-tag {
+  position: absolute; top: -10px; left: 16px; padding: 2px 9px; border-radius: 999px;
+  font: 500 10.5px var(--mono); letter-spacing: 0.04em; color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--line-strong);
+}
+.dialog-loopin .dialog-tag { color: var(--green-soft); background: #10261a; border-color: rgba(34, 197, 94, 0.45); }
+.dialog-title { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; }
+.dialog-ico { width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0; background: linear-gradient(135deg, #5f6368, #3c4043); }
+.dialog-it { margin: 14px 0 6px; color: #bdc1c6; font-size: 13px; }
+.dialog ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: #bdc1c6; font-size: 13px; }
+.dialog-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.dialog-btns span { padding: 6px 15px; border-radius: 999px; font-size: 12.5px; font-weight: 500; color: #8ab4f8; border: 1px solid rgba(255, 255, 255, 0.18); }
+.dialog-btns .go { color: #202124; background: #8ab4f8; border-color: transparent; }
+.dialog-note { justify-self: end; margin: 14px 4% 0 0 !important; font: 500 12.5px var(--mono) !important; color: var(--green-soft) !important; }
+.pipe { display: flex; flex-direction: column; min-width: 0; }
+.node { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 14px 16px; border-radius: 14px; background: #07080a; border: 1px solid var(--line-strong); }
+.node-k { font: 500 10.5px var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-3); }
+.node code { color: var(--ink); font-size: 13px; overflow-wrap: anywhere; }
+.node-relay { position: relative; margin: 0 6%; border-style: dashed; border-color: rgba(34, 197, 94, 0.4); background: rgba(7, 8, 10, 0.7); }
+.cipher { display: grid; color: rgba(110, 231, 160, 0.55) !important; font-size: 12px !important; letter-spacing: 0.04em; overflow: hidden; white-space: nowrap; }
+.cipher span { animation: scramble 3.6s steps(1) infinite; }
+.cipher span:nth-child(2) { animation-delay: -1.2s; }
+.cipher span:nth-child(3) { animation-delay: -2.4s; }
+.blind { position: absolute; top: 12px; right: 14px; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--green-soft); }
+.blind .ico { width: 14px; height: 14px; }
+.wire {
+  display: block; width: 2px; height: 34px; margin: 0 auto;
+  background: repeating-linear-gradient(180deg, var(--green) 0 5px, transparent 5px 11px);
+  opacity: 0.7; animation: wire 0.9s linear infinite;
+}
+
 /* Trust */
 .trust { display: grid; gap: 1px; margin-top: 52px; border-radius: 22px; overflow: hidden; background: var(--line); border: 1px solid var(--line); }
 @media (min-width: 620px) { .trust { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
@@ -302,6 +365,8 @@ footer { margin-top: clamp(80px, 11vw, 140px); border-top: 1px solid var(--line)
 @keyframes ping { 0% { transform: scale(0.6); opacity: 0.9; } 80%, 100% { transform: scale(1.9); opacity: 0; } }
 @keyframes type { to { width: calc(var(--n) * 1ch); } }
 @keyframes blink { 50% { opacity: 0; } }
+@keyframes wire { to { background-position: 0 11px; } }
+@keyframes scramble { 33% { opacity: 0.45; } 66% { opacity: 1; transform: translateX(-1ch); } }
 @keyframes press { 50% { transform: scale(0.97); filter: brightness(1.2); } }
 `;
 
@@ -341,9 +406,9 @@ export function renderLandingHtml(origin: string): string {
   const body = `    <header class="shell nav">
       <a class="brand" href="/">${brandMark(30)}<span>loopin</span></a>
       <nav class="nav-links" aria-label="Sections">
+        <a href="#why">Why loopin</a>
         <a href="#how">How it works</a>
         <a href="#connect">Connect</a>
-        <a href="#trust">Privacy &amp; security</a>
         <a href="${GITHUB_URL}">GitHub</a>
       </nav>
       ${chromeButton("Add to Chrome", "sm")}
@@ -353,21 +418,98 @@ export function renderLandingHtml(origin: string): string {
       <section class="hero">
         <div class="shell hero-grid">
           <div>
-            <a class="eyebrow rise" style="--d:0.05s" href="${EXTENSION_STORE_URL}"><i class="live"></i>Now on the Chrome Web Store${icon.arrow}</a>
+            <a class="eyebrow rise" style="--d:0.05s" href="${EXTENSION_STORE_URL}"><i class="live"></i>Chrome Web Store · zero permissions${icon.arrow}</a>
             <h1 class="rise" style="--d:0.12s">Put your agent <span class="loop-word">in the loop<svg viewBox="0 0 330 40" aria-hidden="true"><path d="M6 24 C 90 40, 220 38, 304 12" /><circle cx="318" cy="9" r="7.5" /></svg></span>.</h1>
             <p class="lead rise" style="--d:0.24s">
               Share the browser tab you're on (or several, even across browsers) with Claude Code,
-              Codex, Cursor or any MCP client. Your agent sees that tab and nothing else, access
-              pauses when it leaves the site, and optional post-quantum encryption keeps our relay
-              blind.
+              Codex, Cursor or any MCP client. loopin installs with zero permissions, sees only the
+              tabs you switch on, and can encrypt everything end to end so even our relay can't
+              read it.
             </p>
             <div class="cta rise" style="--d:0.34s">
               ${chromeButton("Add to Chrome")}
               ${macButton("Download for Mac")}
             </div>
-            <p class="fine rise" style="--d:0.42s">Free and <a href="${GITHUB_URL}">open source</a> (BSD-3) · Mac app for Apple silicon, macOS 15+</p>
+            <ul class="proof rise" style="--d:0.42s">
+              <li>${icon.check}<a href="#zero">Zero permissions</a></li>
+              <li>${icon.check}<a href="#e2ee">End-to-end encrypted</a></li>
+              <li>${icon.check}<a href="${GITHUB_URL}">Open source</a></li>
+            </ul>
           </div>
           ${STAGE}
+        </div>
+      </section>
+
+      <section id="why" class="shell section">
+        <p class="kicker">Why loopin</p>
+        <h2>Nothing to grant. Nothing to read.</h2>
+        <div class="features">
+          <article id="zero" class="feature">
+            <div class="feature-copy">
+              <h3><span class="zero">0</span> permissions.</h3>
+              <p>
+                Open loopin on the Chrome Web Store and the install dialog has nothing to warn you
+                about. No “read and change all your data on all websites”, no browsing history, no
+                native helper app.
+              </p>
+              <p class="note">
+                loopin works through Chrome's <code>activeTab</code>: access to one tab, granted when
+                you click the loopin icon on it and paused when the tab moves to another site. Its
+                only other permissions, <code>scripting</code> and <code>storage</code>, carry no
+                install warning either.
+              </p>
+              <a class="link" href="${EXTENSION_STORE_URL}">See for yourself on the Chrome Web Store${icon.arrow}</a>
+            </div>
+            <div class="dialogs" aria-hidden="true">
+              <div class="dialog dialog-typical">
+                <span class="dialog-tag">A typical browser agent</span>
+                <div class="dialog-title"><i class="dialog-ico"></i>Add “Browser Agent”?</div>
+                <p class="dialog-it">It can:</p>
+                <ul>
+                  <li>Read and change all your data on all websites</li>
+                  <li>Read and change your browsing history</li>
+                  <li>Communicate with cooperating native applications</li>
+                </ul>
+                <div class="dialog-btns"><span>Cancel</span><span class="go">Add extension</span></div>
+              </div>
+              <div class="dialog dialog-loopin">
+                <span class="dialog-tag">loopin</span>
+                <div class="dialog-title">${brandMark(24)}Add “loopin”?</div>
+                <div class="dialog-btns"><span>Cancel</span><span class="go">Add extension</span></div>
+              </div>
+              <p class="dialog-note">That's the whole dialog.</p>
+            </div>
+          </article>
+
+          <article id="e2ee" class="feature feature-e2ee">
+            <div class="feature-copy">
+              <h3>End-to-end <span class="enc">encrypted</span>.</h3>
+              <p>
+                With the open-source <code>loopin</code> CLI, every command and every response is
+                encrypted between your agent's machine and your browser. Our relay forwards
+                ciphertext it has no key for: never your URLs, titles, page content, screenshots or
+                commands.
+              </p>
+              <div class="algos"><code>ML-KEM-1024 + P-384</code><code>ML-DSA-87</code><code>HKDF-SHA-384</code><code>AES-256-GCM</code></div>
+              <p class="note">
+                Post-quantum hybrid key exchange and signatures. Switch on
+                <strong>Encrypted CLI only</strong> in the popup and hosted access is turned off
+                entirely, so no tab metadata ever reaches Cloudflare.
+              </p>
+              <a class="link" href="#connect">Set up the encrypted CLI${icon.arrow}</a>
+            </div>
+            <div class="pipe" aria-hidden="true">
+              <div class="node"><span class="node-k">Your agent</span><code>loopin click e14</code></div>
+              <i class="wire"></i>
+              <div class="node node-relay">
+                <span class="node-k">loopin relay</span>
+                <code class="cipher"><span>9f3a c1e0 77b2 04d9 e5a1 3c8f</span><span>d20b 6e47 0b9c 52f1 a8e3 19d6</span><span>4c7e 0a93 f1d8 2b65 7e0c 93af</span></code>
+                <span class="blind">${icon.lock}Can't read this</span>
+              </div>
+              <i class="wire"></i>
+              <div class="node"><span class="node-k">Your browser</span><code>Clicked button "Place order"</code></div>
+            </div>
+          </article>
         </div>
       </section>
 
@@ -434,12 +576,12 @@ export function renderLandingHtml(origin: string): string {
 
       <section id="trust" class="shell section">
         <p class="kicker">Privacy &amp; security</p>
-        <h2>Built to be trusted with your browser.</h2>
+        <h2>And the rest of the details.</h2>
         <div class="trust">
           <div class="trust-item">
             ${icon.window}
-            <h3>One tab, nothing else</h3>
-            <p>The extension uses Chrome's <code>activeTab</code> permission and no host permissions. It can't read a tab you haven't switched on.</p>
+            <h3>Only the tabs you choose</h3>
+            <p>Your agent sees the tabs you switch on, and nothing else: not your other tabs, your history or your bookmarks.</p>
           </div>
           <div class="trust-item">
             ${icon.pause}
@@ -447,9 +589,9 @@ export function renderLandingHtml(origin: string): string {
             <p>Same-site navigation keeps working. If the tab jumps to another site, access stops until you click loopin again.</p>
           </div>
           <div class="trust-item">
-            ${icon.lock}
-            <h3>A relay that can't read</h3>
-            <p>In encrypted mode, loopin's Cloudflare backend forwards ciphertext it has no key for.</p>
+            ${icon.key}
+            <h3>Revoke any device</h3>
+            <p>Bouncer certifies each device's keys when you sign in. Revoke a browser or CLI under <strong>Your devices</strong> at any time.</p>
           </div>
           <div class="trust-item">
             ${icon.code}
