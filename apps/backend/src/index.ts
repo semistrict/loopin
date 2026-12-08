@@ -9,7 +9,8 @@ import {
   type ServerToExtensionMessage,
 } from "@loopin/protocol";
 import { createBouncerClient, mcpResourceUri } from "./auth";
-import { renderLandingHtml, renderPrivacyHtml } from "./landing";
+import { renderLandingHtml } from "./site/landing";
+import { renderPrivacyHtml } from "./site/privacy";
 import { handleMcpRequest } from "./mcp";
 import {
   isE2eeOnlyQuery,
@@ -21,6 +22,29 @@ export { UserDO } from "./user-do";
 
 /** Random per-install ID the extension sends as `?browser=` on /ws. */
 const BROWSER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The human-facing HTML pages, and how long a shared cache may keep each (seconds). */
+function renderSitePage(pathname: string, origin: string): { html: string; maxAge: number } | null {
+  switch (pathname) {
+    case "/":
+    case "/support":
+      return { html: renderLandingHtml(origin), maxAge: 60 };
+    case "/privacy":
+      return { html: renderPrivacyHtml(origin), maxAge: 300 };
+    default:
+      return null;
+  }
+}
+
+function htmlResponse(request: Request, html: string, maxAge: number): Response {
+  return new Response(request.method === "HEAD" ? null : html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": `public, max-age=${maxAge}`,
+    },
+  });
+}
 
 function corsHeaders(request: Request): Headers {
   const origin = request.headers.get("Origin");
@@ -186,37 +210,9 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
           return new Response(null, { status: 204, headers: corsHeaders(request) });
         }
 
-        if ((request.method === "GET" || request.method === "HEAD") && pathname === "/") {
-          const html = renderLandingHtml(env.BOUNCER_ORIGIN);
-          return new Response(request.method === "HEAD" ? null : html, {
-            status: 200,
-            headers: {
-              "Content-Type": "text/html; charset=utf-8",
-              "Cache-Control": "public, max-age=60",
-            },
-          });
-        }
-
-        if ((request.method === "GET" || request.method === "HEAD") && pathname === "/privacy") {
-          const html = renderPrivacyHtml(env.BOUNCER_ORIGIN);
-          return new Response(request.method === "HEAD" ? null : html, {
-            status: 200,
-            headers: {
-              "Content-Type": "text/html; charset=utf-8",
-              "Cache-Control": "public, max-age=300",
-            },
-          });
-        }
-
-        if ((request.method === "GET" || request.method === "HEAD") && pathname === "/support") {
-          const html = renderLandingHtml(env.BOUNCER_ORIGIN);
-          return new Response(request.method === "HEAD" ? null : html, {
-            status: 200,
-            headers: {
-              "Content-Type": "text/html; charset=utf-8",
-              "Cache-Control": "public, max-age=60",
-            },
-          });
+        if (request.method === "GET" || request.method === "HEAD") {
+          const page = renderSitePage(pathname, env.BOUNCER_ORIGIN);
+          if (page) return htmlResponse(request, page.html, page.maxAge);
         }
 
         if ((request.method === "GET" || request.method === "HEAD") && pathname === "/skill.md") {

@@ -4,6 +4,10 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-05",
   "compatibility_flags": ["nodejs_compat"],
+  // Self-hosted fonts for the landing and privacy pages; every other path reaches the Worker.
+  "assets": {
+    "directory": "./public"
+  },
   "routes": [
     {
       "pattern": "loopin.semistrict.com",
