@@ -16,6 +16,10 @@ const ORIGIN = "http://popup.test";
 const STATE: AgentStateSnapshot = {
   backendUrl: "https://loopin.example.com",
   bouncerIssuer: "https://bouncer.example.com",
+  browsishUrl: "https://browsish.example.com",
+  browsishSignedIn: false,
+  pendingBrowsishLogin: null,
+  lastBrowsishHandoff: null,
   mcpUrl: "https://loopin.example.com/mcp",
   browserName: "Chrome",
   tabAccess: "activeTab",
@@ -38,10 +42,22 @@ const STATE: AgentStateSnapshot = {
 };
 
 /** Installed before the popup runs; records Chrome and window API calls in `window.__calls`. */
-function installChromeStub(state: AgentStateSnapshot): void {
-  const w = window as unknown as { __calls: unknown[]; __stateListeners: Array<() => void>; chrome: unknown };
+function installChromeStub({
+  state,
+  permissionGranted,
+}: {
+  state: AgentStateSnapshot;
+  permissionGranted: boolean;
+}): void {
+  const w = window as unknown as {
+    __calls: unknown[];
+    __stateListeners: Array<() => void>;
+    __sessionStorage: Record<string, unknown>;
+    chrome: unknown;
+  };
   w.__calls = [];
   w.__stateListeners = [];
+  w.__sessionStorage = {};
   window.close = () => void w.__calls.push(["window.close"]);
   Object.defineProperty(navigator, "clipboard", {
     value: { writeText: async (text: string) => void w.__calls.push(["clipboard.writeText", text]) },
@@ -64,6 +80,31 @@ function installChromeStub(state: AgentStateSnapshot): void {
     },
     storage: {
       local: { onChanged: { addListener: (listener: () => void) => void w.__stateListeners.push(listener) } },
+      session: {
+        get: async (key: string) => (key in w.__sessionStorage ? { [key]: w.__sessionStorage[key] } : {}),
+        set: async (items: Record<string, unknown>) => {
+          w.__calls.push(["storage.session.set", items]);
+          Object.assign(w.__sessionStorage, items);
+        },
+        remove: async (key: string) => {
+          w.__calls.push(["storage.session.remove", key]);
+          delete w.__sessionStorage[key];
+        },
+      },
+    },
+    permissions: {
+      contains: async (opts: unknown) => {
+        w.__calls.push(["permissions.contains", opts]);
+        return permissionGranted;
+      },
+      request: async (opts: unknown) => {
+        w.__calls.push(["permissions.request", opts]);
+        return true;
+      },
+      remove: async (opts: unknown) => {
+        w.__calls.push(["permissions.remove", opts]);
+        return true;
+      },
     },
   };
 }
@@ -95,7 +136,10 @@ const CONTENT_TYPES: Record<string, string> = {
   ".png": "image/png",
 };
 
-async function openPopup(state: AgentStateSnapshot = STATE): Promise<Page> {
+async function openPopup(
+  state: AgentStateSnapshot = STATE,
+  options: { permissionGranted?: boolean } = {},
+): Promise<Page> {
   const page = await browser.newPage({ viewport: { width: 320, height: 200 } });
   await page.route(`${ORIGIN}/**`, (route) => {
     const file = join(outDir, new URL(route.request().url()).pathname);
@@ -104,7 +148,10 @@ async function openPopup(state: AgentStateSnapshot = STATE): Promise<Page> {
       contentType: CONTENT_TYPES[extname(file)] ?? "application/octet-stream",
     });
   });
-  await page.addInitScript(installChromeStub, state);
+  await page.addInitScript(installChromeStub, {
+    state,
+    permissionGranted: options.permissionGranted ?? false,
+  });
   await page.goto(`${ORIGIN}/popup.html`);
   await page.locator("#view-signed-in:not(.hidden)").waitFor();
   return page;
@@ -164,5 +211,67 @@ describe("extension popup on Chrome APIs", () => {
     );
     await expect.poll(async () => (await calls(page)).length).toBeGreaterThan(before);
     await page.close();
+  });
+
+  it("hides Open in Browsish until shared, confirms before requesting permission, and skips prompt once granted", async () => {
+    const pageUnshared = await openPopup({ ...STATE, browsishSignedIn: true });
+    expect(await pageUnshared.locator("#browsish-row").isVisible()).toBe(false);
+    await pageUnshared.close();
+
+    const sharedTabs = [
+      { tabId: 11, windowId: 1, url: "https://app.acme.dev/", title: "Acme", activeTabGranted: true },
+      ...STATE.attachedTabs,
+    ];
+
+    const pageSignedOut = await openPopup({ ...STATE, attachedTabs: sharedTabs, browsishSignedIn: false });
+    expect(await pageSignedOut.locator("#browsish-row").isVisible()).toBe(true);
+    expect(await pageSignedOut.locator("#browsish-btn").textContent()).toBe("Connect");
+    await pageSignedOut.locator("#browsish-btn").click();
+    await expect.poll(() => calls(pageSignedOut)).toContainEqual([
+      "sendMessage",
+      { type: "browsish_auth_start" },
+    ]);
+    await pageSignedOut.close();
+
+    // First handoff on a site without permission: shows confirmation note, stages pending handoff, then requests on Continue.
+    const pageNeedsPerm = await openPopup(
+      { ...STATE, attachedTabs: sharedTabs, browsishSignedIn: true },
+      { permissionGranted: false },
+    );
+    expect(await pageNeedsPerm.locator("#browsish-btn").textContent()).toBe("Open");
+    await pageNeedsPerm.locator("#browsish-btn").click();
+    await pageNeedsPerm.locator("#browsish-confirm-panel:not(.hidden)").waitFor();
+    expect(await pageNeedsPerm.locator("#browsish-confirm-text").textContent()).toContain("acme.dev");
+    expect(await pageNeedsPerm.locator("#browsish-confirm-panel").textContent()).toContain("ChatGPT");
+    expect((await calls(pageNeedsPerm)).some((c) => (c as unknown[])[0] === "permissions.request")).toBe(false);
+
+    await pageNeedsPerm.locator("#browsish-confirm-continue").click();
+    await expect.poll(() => calls(pageNeedsPerm)).toContainEqual([
+      "permissions.request",
+      { origins: ["*://*.acme.dev/*"] },
+    ]);
+    await expect.poll(async () => {
+      const all = (await calls(pageNeedsPerm)) as Array<[string, Record<string, unknown>]>;
+      return all.some(([fn, arg]) => fn === "sendMessage" && arg?.type === "browsish_handoff_tab");
+    }).toBe(true);
+    expect((await calls(pageNeedsPerm)).some((c) => (c as unknown[])[0] === "permissions.remove")).toBe(false);
+    await pageNeedsPerm.close();
+
+    // Subsequent handoff on an already-granted site: skips confirmation and skips permissions.request.
+    const pageGranted = await openPopup(
+      { ...STATE, attachedTabs: sharedTabs, browsishSignedIn: true },
+      { permissionGranted: true },
+    );
+    await pageGranted.locator("#browsish-btn").click();
+    await expect.poll(() => calls(pageGranted)).toContainEqual([
+      "sendMessage",
+      {
+        type: "browsish_handoff_tab",
+        tab: { tabId: 11, windowId: 1, url: "https://app.acme.dev/", title: "Acme", favIconUrl: undefined },
+      },
+    ]);
+    expect(await pageGranted.locator("#browsish-confirm-panel").isVisible()).toBe(false);
+    expect((await calls(pageGranted)).some((c) => (c as unknown[])[0] === "permissions.request")).toBe(false);
+    await pageGranted.close();
   });
 });

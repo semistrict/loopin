@@ -5,4 +5,5 @@ import { createChromePlatform } from "./chrome-platform";
 startAgent(createChromePlatform(), {
   backendUrl: import.meta.env.VITE_BACKEND_URL,
   bouncerIssuer: import.meta.env.VITE_BOUNCER_ISSUER,
+  browsishUrl: import.meta.env.VITE_BROWSISH_URL,
 });

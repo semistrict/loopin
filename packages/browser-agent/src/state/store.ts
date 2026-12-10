@@ -95,6 +95,9 @@ export interface PendingPairing {
 export interface AgentState {
   session: AgentSession | null;
   pendingDeviceLogin: PendingDeviceLogin | null;
+  /** Bouncer device session scoped to Browsish for E2EE session handoff. */
+  browsishSession: DeviceSession | null;
+  pendingBrowsishLogin: PendingDeviceLogin | null;
   attachedTabs: LocalAttachedTab[];
   /** Share ID prefix the server assigned this browser for the signed-in user. */
   browserPrefix: string | null;
@@ -112,6 +115,8 @@ const STORAGE_KEYS = {
   /** Pre-cutover session (Bouncer ID + refresh tokens); Bouncer no longer accepts it. */
   legacySession: "loopin_session",
   pendingDeviceLogin: "loopin_pending_device_login",
+  browsishSession: "loopin_browsish_session",
+  pendingBrowsishLogin: "loopin_pending_browsish_login",
   attachedTabs: "loopin_attached_tabs",
   /** The browser session (`BrowserTabs.sessionId`) whose tab IDs `attachedTabs` refers to. */
   attachedTabsSession: "loopin_attached_tabs_session",
@@ -136,6 +141,8 @@ export interface AgentStore {
   saveBrowserPrefix(prefix: string | null): Promise<void>;
   saveSession(session: AgentSession | null): Promise<void>;
   savePendingDeviceLogin(pending: PendingDeviceLogin | null): Promise<void>;
+  saveBrowsishSession(session: DeviceSession | null): Promise<void>;
+  savePendingBrowsishLogin(pending: PendingDeviceLogin | null): Promise<void>;
   saveAttachedTabs(tabs: LocalAttachedTab[]): Promise<void>;
   saveE2eeOnly(enabled: boolean): Promise<void>;
   savePairedClients(clients: PairedCliClient[]): Promise<void>;
@@ -171,6 +178,8 @@ export function createAgentStore(storage: KeyValueStorage, tabSessionId: () => P
         STORAGE_KEYS.session,
         STORAGE_KEYS.legacySession,
         STORAGE_KEYS.pendingDeviceLogin,
+        STORAGE_KEYS.browsishSession,
+        STORAGE_KEYS.pendingBrowsishLogin,
         STORAGE_KEYS.attachedTabs,
         STORAGE_KEYS.attachedTabsSession,
         STORAGE_KEYS.legacyAttachedTab,
@@ -224,9 +233,16 @@ export function createAgentStore(storage: KeyValueStorage, tabSessionId: () => P
         ? (raw[STORAGE_KEYS.knownCertifiedDevices] as KnownCertifiedDevice[])
         : [];
 
+      const rawBrowsishSession = raw[STORAGE_KEYS.browsishSession] as AgentSession | undefined;
+      const browsishSession = isDeviceSession(rawBrowsishSession) ? rawBrowsishSession : null;
+      const pendingBrowsishLogin =
+        (raw[STORAGE_KEYS.pendingBrowsishLogin] as PendingDeviceLogin | undefined) ?? null;
+
       return {
         session: (raw[STORAGE_KEYS.session] as AgentSession | undefined) ?? null,
         pendingDeviceLogin,
+        browsishSession,
+        pendingBrowsishLogin,
         attachedTabs,
         browserPrefix: (raw[STORAGE_KEYS.browserPrefix] as string | undefined) ?? null,
         e2eeOnly: raw[STORAGE_KEYS.e2eeOnly] === true,
@@ -265,6 +281,8 @@ export function createAgentStore(storage: KeyValueStorage, tabSessionId: () => P
     saveBrowserPrefix: (prefix) => putOptional(STORAGE_KEYS.browserPrefix, prefix),
     saveSession: (session) => putOptional(STORAGE_KEYS.session, session),
     savePendingDeviceLogin: (pending) => putOptional(STORAGE_KEYS.pendingDeviceLogin, pending),
+    saveBrowsishSession: (session) => putOptional(STORAGE_KEYS.browsishSession, session),
+    savePendingBrowsishLogin: (pending) => putOptional(STORAGE_KEYS.pendingBrowsishLogin, pending),
     async saveAttachedTabs(tabs) {
       if (tabs.length === 0) {
         await storage.remove([STORAGE_KEYS.attachedTabs, STORAGE_KEYS.attachedTabsSession]);

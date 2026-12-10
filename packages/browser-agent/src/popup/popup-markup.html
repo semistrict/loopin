@@ -69,6 +69,35 @@
         <code id="share-url" class="share-url"></code>
         <button id="copy-btn" class="btn btn-primary btn-sm" type="button" title="Copy the link with instructions for your agent">Copy</button>
       </div>
+      <div id="browsish-row" class="row row-sep browsish-row hidden">
+        <div class="row-text">
+          <div class="row-title browsish-title">Open in Browsish</div>
+          <div id="browsish-sub" class="row-sub">Cookies, storage &amp; IndexedDB · E2EE</div>
+        </div>
+        <button id="browsish-btn" class="btn btn-sm btn-secondary" type="button">Open</button>
+      </div>
+      <div id="browsish-confirm-panel" class="pair-panel hidden">
+        <p id="browsish-confirm-text" class="browsish-confirm-text"></p>
+        <p class="browsish-confirm-note">Sites using a separate login domain (like ChatGPT) may still ask for a quick sign-in click in Browsish.</p>
+        <div class="pair-foot">
+          <button id="browsish-confirm-continue" class="btn btn-primary btn-sm" type="button">Continue</button>
+          <button id="browsish-confirm-cancel" class="label-action muted" type="button">Cancel</button>
+        </div>
+      </div>
+      <div id="browsish-device-panel" class="pair-panel hidden">
+        <div class="browsish-code-row">
+          <span class="device-fp-label">Browsish code</span>
+          <code id="browsish-device-code" class="browsish-code">----</code>
+        </div>
+        <div id="browsish-fp-wrap" class="browsish-code-row hidden">
+          <span class="device-fp-label">Fingerprint</span>
+          <code id="browsish-device-fp" class="paired-fp"></code>
+        </div>
+        <div class="pair-foot">
+          <a id="browsish-device-link" class="inline-action" target="_blank" rel="noreferrer">Open Bouncer</a>
+          <button id="browsish-device-cancel" class="label-action muted" type="button">Cancel</button>
+        </div>
+      </div>
     </div>
     <p id="current-hint" class="hint"></p>
 

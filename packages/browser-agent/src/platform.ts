@@ -6,9 +6,10 @@
  * key/value storage, tab queries/updates/events, `callAsyncJavaScript`-style evaluation in a
  * tab's page world, viewport screenshots, and native toolbar rendering.
  */
-import type { CommandError } from "@loopin/protocol";
+import type { CommandError, SessionHandoffPayload } from "@loopin/protocol";
 import type { AgentRequest, AgentResponse } from "./agent-api";
 import type { ToolbarVisualState } from "./state/activity";
+import type { TabDescriptor } from "./state/store";
 
 export type Unsubscribe = () => void;
 
@@ -159,6 +160,11 @@ export interface AgentChannel {
    * tab here.
    */
   onStopRequested?(listener: (tabId: number) => void): Unsubscribe;
+  /**
+   * Fires when a host-level permission grant completes a staged Browsish handoff after the popup
+   * closed (Chrome on macOS dismisses the popup while showing the native permission sheet).
+   */
+  onBrowsishHandoffReady?(listener: (tab: TabDescriptor, handoffId: string) => void): Unsubscribe;
 }
 
 // -----------------------------------------------------------------------------
@@ -212,6 +218,11 @@ export interface BrowserPlatform {
    * applies to JPEG only.
    */
   captureScreenshot(tabId: number, format: ScreenshotFormat, quality?: number): Promise<string>;
+  /**
+   * Optional (Chrome extension): captures the tab's cookies, Web Storage, and IndexedDB in the
+   * background once site permission is granted, so handoff survives popup dismissal.
+   */
+  captureTabSession?(tab: TabDescriptor): Promise<SessionHandoffPayload>;
   /** Maps an error thrown by this platform's tab, scripting or capture calls to a command error. */
   classifyError(err: unknown): CommandError;
   /** Whether `err` came from a document being replaced mid-call, so a retry after load may work. */

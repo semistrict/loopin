@@ -6,6 +6,7 @@
  * the built in-page runtime (`@loopin/browser-agent/page-runtime.js`, or
  * `pageRuntimeViteConfig` from `@loopin/browser-agent/vite`) through its `PageScripting`.
  */
+export type { TabDescriptor } from "./state/store";
 export type {
   AgentChannel,
   BrowserPlatform,
@@ -28,6 +29,7 @@ export type {
   AgentRequest,
   AgentResponse,
   AgentStateSnapshot,
+  LastBrowsishHandoff,
   UpgradeRequiredInfo,
   WsConnectionStatus,
 } from "./agent-api";
@@ -36,6 +38,7 @@ export { AGENT_VERSION } from "./version";
 export {
   DEFAULT_BACKEND_URL,
   DEFAULT_BOUNCER_ISSUER,
+  DEFAULT_BROWSISH_URL,
   resolveAgentConfig,
   type AgentConfig,
 } from "./config";

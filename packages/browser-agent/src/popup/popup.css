@@ -497,6 +497,43 @@ button.row-text:hover .row-title {
   background: var(--surface-sunken);
 }
 
+.browsish-row {
+  padding: 8px 10px 8px 12px;
+}
+
+.browsish-title {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.browsish-code-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.browsish-code {
+  font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.1em;
+  color: var(--text);
+}
+
+.browsish-confirm-text,
+.browsish-confirm-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.browsish-confirm-text {
+  color: var(--text);
+}
+
+.browsish-confirm-note {
+  color: var(--text-secondary);
+}
+
 .share-url {
   flex: 1;
   min-width: 0;

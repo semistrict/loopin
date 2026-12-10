@@ -2,6 +2,7 @@
 import { formatKeyFingerprint, formatPairingToken, generatePairingSecret } from "@loopin/protocol";
 import type { ActivePairingSnapshot, AgentRequest, AgentResponse, AgentStateSnapshot } from "../agent-api";
 import { isDeviceSession } from "../state/store";
+import type { BrowsishHandoff } from "./browsish";
 import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
 import type { DeviceLogin } from "./device-login";
@@ -22,16 +23,17 @@ export function createRequestHandler(
     connection: Connection;
     session: SessionManager;
     deviceLogin: DeviceLogin;
+    browsish: BrowsishHandoff;
     indicators: ActivityIndicators;
     sharedTabs: SharedTabs;
   },
 ): RequestHandler {
   const { store, config, platform } = ctx;
-  const { connection, session, deviceLogin, indicators, sharedTabs } = deps;
+  const { connection, session, deviceLogin, browsish, indicators, sharedTabs } = deps;
 
   const snapshot = async (): Promise<AgentStateSnapshot> => {
     const state = await store.read();
-    const { pendingPairing, ...rest } = state;
+    const { pendingPairing, browsishSession, ...rest } = state;
 
     let browserFingerprint: string | null = null;
     let activePairing: ActivePairingSnapshot | null = null;
@@ -54,6 +56,9 @@ export function createRequestHandler(
     return {
       backendUrl: config.backendUrl,
       bouncerIssuer: config.bouncerIssuer,
+      browsishUrl: config.browsishUrl,
+      browsishSignedIn: Boolean(browsishSession),
+      lastBrowsishHandoff: browsish.lastHandoff,
       mcpUrl: `${config.backendUrl}/mcp`,
       browserName: platform.browserName,
       tabAccess: platform.tabAccess,
@@ -70,6 +75,7 @@ export function createRequestHandler(
 
   const signOut = async (): Promise<void> => {
     deviceLogin.stop();
+    await browsish.signOut();
     const state = await store.read();
     if (state.session) await session.revoke(state.session);
     connection.disconnect();
@@ -108,6 +114,7 @@ export function createRequestHandler(
     switch (request.type) {
       case "get_state": {
         await deviceLogin.resumeIfPending();
+        await browsish.resumeLoginIfPending();
         const { session: current } = await store.read();
         if (current && connection.status === "disconnected") void connection.ensureConnected();
         return;
@@ -153,6 +160,18 @@ export function createRequestHandler(
         const { knownCertifiedDevices } = await store.read();
         return store.saveKnownCertifiedDevices(knownCertifiedDevices.map((d) => ({ ...d, unseen: false })));
       }
+      case "browsish_auth_start":
+        return browsish.startLogin();
+      case "browsish_auth_cancel":
+        return browsish.cancelLogin();
+      case "browsish_auth_logout":
+        return browsish.signOut();
+      case "browsish_handoff":
+        await browsish.handoff(request.payload);
+        return;
+      case "browsish_handoff_tab":
+        await browsish.handoffTab(request.tab, request.handoffId);
+        return;
     }
   };
 

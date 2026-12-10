@@ -3,6 +3,7 @@ import type { BrowserPlatform, Unsubscribe } from "../platform";
 import { createAgentStore, isDeviceSession, type AgentState } from "../state/store";
 import { createPageRuntimeClient } from "../tabs/page-runtime-client";
 import { createTabCommandExecutor } from "../tabs/tab-actions";
+import { createBrowsishHandoff } from "./browsish";
 import { createCommandRunner } from "./commands";
 import { createConnection } from "./connection";
 import type { AgentContext } from "./context";
@@ -90,10 +91,12 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     deviceBouncer: session.deviceBouncer,
     onApproved: () => connection.ensureConnected(),
   });
+  const browsish = createBrowsishHandoff(ctx);
   const requests = createRequestHandler(ctx, {
     connection,
     session,
     deviceLogin,
+    browsish,
     indicators,
     sharedTabs,
   });
@@ -107,6 +110,15 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     subscriptions.push(
       // The page already removed its overlay when the user pressed Stop.
       platform.channel.onStopRequested((tabId) => void sharedTabs.detach(tabId, { clearOverlay: false })),
+    );
+  }
+  if (platform.channel.onBrowsishHandoffReady) {
+    subscriptions.push(
+      platform.channel.onBrowsishHandoffReady((tab, handoffId) => {
+        void browsish.handoffTab(tab, handoffId).catch((err: unknown) => {
+          ctx.lastError = err instanceof Error ? err.message : String(err);
+        });
+      }),
     );
   }
 
@@ -124,6 +136,7 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     stop() {
       for (const unsubscribe of subscriptions) unsubscribe();
       deviceLogin.stop();
+      browsish.stop();
       connection.disconnect();
       indicators.stop();
     },

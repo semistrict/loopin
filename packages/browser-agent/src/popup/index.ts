@@ -4,6 +4,6 @@
  * script; the markup and styles come with this module.
  */
 export { mountPopup } from "./popup-view";
-export type { PopupHost } from "./popup-host";
+export type { BrowsishPermissionStatus, BrowsishPopupBridge, PopupHost } from "./popup-host";
 export type { AgentRequest, AgentResponse, AgentStateSnapshot } from "../agent-api";
 export type { TabInfo } from "../platform";

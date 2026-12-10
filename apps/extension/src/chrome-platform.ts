@@ -14,6 +14,7 @@ import { EXTENSION_STORE_URL } from "@loopin/protocol";
 import { detectBrowserName } from "./browser-name";
 import { classifyChromeError, isTransientNavigationError } from "./chrome-errors";
 import { toTabChange, toTabInfo } from "./chrome-tabs";
+import { captureChromeTabSession, claimPendingBrowsishHandoff } from "./session-export";
 import { applyToolbarIcon } from "./toolbar-icon";
 
 /** What the stop bridge sends from a tab's isolated world when the user presses Stop. */
@@ -189,6 +190,16 @@ export function createChromePlatform(): BrowserPlatform {
         chrome.runtime.onMessage.addListener(onMessage);
         return () => chrome.runtime.onMessage.removeListener(onMessage);
       },
+      onBrowsishHandoffReady(listener) {
+        if (!chrome.permissions?.onAdded) return () => undefined;
+        const onAdded = () => {
+          void claimPendingBrowsishHandoff({ requireGranted: true }).then((pending) => {
+            if (pending) listener(pending.tab, pending.handoffId);
+          });
+        };
+        chrome.permissions.onAdded.addListener(onAdded);
+        return () => chrome.permissions.onAdded.removeListener(onAdded);
+      },
     },
 
     // Chrome captures what a window shows: select the tab (without focusing the window).
@@ -205,6 +216,8 @@ export function createChromePlatform(): BrowserPlatform {
       const commaIdx = dataUrl.indexOf(",");
       return commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
     },
+
+    captureTabSession: (tab) => captureChromeTabSession(tab),
 
     classifyError: classifyChromeError,
     isTransientNavigationError,

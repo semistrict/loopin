@@ -52,6 +52,13 @@ function currentTabHints({
   };
 }
 
+function createHandoffId(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /** Renders the loopin popup into this page's body and keeps it in sync with the agent. */
 export function mountPopup(host: PopupHost): void {
   function el<T extends HTMLElement>(id: string): T {
@@ -92,6 +99,19 @@ export function mountPopup(host: PopupHost): void {
   const shareRow = el<HTMLDivElement>("share-row");
   const shareUrl = el<HTMLElement>("share-url");
   const copyBtn = el<HTMLButtonElement>("copy-btn");
+  const browsishRow = el<HTMLDivElement>("browsish-row");
+  const browsishSub = el<HTMLDivElement>("browsish-sub");
+  const browsishBtn = el<HTMLButtonElement>("browsish-btn");
+  const browsishConfirmPanel = el<HTMLDivElement>("browsish-confirm-panel");
+  const browsishConfirmText = el<HTMLParagraphElement>("browsish-confirm-text");
+  const browsishConfirmContinue = el<HTMLButtonElement>("browsish-confirm-continue");
+  const browsishConfirmCancel = el<HTMLButtonElement>("browsish-confirm-cancel");
+  const browsishDevicePanel = el<HTMLDivElement>("browsish-device-panel");
+  const browsishDeviceCode = el<HTMLElement>("browsish-device-code");
+  const browsishFpWrap = el<HTMLDivElement>("browsish-fp-wrap");
+  const browsishDeviceFp = el<HTMLElement>("browsish-device-fp");
+  const browsishDeviceLink = el<HTMLAnchorElement>("browsish-device-link");
+  const browsishDeviceCancel = el<HTMLButtonElement>("browsish-device-cancel");
   const currentHint = el<HTMLParagraphElement>("current-hint");
 
   const others = el<HTMLDetailsElement>("others");
@@ -127,6 +147,13 @@ export function mountPopup(host: PopupHost): void {
   let devicePollTimer: ReturnType<typeof setInterval> | null = null;
   let autoRegrantAttempted = false;
   let pairCopyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let browsishSending = false;
+  let browsishConfirm: {
+    handoffId: string;
+    tab: TabDescriptor;
+    pattern: string;
+    siteDomain: string;
+  } | null = null;
 
   // -----------------------------------------------------------------------------
   // Background actions
@@ -438,12 +465,79 @@ export function mountPopup(host: PopupHost): void {
     }
   }
 
+  function renderBrowsish(state: AgentStateSnapshot): void {
+    const tab = currentActiveTab;
+    const entry = state.attachedTabs.find((t) => t.tabId === tab?.tabId);
+    const supported =
+      Boolean(host.browsishHandoff) &&
+      Boolean(entry?.activeTabGranted) &&
+      isScriptableUrl(tab?.url);
+    browsishRow.classList.toggle("hidden", !supported);
+    const pending = state.pendingBrowsishLogin;
+    browsishDevicePanel.classList.toggle("hidden", !supported || !pending);
+    if (!supported || browsishConfirm?.tab.url !== tab?.url) {
+      browsishConfirm = null;
+    }
+    const showConfirm = supported && !pending && !browsishSending && browsishConfirm !== null;
+    browsishConfirmPanel.classList.toggle("hidden", !showConfirm);
+    if (!supported) return;
+
+    if (pending) {
+      browsishDeviceCode.textContent = pending.userCode;
+      browsishDeviceLink.href = pending.verificationUriComplete;
+      browsishFpWrap.classList.toggle("hidden", !pending.deviceFingerprint);
+      browsishDeviceFp.textContent = pending.deviceFingerprint ?? "";
+      browsishSub.textContent = "Approve Browsish sign-in in Bouncer…";
+      browsishBtn.textContent = "Waiting…";
+      browsishBtn.disabled = true;
+      return;
+    }
+
+    if (browsishSending) {
+      browsishSub.textContent = "Encrypting & sending session…";
+      browsishBtn.textContent = "Sending…";
+      browsishBtn.disabled = true;
+      return;
+    }
+
+    if (browsishConfirm) {
+      browsishConfirmText.textContent =
+        `Chrome will ask to read cookies on ${browsishConfirm.siteDomain} (saved so future handoffs don’t prompt again).`;
+      browsishSub.textContent = `Needs cookie permission for ${browsishConfirm.siteDomain}`;
+      browsishBtn.textContent = "Open";
+      browsishBtn.disabled = true;
+      return;
+    }
+
+    browsishBtn.disabled = false;
+    if (!state.browsishSignedIn) {
+      browsishSub.textContent = "Sign in to Browsish once to hand off";
+      browsishBtn.textContent = "Connect";
+      return;
+    }
+
+    browsishBtn.textContent = "Open";
+    const last = state.lastBrowsishHandoff;
+    if (last && last.url === tab?.url && Date.now() - last.at < 60_000) {
+      const parts: string[] = [];
+      if (last.seeded.cookies > 0) parts.push(`${last.seeded.cookies} cookies`);
+      const webStorage = last.seeded.localStorage + last.seeded.sessionStorage;
+      if (webStorage > 0) parts.push(`${webStorage} storage`);
+      if (last.seeded.indexedDbDatabases > 0) parts.push(`${last.seeded.indexedDbDatabases} IDB`);
+      browsishSub.textContent = parts.length > 0 ? `Opened · ${parts.join(" · ")}` : "Opened in Browsish";
+    } else {
+      browsishSub.textContent = "Cookies, storage & IndexedDB · E2EE";
+    }
+  }
+
   function renderState(state: AgentStateSnapshot): void {
     currentState = state;
     showError(state.lastError);
     renderUpgradeRequired(state);
     renderConnection(state);
-    manageDevicePollTimer(!state.session && Boolean(state.pendingDeviceLogin));
+    manageDevicePollTimer(
+      (!state.session && Boolean(state.pendingDeviceLogin)) || Boolean(state.pendingBrowsishLogin),
+    );
 
     viewSignedOut.classList.toggle("hidden", Boolean(state.session));
     viewSignedIn.classList.toggle("hidden", !state.session);
@@ -455,6 +549,7 @@ export function mountPopup(host: PopupHost): void {
 
     browserLabel.textContent = state.browserName;
     renderCurrentTab(state);
+    renderBrowsish(state);
     renderOtherTabs(state);
     renderEncryption(state);
   }
@@ -554,6 +649,103 @@ export function mountPopup(host: PopupHost): void {
         }, 1_500);
       })
       .catch((err: unknown) => showError(err instanceof Error ? err.message : String(err)));
+  });
+
+  function runBrowsishHandoffTab(tab: TabDescriptor, handoffId?: string): void {
+    if (!currentState || browsishSending) return;
+    browsishSending = true;
+    browsishConfirm = null;
+    renderBrowsish(currentState);
+    void sendRequest({ type: "browsish_handoff_tab", tab, ...(handoffId ? { handoffId } : {}) })
+      .then((nextState) => {
+        browsishSending = false;
+        renderState(nextState);
+      })
+      .catch((err: unknown) => {
+        browsishSending = false;
+        if (currentState) renderBrowsish(currentState);
+        showError(err instanceof Error ? err.message : String(err));
+      });
+  }
+
+  browsishDeviceCancel.addEventListener("click", () => {
+    act(() => sendRequest({ type: "browsish_auth_cancel" }));
+  });
+
+  browsishConfirmCancel.addEventListener("click", () => {
+    const cancelled = browsishConfirm;
+    browsishConfirm = null;
+    if (cancelled && host.browsishHandoff) {
+      void host.browsishHandoff.clearPendingHandoff(cancelled.handoffId).catch(() => undefined);
+    }
+    if (currentState) renderBrowsish(currentState);
+  });
+
+  browsishConfirmContinue.addEventListener("click", () => {
+    const confirm = browsishConfirm;
+    const bridge = host.browsishHandoff;
+    if (!confirm || !bridge || !currentState || browsishSending) return;
+    showError(null);
+    // Keep the staged entry fresh (without awaiting!) and request permission synchronously inside
+    // this click gesture. On macOS Chrome, showing the native permission sheet closes the popup
+    // immediately; the background service worker's `chrome.permissions.onAdded` listener then picks
+    // up the staged entry and finishes the handoff automatically.
+    void bridge
+      .stagePendingHandoff(confirm.handoffId, confirm.tab, confirm.pattern, confirm.siteDomain)
+      .catch(() => undefined);
+    void bridge
+      .requestPermission(confirm.pattern)
+      .then((granted) => {
+        if (!granted) {
+          browsishConfirm = null;
+          void bridge.clearPendingHandoff(confirm.handoffId).catch(() => undefined);
+          if (currentState) renderBrowsish(currentState);
+          showError(`Cookie access for ${confirm.siteDomain} was declined.`);
+          return;
+        }
+        // Popup stayed open (non-macOS / tests): clear staged entry and run handoff (deduped by handoffId).
+        void bridge.clearPendingHandoff(confirm.handoffId).catch(() => undefined);
+        runBrowsishHandoffTab(confirm.tab, confirm.handoffId);
+      })
+      .catch((err: unknown) => {
+        browsishConfirm = null;
+        void bridge.clearPendingHandoff(confirm.handoffId).catch(() => undefined);
+        if (currentState) renderBrowsish(currentState);
+        showError(err instanceof Error ? err.message : String(err));
+      });
+  });
+
+  browsishBtn.addEventListener("click", () => {
+    const bridge = host.browsishHandoff;
+    if (!currentState || !currentActiveTab?.url || !bridge || browsishSending) return;
+    showError(null);
+    if (!currentState.browsishSignedIn) {
+      act(() => sendRequest({ type: "browsish_auth_start" }));
+      return;
+    }
+    const tab = describeTab(currentActiveTab);
+    const url = currentActiveTab.url;
+    void bridge
+      .checkPermission(url)
+      .then(async (perm) => {
+        if (perm.granted) {
+          runBrowsishHandoffTab(tab);
+          return;
+        }
+        const handoffId = createHandoffId();
+        browsishConfirm = {
+          handoffId,
+          tab,
+          pattern: perm.pattern,
+          siteDomain: perm.siteDomain,
+        };
+        // Stage immediately so it is persisted in session storage before the user clicks Continue.
+        await bridge.stagePendingHandoff(handoffId, tab, perm.pattern, perm.siteDomain);
+        if (currentState) renderBrowsish(currentState);
+      })
+      .catch((err: unknown) => {
+        showError(err instanceof Error ? err.message : String(err));
+      });
   });
 
   copyBtn.addEventListener("click", () => {

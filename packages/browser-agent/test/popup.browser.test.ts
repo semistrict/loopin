@@ -56,6 +56,10 @@ function snapshot(overrides: Partial<AgentStateSnapshot>): AgentStateSnapshot {
   return {
     backendUrl: BACKEND,
     bouncerIssuer: "https://bouncer.example.com",
+    browsishUrl: "https://browsish.example.com",
+    browsishSignedIn: false,
+    pendingBrowsishLogin: null,
+    lastBrowsishHandoff: null,
     mcpUrl: `${BACKEND}/mcp`,
     browserName: "Chrome",
     tabAccess: "activeTab",

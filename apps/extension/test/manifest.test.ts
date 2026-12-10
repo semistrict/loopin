@@ -34,14 +34,16 @@ describe("Chrome MV3 manifest constraints", () => {
   const manifestPath = resolve(import.meta.dirname, "../public/manifest.json");
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as ChromeManifest;
 
-  it("uses MV3 with activeTab and strictly zero host permissions", () => {
+  it("uses MV3 with activeTab and strictly zero install-time host permissions", () => {
     expect(manifest.manifest_version).toBe(3);
     expect(manifest.permissions).toContain("activeTab");
     expect(manifest.permissions).toContain("scripting");
+    expect(manifest.permissions).toContain("storage");
+    expect(manifest.permissions).toContain("cookies");
     expect(manifest.permissions).not.toContain("tabs");
     expect(manifest.permissions).not.toContain("<all_urls>");
     expect(manifest.host_permissions).toBeUndefined();
-    expect(manifest.optional_host_permissions).toBeUndefined();
+    expect(manifest.optional_host_permissions).toEqual(["*://*/*"]);
     expect(manifest.background?.service_worker).toBe("background.js");
   });
 

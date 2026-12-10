@@ -1,11 +1,13 @@
 import { EXTENSION_STORE_URL } from "@loopin/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createChromePlatform } from "../src/chrome-platform";
+import { PENDING_HANDOFF_STORAGE_KEY } from "../src/session-export";
 
 type MessageListener = (message: unknown, sender: { tab?: { id?: number } }, sendResponse: (r: unknown) => void) => unknown;
 
 function stubChrome() {
   const messageListeners = new Set<MessageListener>();
+  const permissionAddedListeners = new Set<() => void>();
   const chromeStub = {
     runtime: {
       onMessage: {
@@ -21,11 +23,21 @@ function stubChrome() {
       setTitle: vi.fn(async () => undefined),
       setIcon: vi.fn(async () => undefined),
     },
+    permissions: {
+      contains: vi.fn(async () => true),
+      onAdded: {
+        addListener: (l: () => void) => permissionAddedListeners.add(l),
+        removeListener: (l: () => void) => permissionAddedListeners.delete(l),
+      },
+    },
     storage: {
       session: {
         data: {} as Record<string, unknown>,
         get: vi.fn(async (key: string) => (key in chromeStub.storage.session.data ? { [key]: chromeStub.storage.session.data[key] } : {})),
         set: vi.fn(async (items: Record<string, unknown>) => Object.assign(chromeStub.storage.session.data, items)),
+        remove: vi.fn(async (key: string) => {
+          delete chromeStub.storage.session.data[key];
+        }),
       },
     },
     tabs: {
@@ -41,7 +53,10 @@ function stubChrome() {
     const keptOpen = [...messageListeners].map((l) => l(message, sender, (r) => responses.push(r)));
     return { responses, keptOpen };
   };
-  return { chromeStub, deliver, messageListeners };
+  const emitPermissionsAdded = () => {
+    for (const l of permissionAddedListeners) l();
+  };
+  return { chromeStub, deliver, messageListeners, emitPermissionsAdded };
 }
 
 afterEach(() => {
@@ -136,5 +151,26 @@ describe("Chrome platform", () => {
     // A browser restart clears chrome.storage.session, and with it every tab ID.
     chromeStub.storage.session.data = {};
     expect(await createChromePlatform().tabs.sessionId()).not.toBe(first);
+  });
+
+  it("resumes a staged Browsish handoff when chrome.permissions.onAdded fires after popup dismissal", async () => {
+    const { chromeStub, emitPermissionsAdded } = stubChrome();
+    const platform = createChromePlatform();
+    const ready: Array<{ tabId: number; handoffId: string }> = [];
+    platform.channel.onBrowsishHandoffReady!((tab, handoffId) => {
+      ready.push({ tabId: tab.tabId, handoffId });
+    });
+
+    chromeStub.storage.session.data[PENDING_HANDOFF_STORAGE_KEY] = {
+      handoffId: "h-macos-1",
+      tab: { tabId: 11, windowId: 1, url: "https://app.example.com/", title: "App" },
+      pattern: "*://*.example.com/*",
+      siteDomain: "example.com",
+      stagedAt: Date.now(),
+    };
+
+    emitPermissionsAdded();
+    await vi.waitFor(() => expect(ready).toEqual([{ tabId: 11, handoffId: "h-macos-1" }]));
+    expect(chromeStub.storage.session.data[PENDING_HANDOFF_STORAGE_KEY]).toBeUndefined();
   });
 });

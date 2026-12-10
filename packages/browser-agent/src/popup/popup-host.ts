@@ -1,5 +1,31 @@
 import type { AgentRequest, AgentResponse } from "../agent-api";
 import type { TabInfo } from "../platform";
+import type { TabDescriptor } from "../state/store";
+
+export interface BrowsishPermissionStatus {
+  granted: boolean;
+  pattern: string;
+  siteDomain: string;
+}
+
+/**
+ * Chrome-specific popup bridge for Browsish handoff: checks/requests per-site optional host
+ * permission inside the popup click gesture and stages the pending handoff in session storage so
+ * the background service worker can complete it via `chrome.permissions.onAdded` when macOS Chrome
+ * dismisses the popup to show the native permission sheet.
+ */
+export interface BrowsishPopupBridge {
+  checkPermission(url: string): Promise<BrowsishPermissionStatus>;
+  stagePendingHandoff(
+    handoffId: string,
+    tab: TabDescriptor,
+    pattern: string,
+    siteDomain: string,
+  ): Promise<void>;
+  clearPendingHandoff(handoffId?: string): Promise<void>;
+  /** Must be invoked synchronously inside a click gesture (no preceding await). */
+  requestPermission(pattern: string): Promise<boolean>;
+}
 
 /** What the page showing the popup provides (Chrome: the action popup; Mac: a popover web view). */
 export interface PopupHost {
@@ -17,4 +43,6 @@ export interface PopupHost {
   close(): Promise<void>;
   /** Calls `listener` whenever the agent's persisted state changes, so the popup re-renders. */
   onStateChanged(listener: () => void): void;
+  /** Optional (Chrome extension): enables the "Open in Browsish" handoff row for shared tabs. */
+  browsishHandoff?: BrowsishPopupBridge;
 }
