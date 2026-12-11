@@ -1,6 +1,12 @@
 /** The popup's requests to the agent, each answered with a fresh state snapshot. */
 import { formatKeyFingerprint, formatPairingToken, generatePairingSecret } from "@loopin/protocol";
-import type { ActivePairingSnapshot, AgentRequest, AgentResponse, AgentStateSnapshot } from "../agent-api";
+import type {
+  ActivePairingSnapshot,
+  AgentRequest,
+  AgentResponse,
+  AgentStateSnapshot,
+  BrowsishHandoffProgress,
+} from "../agent-api";
 import { isDeviceSession } from "../state/store";
 import type { BrowsishHandoff } from "./browsish";
 import type { Connection } from "./connection";
@@ -31,7 +37,9 @@ export function createRequestHandler(
   const { store, config, platform } = ctx;
   const { connection, session, deviceLogin, browsish, indicators, sharedTabs } = deps;
 
-  const snapshot = async (): Promise<AgentStateSnapshot> => {
+  const snapshot = async (
+    requestedHandoff?: BrowsishHandoffProgress | null,
+  ): Promise<AgentStateSnapshot> => {
     const state = await store.read();
     const { pendingPairing, browsishSession, ...rest } = state;
 
@@ -59,6 +67,8 @@ export function createRequestHandler(
       browsishUrl: config.browsishUrl,
       browsishSignedIn: Boolean(browsishSession),
       lastBrowsishHandoff: browsish.lastHandoff,
+      activeBrowsishHandoff: browsish.activeHandoff,
+      ...(requestedHandoff !== undefined ? { browsishHandoff: requestedHandoff } : {}),
       mcpUrl: `${config.backendUrl}/mcp`,
       browserName: platform.browserName,
       tabAccess: platform.tabAccess,
@@ -109,8 +119,8 @@ export function createRequestHandler(
     }
   };
 
-  /** Performs the request's side effects; the caller answers with a snapshot. */
-  const perform = async (request: AgentRequest): Promise<void> => {
+  /** Performs the request's side effects; optionally returns a specific handoff progress for the snapshot. */
+  const perform = async (request: AgentRequest): Promise<BrowsishHandoffProgress | null | undefined> => {
     switch (request.type) {
       case "get_state": {
         await deviceLogin.resumeIfPending();
@@ -120,58 +130,83 @@ export function createRequestHandler(
         return;
       }
       case "auth_start_device":
-        return deviceLogin.start();
+        await deviceLogin.start();
+        return;
       case "auth_cancel_device":
-        return deviceLogin.cancel();
+        await deviceLogin.cancel();
+        return;
       case "auth_logout":
-        return signOut();
+        await signOut();
+        return;
       case "tab_attach":
         await requireSession("Sign in first to share a tab.");
-        return sharedTabs.attach(request.tab);
+        await sharedTabs.attach(request.tab);
+        return;
       case "tab_detach":
         requireChosenSharing();
-        return sharedTabs.detach(request.tabId, { clearOverlay: true });
+        await sharedTabs.detach(request.tabId, { clearOverlay: true });
+        return;
       case "tab_detach_all":
         requireChosenSharing();
-        return sharedTabs.detachAll();
+        await sharedTabs.detachAll();
+        return;
       case "set_e2ee_only":
-        return setE2eeOnly(request.enabled);
+        await setE2eeOnly(request.enabled);
+        return;
       case "pair_start": {
         await requireSession("Sign in first to pair a CLI.");
         await store.getOrCreateBrowserIdentity();
         await connection.ensureConnected();
         const now = Date.now();
-        return store.savePendingPairing({
+        await store.savePendingPairing({
           pairingSecret: generatePairingSecret(),
           createdAt: now,
           expiresAt: now + PAIRING_TTL_MS,
           failedAttempts: 0,
         });
+        return;
       }
       case "pair_cancel":
-        return store.savePendingPairing(null);
+        await store.savePendingPairing(null);
+        return;
       case "pair_revoke": {
         const { pairedClients } = await store.read();
-        return store.savePairedClients(pairedClients.filter((c) => c.keyId !== request.keyId));
+        await store.savePairedClients(pairedClients.filter((c) => c.keyId !== request.keyId));
+        return;
       }
       case "pair_revoke_all":
-        return store.savePairedClients([]);
+        await store.savePairedClients([]);
+        return;
       case "dismiss_device_notices": {
         const { knownCertifiedDevices } = await store.read();
-        return store.saveKnownCertifiedDevices(knownCertifiedDevices.map((d) => ({ ...d, unseen: false })));
+        await store.saveKnownCertifiedDevices(knownCertifiedDevices.map((d) => ({ ...d, unseen: false })));
+        return;
       }
       case "browsish_auth_start":
-        return browsish.startLogin();
+        await browsish.startLogin();
+        return;
       case "browsish_auth_cancel":
-        return browsish.cancelLogin();
+        await browsish.cancelLogin();
+        return;
       case "browsish_auth_logout":
-        return browsish.signOut();
+        await browsish.signOut();
+        return;
+      case "browsish_warm":
+        void browsish.warm();
+        return;
       case "browsish_handoff":
         await browsish.handoff(request.payload);
         return;
       case "browsish_handoff_tab":
         await browsish.handoffTab(request.tab, request.handoffId);
         return;
+      case "browsish_handoff_status":
+        return browsish.getProgress(request.handoffId);
+      case "browsish_handoff_cancel":
+        browsish.cancelHandoff(request.handoffId);
+        return browsish.getProgress(request.handoffId);
+      case "browsish_handoff_retry":
+        return browsish.retryHandoff(request.handoffId);
     }
   };
 
@@ -179,8 +214,8 @@ export function createRequestHandler(
     snapshot,
     async handle(request) {
       try {
-        await perform(request);
-        return { ok: true, data: await snapshot() };
+        const requestedHandoff = await perform(request);
+        return { ok: true, data: await snapshot(requestedHandoff) };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }

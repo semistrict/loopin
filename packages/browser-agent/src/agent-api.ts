@@ -16,6 +16,39 @@ export interface LastBrowsishHandoff {
   at: number;
 }
 
+export type BrowsishHandoffStage =
+  | "capturing"
+  | "connecting"
+  | "uploading"
+  | "opening"
+  | "done"
+  | "error"
+  | "cancelled";
+
+export interface BrowsishHandoffCapturedCounts {
+  cookies: number;
+  localStorage: number;
+  sessionStorage: number;
+  indexedDbDatabases: number;
+}
+
+export interface BrowsishHandoffProgress {
+  handoffId: string;
+  stage: BrowsishHandoffStage;
+  startedAt: number;
+  stageStartedAt: number;
+  updatedAt: number;
+  sourceTab: TabDescriptor;
+  handoffTabId?: number;
+  handoffWindowId?: number;
+  captured?: BrowsishHandoffCapturedCounts;
+  openUrl?: string;
+  seeded?: HandoffSessionResponse["seeded"];
+  warnings?: string[];
+  error?: string;
+  needsAuth?: boolean;
+}
+
 export type AgentRequest =
   | { type: "get_state" }
   | { type: "auth_start_device" }
@@ -33,8 +66,12 @@ export type AgentRequest =
   | { type: "browsish_auth_start" }
   | { type: "browsish_auth_cancel" }
   | { type: "browsish_auth_logout" }
+  | { type: "browsish_warm" }
   | { type: "browsish_handoff"; payload: SessionHandoffPayload }
-  | { type: "browsish_handoff_tab"; tab: TabDescriptor; handoffId?: string };
+  | { type: "browsish_handoff_tab"; tab: TabDescriptor; handoffId?: string }
+  | { type: "browsish_handoff_status"; handoffId: string }
+  | { type: "browsish_handoff_cancel"; handoffId: string }
+  | { type: "browsish_handoff_retry"; handoffId: string };
 
 /** Every request answers with the agent's state after handling it, or the reason it failed. */
 export type AgentResponse = { ok: true; data: AgentStateSnapshot } | { ok: false; error: string };
@@ -52,6 +89,10 @@ export interface AgentStateSnapshot extends Omit<AgentState, "pendingPairing" | 
   browsishSignedIn: boolean;
   pendingBrowsishLogin: PendingDeviceLogin | null;
   lastBrowsishHandoff: LastBrowsishHandoff | null;
+  /** Currently in-flight Browsish handoff, if any (shared across popup reopens). */
+  activeBrowsishHandoff?: BrowsishHandoffProgress | null;
+  /** Specific handoff progress returned for status/cancel/retry requests. */
+  browsishHandoff?: BrowsishHandoffProgress | null;
   mcpUrl: string;
   browserName: string;
   tabAccess: TabAccessModel;

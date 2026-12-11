@@ -108,6 +108,29 @@ describe("captureChromeTabSession (Chrome permissions + cookies + scripting)", (
     ).rejects.toThrow(/not been granted/i);
   });
 
+  it("throws a clear error if the original tab was closed before capture", async () => {
+    vi.stubGlobal("chrome", {
+      permissions: { contains: vi.fn(async () => true) },
+      cookies: {
+        getAllCookieStores: vi.fn(async () => []),
+        getAll: vi.fn(async () => []),
+      },
+      scripting: {
+        executeScript: vi.fn(async () => {
+          throw new Error("No tab with id: 11.");
+        }),
+      },
+    });
+
+    await expect(
+      captureChromeTabSession({
+        tabId: 11,
+        windowId: 1,
+        url: "https://app.example.com/dashboard",
+      }),
+    ).rejects.toThrow(/original tab was closed/i);
+  });
+
   it("stages and atomically claims a pending handoff once permission is granted", async () => {
     const sessionData: Record<string, unknown> = {};
     let granted = false;

@@ -13,6 +13,10 @@
       "types": "./src/popup/index.ts",
       "default": "./src/popup/index.ts"
     },
+    "./handoff": {
+      "types": "./src/handoff/index.ts",
+      "default": "./src/handoff/index.ts"
+    },
     "./vite": {
       "types": "./build/page-runtime-vite.ts",
       "default": "./build/page-runtime-vite.ts"

@@ -1,5 +1,5 @@
 import { formatTabShareId } from "@loopin/protocol";
-import type { AgentRequest, AgentStateSnapshot } from "../agent-api";
+import type { AgentRequest, AgentStateSnapshot, BrowsishHandoffStage } from "../agent-api";
 import type { TabInfo } from "../platform";
 import { describeRecentActivity, getRecentActivityKind } from "../state/activity";
 import type { LocalAttachedTab, PairedCliClient, TabDescriptor } from "../state/store";
@@ -50,6 +50,24 @@ function currentTabHints({
     sharedEncrypted:
       "Paste the link into your agent. End-to-end encrypted via CLI; stays active until you switch it off.",
   };
+}
+
+function describeBrowsishStage(stage: BrowsishHandoffStage): string {
+  switch (stage) {
+    case "capturing":
+      return "Capturing cookies & storage…";
+    case "connecting":
+      return "Starting Browsish container…";
+    case "uploading":
+      return "Encrypting & transferring session…";
+    case "opening":
+    case "done":
+      return "Opening in Browsish…";
+    case "error":
+      return "Browsish handoff failed";
+    case "cancelled":
+      return "Browsish handoff cancelled";
+  }
 }
 
 function createHandoffId(): string {
@@ -475,10 +493,16 @@ export function mountPopup(host: PopupHost): void {
     browsishRow.classList.toggle("hidden", !supported);
     const pending = state.pendingBrowsishLogin;
     browsishDevicePanel.classList.toggle("hidden", !supported || !pending);
+    const activeHandoff =
+      state.activeBrowsishHandoff && state.activeBrowsishHandoff.sourceTab.tabId === tab?.tabId
+        ? state.activeBrowsishHandoff
+        : null;
+    const inFlight = Boolean(activeHandoff) || browsishSending;
+
     if (!supported || browsishConfirm?.tab.url !== tab?.url) {
       browsishConfirm = null;
     }
-    const showConfirm = supported && !pending && !browsishSending && browsishConfirm !== null;
+    const showConfirm = supported && !pending && !inFlight && browsishConfirm !== null;
     browsishConfirmPanel.classList.toggle("hidden", !showConfirm);
     if (!supported) return;
 
@@ -493,10 +517,17 @@ export function mountPopup(host: PopupHost): void {
       return;
     }
 
-    if (browsishSending) {
-      browsishSub.textContent = "Encrypting & sending session…";
-      browsishBtn.textContent = "Sending…";
-      browsishBtn.disabled = true;
+    if (inFlight) {
+      browsishSub.textContent = activeHandoff
+        ? describeBrowsishStage(activeHandoff.stage)
+        : "Opening in Browsish…";
+      if (activeHandoff?.handoffTabId !== undefined) {
+        browsishBtn.textContent = "View";
+        browsishBtn.disabled = false;
+      } else {
+        browsishBtn.textContent = "Opening…";
+        browsishBtn.disabled = true;
+      }
       return;
     }
 
@@ -664,7 +695,8 @@ export function mountPopup(host: PopupHost): void {
       .catch((err: unknown) => {
         browsishSending = false;
         if (currentState) renderBrowsish(currentState);
-        showError(err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/was cancelled/i.test(msg)) showError(msg);
       });
   }
 
@@ -717,7 +749,20 @@ export function mountPopup(host: PopupHost): void {
 
   browsishBtn.addEventListener("click", () => {
     const bridge = host.browsishHandoff;
-    if (!currentState || !currentActiveTab?.url || !bridge || browsishSending) return;
+    if (!currentState || !currentActiveTab?.url || !bridge) return;
+    const activeHandoff =
+      currentState.activeBrowsishHandoff &&
+      currentState.activeBrowsishHandoff.sourceTab.tabId === currentActiveTab.tabId
+        ? currentState.activeBrowsishHandoff
+        : null;
+    if (activeHandoff?.handoffTabId !== undefined) {
+      void host
+        .showTab(activeHandoff.handoffTabId, activeHandoff.handoffWindowId)
+        .then(() => host.close())
+        .catch(() => undefined);
+      return;
+    }
+    if (browsishSending || activeHandoff) return;
     showError(null);
     if (!currentState.browsishSignedIn) {
       act(() => sendRequest({ type: "browsish_auth_start" }));
@@ -739,6 +784,8 @@ export function mountPopup(host: PopupHost): void {
           pattern: perm.pattern,
           siteDomain: perm.siteDomain,
         };
+        // Start warming the Browsish container while the user reviews the permission prompt.
+        void host.request({ type: "browsish_warm" }).catch(() => undefined);
         // Stage immediately so it is persisted in session storage before the user clicks Continue.
         await bridge.stagePendingHandoff(handoffId, tab, perm.pattern, perm.siteDomain);
         if (currentState) renderBrowsish(currentState);

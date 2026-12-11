@@ -1,4 +1,5 @@
 import { mountPopup, type AgentResponse } from "@loopin/browser-agent/popup";
+import { BROWSISH_HANDOFF_PROGRESS_MESSAGE } from "./chrome-messages";
 import { queryActiveTab } from "./chrome-tabs";
 import {
   checkChromeCookiePermission,
@@ -18,8 +19,20 @@ mountPopup({
   async close() {
     window.close();
   },
-  // The agent persists every state change (tabs, connection prefix, session).
-  onStateChanged: (listener) => chrome.storage.local.onChanged.addListener(listener),
+  // The agent persists every state change (tabs, connection prefix, session) and pushes live
+  // Browsish handoff stage updates over runtime messages.
+  onStateChanged: (listener) => {
+    chrome.storage.local.onChanged.addListener(listener);
+    chrome.runtime.onMessage?.addListener((message: unknown) => {
+      if (
+        message &&
+        typeof message === "object" &&
+        (message as { type?: unknown }).type === BROWSISH_HANDOFF_PROGRESS_MESSAGE
+      ) {
+        listener();
+      }
+    });
+  },
   browsishHandoff: {
     checkPermission: checkChromeCookiePermission,
     stagePendingHandoff: (handoffId, tab, pattern, siteDomain) =>

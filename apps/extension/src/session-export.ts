@@ -54,6 +54,8 @@ export async function exportPageStorageAndIdb(
   maxIdbBytes: number,
 ): Promise<PageStorageExportResult> {
   const TAG_KEY = "$__t";
+  const PER_DB_TIMEOUT_MS = 4_000;
+  const TOTAL_IDB_TIMEOUT_MS = 8_000;
   const warnings: string[] = [];
 
   const readWebStorage = (storage: Storage, label: string): [string, string][] => {
@@ -81,10 +83,69 @@ export async function exportPageStorageAndIdb(
     return btoa(chunks.join(""));
   };
 
-  const encodeValue = async (
+  /**
+   * Synchronous lower-bound byte estimate for a raw IndexedDB value so huge cache DBs abort
+   * mid-cursor before buffering tens of megabytes in memory.
+   */
+  const estimateMinBytes = (value: unknown, limit: number): number => {
+    let total = 0;
+    const stack: unknown[] = [value];
+    while (stack.length > 0 && total <= limit) {
+      const cur = stack.pop();
+      if (cur === null || cur === undefined) {
+        total += 4;
+      } else if (typeof cur === "string") {
+        total += cur.length + 2;
+      } else if (typeof cur === "number" || typeof cur === "boolean") {
+        total += 8;
+      } else if (typeof cur === "bigint") {
+        total += 24;
+      } else if (cur instanceof ArrayBuffer) {
+        total += Math.ceil(cur.byteLength / 3) * 4 + 20;
+      } else if (ArrayBuffer.isView(cur)) {
+        total += Math.ceil(cur.byteLength / 3) * 4 + 28;
+      } else if (typeof Blob !== "undefined" && cur instanceof Blob) {
+        total += Math.ceil(cur.size / 3) * 4 + 24;
+      } else if (cur instanceof Date) {
+        total += 24;
+      } else if (cur instanceof RegExp) {
+        total += cur.source.length + 24;
+      } else if (Array.isArray(cur)) {
+        total += 2 + cur.length;
+        for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
+      } else if (cur instanceof Map) {
+        total += 24;
+        for (const [k, v] of cur.entries()) {
+          stack.push(k, v);
+        }
+      } else if (cur instanceof Set) {
+        total += 24;
+        for (const item of cur.values()) stack.push(item);
+      } else if (typeof cur === "object") {
+        const rec = cur as Record<string, unknown>;
+        const keys = Object.keys(rec);
+        total += 2;
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i]!;
+          total += k.length + 4;
+          stack.push(rec[k]);
+        }
+      }
+    }
+    return total;
+  };
+
+  const isThenable = (v: unknown): v is Promise<EncodedStructuredValue> =>
+    v !== null && typeof v === "object" && typeof (v as { then?: unknown }).then === "function";
+
+  /**
+   * Sync-first structured-clone encoder: avoids allocating Promises/microtasks unless a Blob or
+   * File (requiring async `.arrayBuffer()`) is encountered.
+   */
+  const encodeValue = (
     value: unknown,
     path: string,
-  ): Promise<EncodedStructuredValue> => {
+  ): EncodedStructuredValue | Promise<EncodedStructuredValue> => {
     if (value === null) return null;
     if (value === undefined) return { [TAG_KEY]: "undef" };
     if (typeof value === "boolean" || typeof value === "string") return value;
@@ -113,30 +174,60 @@ export async function exportPageStorageAndIdb(
       return { [TAG_KEY]: "ta", ctor: value.constructor.name, b64: stdBase64Encode(bytes) };
     }
     if (typeof File !== "undefined" && value instanceof File) {
-      const bytes = new Uint8Array(await value.arrayBuffer());
-      return {
+      return value.arrayBuffer().then((buf) => ({
         [TAG_KEY]: "file",
         name: value.name,
         type: value.type,
         lastModified: value.lastModified,
-        b64: stdBase64Encode(bytes),
-      };
+        b64: stdBase64Encode(new Uint8Array(buf)),
+      }));
     }
     if (typeof Blob !== "undefined" && value instanceof Blob) {
-      const bytes = new Uint8Array(await value.arrayBuffer());
-      return { [TAG_KEY]: "blob", type: value.type, b64: stdBase64Encode(bytes) };
+      return value.arrayBuffer().then((buf) => ({
+        [TAG_KEY]: "blob",
+        type: value.type,
+        b64: stdBase64Encode(new Uint8Array(buf)),
+      }));
     }
     if (value instanceof Map) {
+      const pairs = Array.from(value.entries());
       const entries: EncodedStructuredValue[] = [];
-      for (const [k, v] of value.entries()) {
-        entries.push([await encodeValue(k, `${path}.key`), await encodeValue(v, `${path}.val`)]);
+      for (let i = 0; i < pairs.length; i++) {
+        const [k, v] = pairs[i]!;
+        const ek = encodeValue(k, `${path}.key`);
+        const ev = encodeValue(v, `${path}.val`);
+        if (isThenable(ek) || isThenable(ev)) {
+          return (async () => {
+            entries.push([await ek, await ev]);
+            for (let j = i + 1; j < pairs.length; j++) {
+              const [nk, nv] = pairs[j]!;
+              entries.push([
+                await encodeValue(nk, `${path}.key`),
+                await encodeValue(nv, `${path}.val`),
+              ]);
+            }
+            return { [TAG_KEY]: "map", entries };
+          })();
+        }
+        entries.push([ek, ev]);
       }
       return { [TAG_KEY]: "map", entries };
     }
     if (value instanceof Set) {
+      const items = Array.from(value.values());
       const values: EncodedStructuredValue[] = [];
-      for (const item of value.values()) {
-        values.push(await encodeValue(item, `${path}[]`));
+      for (let i = 0; i < items.length; i++) {
+        const ei = encodeValue(items[i], `${path}[]`);
+        if (isThenable(ei)) {
+          return (async () => {
+            values.push(await ei);
+            for (let j = i + 1; j < items.length; j++) {
+              values.push(await encodeValue(items[j], `${path}[]`));
+            }
+            return { [TAG_KEY]: "set", values };
+          })();
+        }
+        values.push(ei);
       }
       return { [TAG_KEY]: "set", values };
     }
@@ -155,7 +246,17 @@ export async function exportPageStorageAndIdb(
     if (Array.isArray(value)) {
       const out: EncodedStructuredValue[] = [];
       for (let i = 0; i < value.length; i++) {
-        out.push(await encodeValue(value[i], `${path}[${i}]`));
+        const item = encodeValue(value[i], `${path}[${i}]`);
+        if (isThenable(item)) {
+          return (async () => {
+            out.push(await item);
+            for (let j = i + 1; j < value.length; j++) {
+              out.push(await encodeValue(value[j], `${path}[${j}]`));
+            }
+            return out;
+          })();
+        }
+        out.push(item);
       }
       return out;
     }
@@ -164,14 +265,38 @@ export async function exportPageStorageAndIdb(
       const keys = Object.keys(record);
       if (Object.prototype.hasOwnProperty.call(record, TAG_KEY)) {
         const entries: EncodedStructuredValue[] = [];
-        for (const k of keys) {
-          entries.push([k, await encodeValue(record[k], `${path}.${k}`)]);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i]!;
+          const ev = encodeValue(record[k], `${path}.${k}`);
+          if (isThenable(ev)) {
+            return (async () => {
+              entries.push([k, await ev]);
+              for (let j = i + 1; j < keys.length; j++) {
+                const nk = keys[j]!;
+                entries.push([nk, await encodeValue(record[nk], `${path}.${nk}`)]);
+              }
+              return { [TAG_KEY]: "obj", entries };
+            })();
+          }
+          entries.push([k, ev]);
         }
         return { [TAG_KEY]: "obj", entries };
       }
       const out: Record<string, EncodedStructuredValue> = {};
-      for (const k of keys) {
-        out[k] = await encodeValue(record[k], `${path}.${k}`);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        const ev = encodeValue(record[k], `${path}.${k}`);
+        if (isThenable(ev)) {
+          return (async () => {
+            out[k] = await ev;
+            for (let j = i + 1; j < keys.length; j++) {
+              const nk = keys[j]!;
+              out[nk] = await encodeValue(record[nk], `${path}.${nk}`);
+            }
+            return out;
+          })();
+        }
+        out[k] = ev;
       }
       return out;
     }
@@ -179,30 +304,98 @@ export async function exportPageStorageAndIdb(
     return { [TAG_KEY]: "undef" };
   };
 
-  const openDb = (name: string): Promise<IDBDatabase> =>
+  const openDb = (name: string, timeoutMs: number): Promise<IDBDatabase> =>
     new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(`Timed out opening IndexedDB "${name}"`));
+      }, timeoutMs);
       const req = indexedDB.open(name);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error ?? new Error(`Failed to open IndexedDB "${name}"`));
-      req.onblocked = () => reject(new Error(`Opening IndexedDB "${name}" was blocked`));
-    });
-
-  const readStoreRaw = (
-    store: IDBObjectStore,
-  ): Promise<Array<{ key: IDBValidKey; value: unknown }>> =>
-    new Promise((resolve, reject) => {
-      const rows: Array<{ key: IDBValidKey; value: unknown }> = [];
-      const req = store.openCursor();
       req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) {
-          resolve(rows);
+        if (settled) {
+          req.result.close();
           return;
         }
-        rows.push({ key: cursor.primaryKey, value: cursor.value });
+        settled = true;
+        clearTimeout(timer);
+        resolve(req.result);
+      };
+      req.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(req.error ?? new Error(`Failed to open IndexedDB "${name}"`));
+      };
+      req.onblocked = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(`Opening IndexedDB "${name}" was blocked`));
+      };
+    });
+
+  const readStoreBounded = (
+    store: IDBObjectStore,
+    tx: IDBTransaction,
+    budgetState: { estimatedBytes: number; maxBytes: number },
+    deadlineMs: number,
+  ): Promise<{ rows: Array<{ key: IDBValidKey; value: unknown }>; exceeded: boolean; timedOut: boolean }> =>
+    new Promise((resolve, reject) => {
+      const rows: Array<{ key: IDBValidKey; value: unknown }> = [];
+      let settled = false;
+      const remainingMs = Math.max(50, deadlineMs - Date.now());
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          tx.abort();
+        } catch {
+          // Ignore already-finished transaction
+        }
+        resolve({ rows: [], exceeded: false, timedOut: true });
+      }, remainingMs);
+
+      const finish = (result: { rows: Array<{ key: IDBValidKey; value: unknown }>; exceeded: boolean; timedOut: boolean }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        if (settled) return;
+        const cursor = req.result;
+        if (!cursor) {
+          finish({ rows, exceeded: false, timedOut: false });
+          return;
+        }
+        const key = cursor.primaryKey;
+        const value = cursor.value;
+        const left = budgetState.maxBytes - budgetState.estimatedBytes;
+        const minRowBytes =
+          estimateMinBytes(key, left + 1) + estimateMinBytes(value, left + 1) + 32;
+        budgetState.estimatedBytes += minRowBytes;
+        if (budgetState.estimatedBytes > budgetState.maxBytes) {
+          try {
+            tx.abort();
+          } catch {
+            // Ignore already-finished transaction
+          }
+          finish({ rows: [], exceeded: true, timedOut: false });
+          return;
+        }
+        rows.push({ key, value });
         cursor.continue();
       };
-      req.onerror = () => reject(req.error ?? new Error(`Failed reading store "${store.name}"`));
+      req.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(req.error ?? new Error(`Failed reading store "${store.name}"`));
+      };
     });
 
   const localStorageEntries = readWebStorage(window.localStorage, "localStorage");
@@ -219,23 +412,39 @@ export async function exportPageStorageAndIdb(
       );
     }
 
-    // Export each database; track approximate serialized size and skip oversized cache DBs cleanly.
+    // Process likely-auth databases first so they are captured before any large cache DBs.
+    const AUTH_DB_RE = /(auth|firebase|session|token|user|account|identity|login|oidc|cognito)/i;
+    dbInfos.sort((a, b) => {
+      const aAuth = a.name && AUTH_DB_RE.test(a.name) ? 0 : 1;
+      const bAuth = b.name && AUTH_DB_RE.test(b.name) ? 0 : 1;
+      return aAuth - bAuth;
+    });
+
+    const overallDeadline = Date.now() + TOTAL_IDB_TIMEOUT_MS;
     let usedBytes = 0;
     const candidates: Array<{ name: string; version: number; db: SessionHandoffIdbDatabase; bytes: number }> = [];
 
     for (const info of dbInfos) {
       if (!info.name) continue;
+      const remainingOverall = overallDeadline - Date.now();
+      if (remainingOverall <= 0) {
+        warnings.push(`Skipped IndexedDB "${info.name}" (IndexedDB capture time budget reached)`);
+        continue;
+      }
+      const dbTimeout = Math.min(PER_DB_TIMEOUT_MS, remainingOverall);
+      const dbDeadline = Date.now() + dbTimeout;
       let db: IDBDatabase | null = null;
       try {
-        db = await openDb(info.name);
+        db = await openDb(info.name, dbTimeout);
         const storeNames = Array.from(db.objectStoreNames);
         const stores: SessionHandoffIdbStore[] = [];
         let dbBytes = 0;
         let exceeded = false;
+        let timedOut = false;
 
         if (storeNames.length > 0) {
           // Read raw rows in a single readonly transaction so the transaction never auto-commits
-          // while awaiting async Blob/File encoding.
+          // while awaiting async Blob/File encoding, aborting early if raw size exceeds budget.
           const rawStores: Array<{
             name: string;
             keyPath: string | string[] | null;
@@ -244,7 +453,10 @@ export async function exportPageStorageAndIdb(
             rawRows: Array<{ key: IDBValidKey; value: unknown }>;
           }> = [];
 
+          const budgetState = { estimatedBytes: 0, maxBytes: maxIdbBytes };
           const tx = db.transaction(storeNames, "readonly");
+          tx.onabort = () => undefined;
+          tx.onerror = (event) => event.preventDefault();
           for (const storeName of storeNames) {
             const store = tx.objectStore(storeName);
             const indexes: SessionHandoffIdbIndex[] = [];
@@ -257,7 +469,15 @@ export async function exportPageStorageAndIdb(
                 multiEntry: idx.multiEntry,
               });
             }
-            const rawRows = await readStoreRaw(store);
+            const read = await readStoreBounded(store, tx, budgetState, dbDeadline);
+            if (read.exceeded) {
+              exceeded = true;
+              break;
+            }
+            if (read.timedOut) {
+              timedOut = true;
+              break;
+            }
             rawStores.push({
               name: store.name,
               keyPath:
@@ -268,36 +488,42 @@ export async function exportPageStorageAndIdb(
                     : store.keyPath,
               autoIncrement: store.autoIncrement,
               indexes,
-              rawRows,
+              rawRows: read.rows,
             });
           }
 
-          for (const rawStore of rawStores) {
-            const records: SessionHandoffIdbRecord[] = [];
-            for (let i = 0; i < rawStore.rawRows.length; i++) {
-              const row = rawStore.rawRows[i]!;
-              const encodedKey = await encodeValue(row.key, `${info.name}.${rawStore.name}[${i}].key`);
-              const encodedVal = await encodeValue(row.value, `${info.name}.${rawStore.name}[${i}].value`);
-              const recordSize = JSON.stringify(encodedKey).length + JSON.stringify(encodedVal).length + 32;
-              dbBytes += recordSize;
-              if (dbBytes > maxIdbBytes) {
-                exceeded = true;
-                break;
+          if (!exceeded && !timedOut) {
+            for (const rawStore of rawStores) {
+              const records: SessionHandoffIdbRecord[] = [];
+              for (let i = 0; i < rawStore.rawRows.length; i++) {
+                const row = rawStore.rawRows[i]!;
+                const rawKey = encodeValue(row.key, `${info.name}.${rawStore.name}[${i}].key`);
+                const rawVal = encodeValue(row.value, `${info.name}.${rawStore.name}[${i}].value`);
+                const encodedKey = isThenable(rawKey) ? await rawKey : rawKey;
+                const encodedVal = isThenable(rawVal) ? await rawVal : rawVal;
+                const recordSize = JSON.stringify(encodedKey).length + JSON.stringify(encodedVal).length + 32;
+                dbBytes += recordSize;
+                if (dbBytes > maxIdbBytes) {
+                  exceeded = true;
+                  break;
+                }
+                records.push({ key: encodedKey, value: encodedVal });
               }
-              records.push({ key: encodedKey, value: encodedVal });
+              if (exceeded) break;
+              stores.push({
+                name: rawStore.name,
+                keyPath: rawStore.keyPath,
+                autoIncrement: rawStore.autoIncrement,
+                indexes: rawStore.indexes,
+                records,
+              });
             }
-            if (exceeded) break;
-            stores.push({
-              name: rawStore.name,
-              keyPath: rawStore.keyPath,
-              autoIncrement: rawStore.autoIncrement,
-              indexes: rawStore.indexes,
-              records,
-            });
           }
         }
 
-        if (exceeded) {
+        if (timedOut) {
+          warnings.push(`Skipped IndexedDB "${info.name}" (timed out reading database)`);
+        } else if (exceeded) {
           warnings.push(
             `Skipped IndexedDB "${info.name}" (exceeds ${Math.round(maxIdbBytes / (1024 * 1024))} MB transfer budget)`,
           );
@@ -497,15 +723,27 @@ export async function captureChromeTabSession(
     throw new Error(`Cookie access for ${siteDomain} has not been granted yet.`);
   }
 
-  const [cookies, [scriptResult]] = await Promise.all([
-    readTabCookies(tab.url, tab.tabId),
-    chrome.scripting.executeScript({
-      target: { tabId: tab.tabId },
-      world: "MAIN",
-      func: exportPageStorageAndIdb,
-      args: [options.maxIdbBytes ?? DEFAULT_MAX_IDB_BYTES],
-    }),
-  ]);
+  let cookies: SessionHandoffCookie[];
+  let scriptResult: chrome.scripting.InjectionResult<PageStorageExportResult> | undefined;
+  try {
+    const [rawCookies, results] = await Promise.all([
+      readTabCookies(tab.url, tab.tabId),
+      chrome.scripting.executeScript({
+        target: { tabId: tab.tabId },
+        world: "MAIN",
+        func: exportPageStorageAndIdb,
+        args: [options.maxIdbBytes ?? DEFAULT_MAX_IDB_BYTES],
+      }),
+    ]);
+    cookies = rawCookies;
+    scriptResult = results[0];
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/no tab with id|tab was closed/i.test(message)) {
+      throw new Error("The original tab was closed. Re-open the site and try again.");
+    }
+    throw err;
+  }
 
   const exported: PageStorageExportResult = scriptResult?.result ?? {
     localStorage: [],

@@ -3,7 +3,7 @@ import type { BrowserPlatform, Unsubscribe } from "../platform";
 import { createAgentStore, isDeviceSession, type AgentState } from "../state/store";
 import { createPageRuntimeClient } from "../tabs/page-runtime-client";
 import { createTabCommandExecutor } from "../tabs/tab-actions";
-import { createBrowsishHandoff } from "./browsish";
+import { BrowsishHandoffCancelledError, createBrowsishHandoff } from "./browsish";
 import { createCommandRunner } from "./commands";
 import { createConnection } from "./connection";
 import type { AgentContext } from "./context";
@@ -102,7 +102,10 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
   });
 
   const subscriptions: Unsubscribe[] = [
-    platform.tabs.onRemoved((tabId) => void sharedTabs.handleTabRemoved(tabId)),
+    platform.tabs.onRemoved((tabId) => {
+      browsish.handleTabRemoved(tabId);
+      void sharedTabs.handleTabRemoved(tabId);
+    }),
     platform.tabs.onUpdated((tabId, change, tab) => void sharedTabs.handleTabUpdated(tabId, change, tab)),
     platform.channel.onRequest((request) => requests.handle(request)),
   ];
@@ -116,6 +119,7 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     subscriptions.push(
       platform.channel.onBrowsishHandoffReady((tab, handoffId) => {
         void browsish.handoffTab(tab, handoffId).catch((err: unknown) => {
+          if (err instanceof BrowsishHandoffCancelledError) return;
           ctx.lastError = err instanceof Error ? err.message : String(err);
         });
       }),

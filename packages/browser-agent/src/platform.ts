@@ -7,7 +7,7 @@
  * tab's page world, viewport screenshots, and native toolbar rendering.
  */
 import type { CommandError, SessionHandoffPayload } from "@loopin/protocol";
-import type { AgentRequest, AgentResponse } from "./agent-api";
+import type { AgentRequest, AgentResponse, BrowsishHandoffProgress } from "./agent-api";
 import type { ToolbarVisualState } from "./state/activity";
 import type { TabDescriptor } from "./state/store";
 
@@ -223,6 +223,20 @@ export interface BrowserPlatform {
    * background once site permission is granted, so handoff survives popup dismissal.
    */
   captureTabSession?(tab: TabDescriptor): Promise<SessionHandoffPayload>;
+  /**
+   * Optional (Chrome extension): opens the dedicated Browsish handoff progress tab immediately so
+   * the user sees live stages while capture and container startup run, then navigates that tab in
+   * place to `openUrl` once ready.
+   */
+  openBrowsishHandoffTab?(
+    handoffId: string,
+    sourceTab?: TabDescriptor,
+  ): Promise<{ tabId: number; windowId?: number } | null>;
+  /**
+   * Optional (Chrome extension): broadcasts live Browsish handoff progress updates to open
+   * extension pages (the handoff tab and popup).
+   */
+  notifyBrowsishHandoffProgress?(progress: BrowsishHandoffProgress): void;
   /** Maps an error thrown by this platform's tab, scripting or capture calls to a command error. */
   classifyError(err: unknown): CommandError;
   /** Whether `err` came from a document being replaced mid-call, so a retry after load may work. */

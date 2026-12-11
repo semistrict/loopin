@@ -1,5 +1,6 @@
 import { EXTENSION_STORE_URL } from "@loopin/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BROWSISH_HANDOFF_PROGRESS_MESSAGE } from "../src/chrome-messages";
 import { createChromePlatform } from "../src/chrome-platform";
 import { PENDING_HANDOFF_STORAGE_KEY } from "../src/session-export";
 
@@ -15,6 +16,8 @@ function stubChrome() {
         removeListener: (l: MessageListener) => messageListeners.delete(l),
       },
       getManifest: () => ({ action: { default_title: "loopin — Control Active Tab" } }),
+      getURL: vi.fn((path: string) => `chrome-extension://ext-id/${path}`),
+      sendMessage: vi.fn(async () => undefined),
     },
     action: {
       setBadgeText: vi.fn(async () => undefined),
@@ -41,7 +44,8 @@ function stubChrome() {
       },
     },
     tabs: {
-      get: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 9, active: true, status: "complete" })),
+      get: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 9, index: 2, active: true, status: "complete" })),
+      create: vi.fn(async (props: { windowId?: number }) => ({ id: 42, windowId: props.windowId ?? 9 })),
       update: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 9, active: true, status: "complete" })),
       captureVisibleTab: vi.fn(async () => "data:image/png;base64,iVBOR"),
     },
@@ -172,5 +176,43 @@ describe("Chrome platform", () => {
     emitPermissionsAdded();
     await vi.waitFor(() => expect(ready).toEqual([{ tabId: 11, handoffId: "h-macos-1" }]));
     expect(chromeStub.storage.session.data[PENDING_HANDOFF_STORAGE_KEY]).toBeUndefined();
+  });
+
+  it("opens the dedicated handoff tab next to the source tab and broadcasts progress without invoking onRequest", async () => {
+    const { chromeStub, deliver } = stubChrome();
+    const platform = createChromePlatform();
+    const handler = vi.fn();
+    platform.channel.onRequest(handler);
+
+    const opened = await platform.openBrowsishHandoffTab!("h-42", {
+      tabId: 11,
+      windowId: 9,
+      url: "https://app.example.com/",
+      title: "App",
+    });
+    expect(opened).toEqual({ tabId: 42, windowId: 9 });
+    expect(chromeStub.tabs.create).toHaveBeenCalledWith({
+      url: "chrome-extension://ext-id/handoff.html?id=h-42",
+      active: true,
+      windowId: 9,
+      index: 3,
+    });
+
+    const progress = {
+      handoffId: "h-42",
+      stage: "connecting" as const,
+      startedAt: 1000,
+      stageStartedAt: 1100,
+      updatedAt: 1100,
+      sourceTab: { tabId: 11, windowId: 9, url: "https://app.example.com/" },
+    };
+    platform.notifyBrowsishHandoffProgress!(progress);
+    expect(chromeStub.runtime.sendMessage).toHaveBeenCalledWith({
+      type: BROWSISH_HANDOFF_PROGRESS_MESSAGE,
+      progress,
+    });
+
+    deliver({ type: BROWSISH_HANDOFF_PROGRESS_MESSAGE, progress });
+    expect(handler).not.toHaveBeenCalled();
   });
 });

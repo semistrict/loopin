@@ -244,6 +244,7 @@ describe("extension popup on Chrome APIs", () => {
     expect(await pageNeedsPerm.locator("#browsish-confirm-text").textContent()).toContain("acme.dev");
     expect(await pageNeedsPerm.locator("#browsish-confirm-panel").textContent()).toContain("ChatGPT");
     expect((await calls(pageNeedsPerm)).some((c) => (c as unknown[])[0] === "permissions.request")).toBe(false);
+    await expect.poll(() => calls(pageNeedsPerm)).toContainEqual(["sendMessage", { type: "browsish_warm" }]);
 
     await pageNeedsPerm.locator("#browsish-confirm-continue").click();
     await expect.poll(() => calls(pageNeedsPerm)).toContainEqual([
@@ -273,5 +274,38 @@ describe("extension popup on Chrome APIs", () => {
     expect(await pageGranted.locator("#browsish-confirm-panel").isVisible()).toBe(false);
     expect((await calls(pageGranted)).some((c) => (c as unknown[])[0] === "permissions.request")).toBe(false);
     await pageGranted.close();
+  });
+
+  it("shows live stage and a View button when a Browsish handoff is already in flight for the current tab", async () => {
+    const sharedTabs = [
+      { tabId: 11, windowId: 1, url: "https://app.acme.dev/", title: "Acme", activeTabGranted: true },
+      ...STATE.attachedTabs,
+    ];
+    const now = Date.now();
+    const page = await openPopup(
+      {
+        ...STATE,
+        attachedTabs: sharedTabs,
+        browsishSignedIn: true,
+        activeBrowsishHandoff: {
+          handoffId: "h-live",
+          stage: "connecting",
+          startedAt: now,
+          stageStartedAt: now,
+          updatedAt: now,
+          sourceTab: { tabId: 11, windowId: 1, url: "https://app.acme.dev/", title: "Acme" },
+          handoffTabId: 77,
+          handoffWindowId: 1,
+        },
+      },
+      { permissionGranted: true },
+    );
+
+    expect(await page.locator("#browsish-sub").textContent()).toBe("Starting Browsish container…");
+    expect(await page.locator("#browsish-btn").textContent()).toBe("View");
+    await page.locator("#browsish-btn").click();
+    await expect.poll(() => calls(page)).toContainEqual(["tabs.update", 77, { active: true }]);
+    await expect.poll(() => calls(page)).toContainEqual(["window.close"]);
+    await page.close();
   });
 });

@@ -6,6 +6,7 @@ import {
   type AgentRequest,
   type AgentResponse,
   type BrowserPlatform,
+  type BrowsishHandoffProgress,
   type HostDistribution,
   type PageScripting,
   type ToolbarIndicator,
@@ -13,6 +14,7 @@ import {
 import { EXTENSION_STORE_URL } from "@loopin/protocol";
 import { detectBrowserName } from "./browser-name";
 import { classifyChromeError, isTransientNavigationError } from "./chrome-errors";
+import { BROWSISH_HANDOFF_PROGRESS_MESSAGE } from "./chrome-messages";
 import { toTabChange, toTabInfo } from "./chrome-tabs";
 import { captureChromeTabSession, claimPendingBrowsishHandoff } from "./session-export";
 import { applyToolbarIcon } from "./toolbar-icon";
@@ -96,7 +98,10 @@ const chromeToolbar: ToolbarIndicator = {
   },
 };
 
-type RuntimeMessage = AgentRequest | { type: typeof STOP_MESSAGE_TYPE };
+type RuntimeMessage =
+  | AgentRequest
+  | { type: typeof STOP_MESSAGE_TYPE }
+  | { type: typeof BROWSISH_HANDOFF_PROGRESS_MESSAGE; progress: BrowsishHandoffProgress };
 
 /** `chrome.storage.session` lives until the browser quits, when Chrome reissues tab IDs. */
 const BROWSER_SESSION_KEY = "loopin_browser_session";
@@ -169,7 +174,12 @@ export function createChromePlatform(): BrowserPlatform {
           _sender: chrome.runtime.MessageSender,
           sendResponse: (response: AgentResponse) => void,
         ) => {
-          if (message.type === STOP_MESSAGE_TYPE) return false;
+          if (
+            message.type === STOP_MESSAGE_TYPE ||
+            message.type === BROWSISH_HANDOFF_PROGRESS_MESSAGE
+          ) {
+            return false;
+          }
           void handler(message).then(sendResponse);
           return true;
         };
@@ -218,6 +228,39 @@ export function createChromePlatform(): BrowserPlatform {
     },
 
     captureTabSession: (tab) => captureChromeTabSession(tab),
+
+    async openBrowsishHandoffTab(handoffId, sourceTab) {
+      const url = chrome.runtime.getURL(`handoff.html?id=${encodeURIComponent(handoffId)}`);
+      let index: number | undefined;
+      let windowId = sourceTab?.windowId;
+      if (sourceTab) {
+        try {
+          const live = await chrome.tabs.get(sourceTab.tabId);
+          index = typeof live.index === "number" ? live.index + 1 : undefined;
+          windowId = live.windowId;
+        } catch {
+          // Source tab metadata unavailable; open at default position
+        }
+      }
+      const created = await chrome.tabs.create({
+        url,
+        active: true,
+        ...(windowId !== undefined ? { windowId } : {}),
+        ...(index !== undefined ? { index } : {}),
+      });
+      if (created?.id === undefined) return null;
+      return { tabId: created.id, windowId: created.windowId };
+    },
+
+    notifyBrowsishHandoffProgress(progress) {
+      try {
+        void chrome.runtime
+          .sendMessage({ type: BROWSISH_HANDOFF_PROGRESS_MESSAGE, progress })
+          .catch(() => undefined);
+      } catch {
+        // Ignore when no extension page is listening
+      }
+    },
 
     classifyError: classifyChromeError,
     isTransientNavigationError,
