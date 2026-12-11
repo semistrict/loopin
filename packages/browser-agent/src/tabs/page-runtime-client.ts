@@ -1,5 +1,5 @@
 import type { ActivityKind } from "../state/activity";
-import type { BrowserTabs, PageScripting } from "../platform";
+import type { BrowserTabs, FrameCallResult, PageScripting } from "../platform";
 import {
   PAGE_RUNTIME_VERSION,
   type LoopinPageRuntime,
@@ -11,17 +11,40 @@ type RuntimeResult<M extends PageRuntimeMethod> = Awaited<ReturnType<LoopinPageR
 
 /** Typed calls into a tab's `window.__loopin`, injecting the runtime when missing or stale. */
 export interface PageRuntimeClient {
-  /** Waits out a load in progress, ensures a current runtime, then calls `method`. */
+  /** Whether the underlying host supports scripting subframes. */
+  readonly supportsMultiFrame: boolean;
+  /** Waits out a load in progress, ensures a current runtime in the top frame, then calls `method`. */
   call<M extends PageRuntimeMethod>(
     tabId: number,
     method: M,
     args: Parameters<LoopinPageRuntime[M]>,
   ): Promise<RuntimeResult<M>>;
+  /**
+   * Waits out a load in progress, ensures a current runtime in the top frame and every accessible
+   * subframe, and returns their frame IDs (with `0` first).
+   */
+  ensureAllFrames(tabId: number): Promise<number[]>;
+  /**
+   * Calls `method` in a specific `frameId` (`0` = top frame), assuming the runtime is already
+   * ensured (or ensuring the top frame when `frameId === 0`).
+   */
+  callInFrame<M extends PageRuntimeMethod>(
+    tabId: number,
+    frameId: number,
+    method: M,
+    args: Parameters<LoopinPageRuntime[M]>,
+  ): Promise<RuntimeResult<M>>;
+  /** Calls `method` in every accessible frame that already holds a runtime. Best-effort. */
+  callAllFramesIfPresent<M extends PageRuntimeMethod>(
+    tabId: number,
+    method: M,
+    args: Parameters<LoopinPageRuntime[M]>,
+  ): Promise<FrameCallResult[]>;
   /** Re-shows recent agent activity in the page's top pill. Best-effort. */
   syncRecentActivity(tabId: number, kind: ActivityKind, at: number, label?: string): Promise<void>;
-  /** Hides or shows an overlay already on the page, never injecting one. Best-effort. */
+  /** Hides or shows an overlay already on the page (across all frames), never injecting one. Best-effort. */
   setOverlayHidden(tabId: number, hidden: boolean): Promise<void>;
-  /** Removes an overlay already on the page, never injecting one. Best-effort. */
+  /** Removes an overlay already on the page (across all frames), never injecting one. Best-effort. */
   destroyOverlay(tabId: number): Promise<void>;
 }
 
@@ -30,36 +53,74 @@ export function createPageRuntimeClient(platform: {
   scripting: PageScripting;
 }): PageRuntimeClient {
   const { tabs, scripting } = platform;
+  const supportsMultiFrame = typeof scripting.ensureAllFrames === "function";
 
   const ensureRuntime = async (tabId: number): Promise<void> => {
     await waitIfTabCurrentlyLoading(tabs, tabId);
     await scripting.ensureRuntime(tabId, PAGE_RUNTIME_VERSION);
   };
 
-  /** Calls a method only if a runtime is already on the page, swallowing every failure. */
-  const callIfPresent = async (tabId: number, method: PageRuntimeMethod, args: unknown[]) => {
+  const ensureAllFrames = async (tabId: number): Promise<number[]> => {
+    await waitIfTabCurrentlyLoading(tabs, tabId);
+    if (scripting.ensureAllFrames) {
+      return scripting.ensureAllFrames(tabId, PAGE_RUNTIME_VERSION);
+    }
+    await scripting.ensureRuntime(tabId, PAGE_RUNTIME_VERSION);
+    return [0];
+  };
+
+  /** Calls a method only if a runtime is already present, swallowing every failure. */
+  const callIfPresentAllFrames = async (
+    tabId: number,
+    method: PageRuntimeMethod,
+    args: unknown[],
+  ): Promise<FrameCallResult[]> => {
     try {
-      await scripting.callRuntime(tabId, method, args, "skip");
+      if (scripting.callAllFramesIfPresent) {
+        return await scripting.callAllFramesIfPresent(tabId, method, args);
+      }
+      const result = await scripting.callRuntime(tabId, method, args, "skip");
+      return result === undefined ? [] : [{ frameId: 0, result }];
     } catch {
       // Best-effort only; the tab may have closed or become unscriptable
+      return [];
     }
   };
 
-  const call = async <M extends PageRuntimeMethod>(
+  const callInFrame = async <M extends PageRuntimeMethod>(
     tabId: number,
+    frameId: number,
     method: M,
     args: Parameters<LoopinPageRuntime[M]>,
   ): Promise<RuntimeResult<M>> => {
-    await ensureRuntime(tabId);
-    const result = await scripting.callRuntime(tabId, method, args, "error");
+    if (frameId === 0) {
+      await ensureRuntime(tabId);
+    }
+    const result = await scripting.callRuntime(
+      tabId,
+      method,
+      args,
+      "error",
+      frameId === 0 ? undefined : frameId,
+    );
     return (result ?? {
       ok: false,
       error: { code: "EXECUTION_FAILED", message: `No result returned from runtime.${method}` },
     }) as RuntimeResult<M>;
   };
 
+  const call = async <M extends PageRuntimeMethod>(
+    tabId: number,
+    method: M,
+    args: Parameters<LoopinPageRuntime[M]>,
+  ): Promise<RuntimeResult<M>> => callInFrame(tabId, 0, method, args);
+
   const client: PageRuntimeClient = {
+    supportsMultiFrame,
     call,
+    ensureAllFrames,
+    callInFrame,
+    callAllFramesIfPresent: (tabId, method, args) => callIfPresentAllFrames(tabId, method, args),
 
     async syncRecentActivity(tabId, kind, at, label) {
       try {
@@ -69,8 +130,13 @@ export function createPageRuntimeClient(platform: {
       }
     },
 
-    setOverlayHidden: (tabId, hidden) => callIfPresent(tabId, "setOverlayHidden", [hidden]),
-    destroyOverlay: (tabId) => callIfPresent(tabId, "destroyOverlay", []),
+    async setOverlayHidden(tabId, hidden) {
+      await callIfPresentAllFrames(tabId, "setOverlayHidden", [hidden]);
+    },
+
+    async destroyOverlay(tabId) {
+      await callIfPresentAllFrames(tabId, "destroyOverlay", []);
+    },
   };
   return client;
 }

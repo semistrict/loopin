@@ -16,8 +16,10 @@ import type {
 } from "../src/host-bridge";
 
 export interface FakeTab extends TabInfo {
-  /** The tab's page world: what `window` is for evaluated code. */
+  /** The tab's main-frame page world: what `window` is for evaluated code. */
   world: Record<string, unknown>;
+  /** Optional subframe page worlds keyed by non-zero frameId. */
+  subframes?: Map<number, Record<string, unknown>>;
 }
 
 export class FakeBridge implements HostBridge {
@@ -70,7 +72,7 @@ export class FakeBridge implements HostBridge {
   }
 
   private info(tab: FakeTab): TabInfo {
-    const { world: _world, ...info } = tab;
+    const { world: _world, subframes: _subframes, ...info } = tab;
     return { ...info, active: tab.tabId === this.activeTabId };
   }
 
@@ -108,12 +110,19 @@ export class FakeBridge implements HostBridge {
         this.requireTab(params.tabId);
         this.activeTabId = params.tabId;
         return null;
+      case "tabs.frames": {
+        const tab = this.requireTab(params.tabId);
+        return [0, ...(tab.subframes ? [...tab.subframes.keys()].sort((a, b) => a - b) : [])];
+      }
       case "tabs.evaluate": {
         const tab = this.requireTab(params.tabId);
+        const frameId: number = params.frameId ?? 0;
+        const world = frameId === 0 ? tab.world : tab.subframes?.get(frameId);
+        if (!world) throw new Error(`The frame targeted in tab ${tab.tabId} no longer exists`);
         const names = Object.keys(params.args);
         const run = new Function("window", ...names, `return (async () => {\n${params.body}\n})();`);
         try {
-          return JSON.parse(JSON.stringify((await run(tab.world, ...names.map((n) => params.args[n]))) ?? null));
+          return JSON.parse(JSON.stringify((await run(world, ...names.map((n) => params.args[n]))) ?? null));
         } catch (error) {
           throw new Error(`JavaScript exception in tab ${tab.tabId}: ${(error as Error).message}`);
         }

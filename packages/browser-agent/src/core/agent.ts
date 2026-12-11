@@ -43,7 +43,12 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
   const ctx: AgentContext = { platform, config: resolveAgentConfig(config), store, lastError: null };
 
   const runtime = createPageRuntimeClient(platform);
-  const executor = createTabCommandExecutor(platform, runtime);
+  let sharedTabsRef: ReturnType<typeof createSharedTabs> | null = null;
+  const executor = createTabCommandExecutor(platform, runtime, {
+    onBlockedIframes(tabId, origins) {
+      void sharedTabsRef?.setBlockedIframeOrigins(tabId, origins);
+    },
+  });
 
   const session = createSessionManager(ctx, (refreshed) => {
     connection.send({ type: "peer:announce", deviceCert: refreshed.deviceCert });
@@ -84,7 +89,13 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
   });
 
   const indicators = createActivityIndicators(ctx, () => connection.status);
-  const sharedTabs = createSharedTabs(ctx, { connection, indicators, runtime });
+  const sharedTabs = createSharedTabs(ctx, {
+    connection,
+    indicators,
+    runtime,
+    onTabForgotten: (tabId) => executor.forgetTab?.(tabId),
+  });
+  sharedTabsRef = sharedTabs;
   const commands = createCommandRunner(ctx, { connection, indicators, sharedTabs, executor });
   const relay = createRelayHandler(ctx, { connection, commands, deviceBouncer: session.deviceBouncer });
   const deviceLogin = createDeviceLogin(ctx, {
@@ -109,10 +120,17 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     platform.tabs.onUpdated((tabId, change, tab) => void sharedTabs.handleTabUpdated(tabId, change, tab)),
     platform.channel.onRequest((request) => requests.handle(request)),
   ];
+  if (platform.tabs.onReplaced) {
+    subscriptions.push(
+      platform.tabs.onReplaced((addedTabId, removedTabId) => void sharedTabs.handleTabReplaced(addedTabId, removedTabId)),
+    );
+  }
   if (platform.channel.onStopRequested) {
     subscriptions.push(
       // The page already removed its overlay when the user pressed Stop.
-      platform.channel.onStopRequested((tabId) => void sharedTabs.detach(tabId, { clearOverlay: false })),
+      platform.channel.onStopRequested((tabId) =>
+        void sharedTabs.detach(tabId, { clearOverlay: false, reason: "user_stopped" }),
+      ),
     );
   }
   if (platform.channel.onBrowsishHandoffReady) {
@@ -122,6 +140,13 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
           if (err instanceof BrowsishHandoffCancelledError) return;
           ctx.lastError = err instanceof Error ? err.message : String(err);
         });
+      }),
+    );
+  }
+  if (platform.channel.onHostPermissionsAdded) {
+    subscriptions.push(
+      platform.channel.onHostPermissionsAdded((origins) => {
+        void sharedTabs.clearGrantedIframeOrigins(origins);
       }),
     );
   }

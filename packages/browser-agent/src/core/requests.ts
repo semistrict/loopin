@@ -207,6 +207,9 @@ export function createRequestHandler(
         return browsish.getProgress(request.handoffId);
       case "browsish_handoff_retry":
         return browsish.retryHandoff(request.handoffId);
+      case "iframe_origin_granted":
+        await sharedTabs.clearGrantedIframeOrigins([request.pattern]);
+        return;
     }
   };
 

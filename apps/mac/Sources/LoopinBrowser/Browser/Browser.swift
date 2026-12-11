@@ -58,6 +58,18 @@ final class Browser {
 
     init(configuration: BrowsingConfiguration) {
         self.configuration = configuration
+        configuration.onSubframeRegistered = { [weak self] webView, frameInfo in
+            self?.tab(for: webView)?.registerSubframe(frameInfo)
+        }
+    }
+
+    private func tab(for webView: WKWebView) -> BrowserTab? {
+        for window in allWindows {
+            if let found = window.orderedTabs.first(where: { $0.webView === webView }) {
+                return found
+            }
+        }
+        return nil
     }
 
     // MARK: - Queries

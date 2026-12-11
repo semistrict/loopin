@@ -45,8 +45,12 @@ final class BrowserTabsService: TabsService {
         NSApp.activate()
     }
 
-    func evaluate(_ tabId: TabID, body: String, args: [String: JSONValue]) async throws -> JSONValue {
-        try await lookup(tabId).tab.evaluate(body: body, arguments: args, world: .page)
+    func frames(_ tabId: TabID) throws -> [Int] {
+        try lookup(tabId).tab.frameIDs
+    }
+
+    func evaluate(_ tabId: TabID, body: String, args: [String: JSONValue], frameId: Int?) async throws -> JSONValue {
+        try await lookup(tabId).tab.evaluate(body: body, arguments: args, world: .page, frameId: frameId)
     }
 
     func screenshot(_ tabId: TabID, format: ScreenshotFormat, quality: Double?) async throws -> String {

@@ -161,7 +161,11 @@ describe("agent core", () => {
 
     browser.pressStop(TAB);
 
-    await vi.waitFor(() => expect(socket.messages()).toContainEqual({ type: "tab:detached", tabId: TAB }));
+    await vi.waitFor(() =>
+      expect(socket.messages()).toContainEqual(
+        expect.objectContaining({ type: "tab:detached", tabId: TAB, reason: "user_stopped" }),
+      ),
+    );
     expect(browser.storageData.has("loopin_attached_tabs")).toBe(false);
     expect(browser.callsTo("destroyOverlay")).toEqual([]);
     await vi.waitFor(() => expect(browser.lastRender(null)).toBeNull());
@@ -171,7 +175,11 @@ describe("agent core", () => {
     const { browser, socket } = await connectedAgent("permanent");
     await shareTab(browser);
     browser.closeTab(TAB);
-    await vi.waitFor(() => expect(socket.messages()).toContainEqual({ type: "tab:detached", tabId: TAB }));
+    await vi.waitFor(() =>
+      expect(socket.messages()).toContainEqual(
+        expect.objectContaining({ type: "tab:detached", tabId: TAB, reason: "tab_closed" }),
+      ),
+    );
     expect(browser.storageData.has("loopin_attached_tabs")).toBe(false);
   });
 
@@ -351,6 +359,67 @@ describe("shared tabs across browser sessions", () => {
     expect(browser.storageData.has("loopin_attached_tabs")).toBe(false);
     // The unrelated tab now holding that ID is never marked as shared.
     expect(browser.toolbarRenders.slice(rendersBefore).filter((r) => r.tabId === TAB)).toEqual([]);
+    // On reconnect, reports extension_reloaded so agents know why the prior shared tab went away.
+    const nextSocket = FakeWebSocket.latest();
+    nextSocket.serverOpens();
+    await vi.waitFor(() =>
+      expect(nextSocket.messages()).toContainEqual(
+        expect.objectContaining({
+          type: "tab:detached",
+          tabId: TAB,
+          reason: "extension_reloaded",
+          url: TAB_URL,
+          title: "GitHub Settings",
+        }),
+      ),
+    );
+  });
+
+  it("migrates a shared tab when Chrome replaces its tab ID (e.g. Memory Saver discard)", async () => {
+    const { browser, socket } = await connectedAgent("activeTab");
+    await shareTab(browser);
+
+    browser.replaceTab(TAB, 99, { granted: false });
+
+    await vi.waitFor(() =>
+      expect(storedTab(browser)).toMatchObject({
+        tabId: 99,
+        url: TAB_URL,
+        activeTabGranted: false,
+      }),
+    );
+    expect(socket.messages()).toContainEqual(
+      expect.objectContaining({ type: "tab:detached", tabId: TAB, reason: "tab_replaced" }),
+    );
+    expect(socket.messages()).toContainEqual(
+      expect.objectContaining({
+        type: "tab:attached",
+        tab: expect.objectContaining({ tabId: 99, activeTabGranted: false }),
+      }),
+    );
+  });
+
+  it("clears blocked iframe origins when the user grants matching host permissions", async () => {
+    const { browser } = await connectedAgent("activeTab");
+    await shareTab(browser);
+    const stored = browser.storageData.get("loopin_attached_tabs") as Array<Record<string, unknown>>;
+    stored[0]!.blockedIframeOrigins = ["https://support.cloud.google.com", "https://other.example.com"];
+
+    browser.emitHostPermissionsAdded(["https://support.cloud.google.com/*"]);
+
+    await vi.waitFor(async () => {
+      expect(await browser.request({ type: "get_state" })).toMatchObject({
+        ok: true,
+        data: {
+          attachedTabs: [
+            expect.objectContaining({
+              tabId: TAB,
+              blockedIframeOrigins: ["https://other.example.com"],
+            }),
+          ],
+        },
+      });
+    });
   });
 
   it("forgets shared tabs that closed while the agent was not running", async () => {
@@ -502,7 +571,9 @@ describe("every-tab sharing (the Mac app)", () => {
     browser.closeTab(TAB);
 
     await vi.waitFor(() => expect(attachedIds(browser)).toEqual([]));
-    expect(socket.messages()).toContainEqual({ type: "tab:detached", tabId: TAB });
+    expect(socket.messages()).toContainEqual(
+      expect.objectContaining({ type: "tab:detached", tabId: TAB, reason: "tab_closed" }),
+    );
   });
 
   it("offers nothing to stop: refuses detach requests and has no Stop button to listen to", async () => {

@@ -57,14 +57,62 @@ const chromeScripting: PageScripting = {
     });
   },
 
-  async callRuntime(tabId, method, args, whenMissing) {
+  async ensureAllFrames(tabId, version) {
+    const checks = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      world: "MAIN",
+      func: isPageRuntimeCurrent,
+      args: [version],
+    });
+    const frameIds: number[] = [];
+    const staleFrameIds: number[] = [];
+    for (const entry of checks) {
+      if (typeof entry.frameId !== "number") continue;
+      if (!frameIds.includes(entry.frameId)) frameIds.push(entry.frameId);
+      if (entry.result !== true && !staleFrameIds.includes(entry.frameId)) {
+        staleFrameIds.push(entry.frameId);
+      }
+    }
+    if (staleFrameIds.length > 0) {
+      await chrome.scripting.executeScript({
+        target: { tabId, frameIds: staleFrameIds },
+        world: "MAIN",
+        files: ["page-runtime.js"],
+      });
+    }
+    // Stop overlay only lives on the top frame (frame 0).
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      world: "ISOLATED",
+      func: installStopBridgeInPage,
+      args: [STOP_EVENT_NAME, STOP_MESSAGE_TYPE],
+    });
+    frameIds.sort((a, b) => (a === 0 ? -1 : b === 0 ? 1 : a - b));
+    return frameIds.length > 0 ? frameIds : [0];
+  },
+
+  async callRuntime(tabId, method, args, whenMissing, frameId) {
     const [res] = await chrome.scripting.executeScript({
-      target: { tabId },
+      target: frameId !== undefined ? { tabId, frameIds: [frameId] } : { tabId },
       world: "MAIN",
       func: invokePageRuntime,
       args: [method, args, whenMissing],
     });
     return res?.result;
+  },
+
+  async callAllFramesIfPresent(tabId, method, args) {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      world: "MAIN",
+      func: invokePageRuntime,
+      args: [method, args, "skip"],
+    });
+    return results
+      .filter((entry): entry is chrome.scripting.InjectionResult<unknown> & { frameId: number } =>
+        typeof entry.frameId === "number",
+      )
+      .map((entry) => ({ frameId: entry.frameId, result: entry.result }));
   },
 };
 
@@ -162,6 +210,12 @@ export function createChromePlatform(): BrowserPlatform {
         chrome.tabs.onRemoved.addListener(onRemoved);
         return () => chrome.tabs.onRemoved.removeListener(onRemoved);
       },
+      onReplaced(listener) {
+        if (!chrome.tabs.onReplaced) return () => undefined;
+        const onReplaced = (addedTabId: number, removedTabId: number) => listener(addedTabId, removedTabId);
+        chrome.tabs.onReplaced.addListener(onReplaced);
+        return () => chrome.tabs.onReplaced.removeListener(onReplaced);
+      },
     },
 
     scripting: chromeScripting,
@@ -206,6 +260,16 @@ export function createChromePlatform(): BrowserPlatform {
           void claimPendingBrowsishHandoff({ requireGranted: true }).then((pending) => {
             if (pending) listener(pending.tab, pending.handoffId);
           });
+        };
+        chrome.permissions.onAdded.addListener(onAdded);
+        return () => chrome.permissions.onAdded.removeListener(onAdded);
+      },
+      onHostPermissionsAdded(listener) {
+        if (!chrome.permissions?.onAdded) return () => undefined;
+        const onAdded = (permissions: chrome.permissions.Permissions) => {
+          if (permissions.origins && permissions.origins.length > 0) {
+            listener(permissions.origins);
+          }
         };
         chrome.permissions.onAdded.addListener(onAdded);
         return () => chrome.permissions.onAdded.removeListener(onAdded);

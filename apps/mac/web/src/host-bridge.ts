@@ -79,10 +79,12 @@ export interface HostMethods {
   "tabs.navigate": { params: { tabId: number; url: string }; result: null };
   /** Selects the tab and brings its window to the front (the popup's "show this tab"). */
   "tabs.activate": { params: { tabId: number }; result: null };
+  /** Known frame IDs for `tabId`, always starting with `0` for the main frame. */
+  "tabs.frames": { params: { tabId: number }; result: number[] };
   /**
-   * Runs `body` as the body of an async function in the page world of the
-   * tab's main frame, with each `args` entry bound as a local variable, and
-   * resolves with its JSON return value (promises are awaited). Rejects with:
+   * Runs `body` as the body of an async function in the page world of `frameId`
+   * (default `0`, the tab's main frame), with each `args` entry bound as a local
+   * variable, and resolves with its JSON return value (promises are awaited). Rejects with:
    * "No tab with id N"; "Tab N was closed before the JavaScript call finished";
    * "Navigation interrupted the JavaScript call in tab N"; "The frame targeted
    * in tab N no longer exists"; "JavaScript exception in tab N: <message>";
@@ -90,7 +92,7 @@ export interface HostMethods {
    * crashed or was closed during the JavaScript call".
    */
   "tabs.evaluate": {
-    params: { tabId: number; body: string; args: { [name: string]: JSONValue } };
+    params: { tabId: number; body: string; args: { [name: string]: JSONValue }; frameId?: number };
     result: JSONValue;
   };
   /** Base64 (no data: prefix) of the visible viewport; works for background tabs without selecting them. */

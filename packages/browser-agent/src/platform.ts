@@ -94,11 +94,18 @@ export interface BrowserTabs {
   navigate(tabId: number, url: string): Promise<void>;
   onUpdated(listener: (tabId: number, change: TabChangeInfo, tab: TabInfo) => void): Unsubscribe;
   onRemoved(listener: (tabId: number) => void): Unsubscribe;
+  /** Optional (Chrome): fires when a tab is replaced by another (e.g. Memory Saver discard or prerender). */
+  onReplaced?(listener: (addedTabId: number, removedTabId: number) => void): Unsubscribe;
 }
 
 // -----------------------------------------------------------------------------
 // Page scripting
 // -----------------------------------------------------------------------------
+
+export interface FrameCallResult {
+  frameId: number;
+  result: unknown;
+}
 
 /**
  * Access to loopin's in-page runtime (`window.__loopin`, built as `page-runtime.js`) in a tab.
@@ -111,21 +118,32 @@ export interface BrowserTabs {
  */
 export interface PageScripting {
   /**
-   * Makes sure the tab's current document holds a runtime of exactly `version` (see
+   * Makes sure the tab's current top document holds a runtime of exactly `version` (see
    * `isPageRuntimeCurrent`), running the built `page-runtime.js` in its page world if not, along
    * with anything the host itself needs in each document (Chrome: its Stop listener).
    */
   ensureRuntime(tabId: number, version: number): Promise<void>;
   /**
-   * Calls `window.__loopin[method](...args)` in the page world and resolves with its JSON result,
-   * as `invokePageRuntime(method, args, whenMissing)` does when run there.
+   * Calls `window.__loopin[method](...args)` in the page world of `frameId` (default `0`, top frame)
+   * and resolves with its JSON result, as `invokePageRuntime(method, args, whenMissing)` does.
    */
   callRuntime(
     tabId: number,
     method: string,
     args: unknown[],
     whenMissing: "error" | "skip",
+    frameId?: number,
   ): Promise<unknown>;
+  /**
+   * Optional multi-frame support: ensures a current runtime in the top frame and every accessible
+   * subframe of `tabId`, returning their frame IDs (with `0` for the top frame first).
+   */
+  ensureAllFrames?(tabId: number, version: number): Promise<number[]>;
+  /**
+   * Optional multi-frame support: calls `method` in every accessible frame that already holds a
+   * runtime, skipping frames without one.
+   */
+  callAllFramesIfPresent?(tabId: number, method: string, args: unknown[]): Promise<FrameCallResult[]>;
 }
 
 // -----------------------------------------------------------------------------
@@ -165,6 +183,11 @@ export interface AgentChannel {
    * closed (Chrome on macOS dismisses the popup while showing the native permission sheet).
    */
   onBrowsishHandoffReady?(listener: (tab: TabDescriptor, handoffId: string) => void): Unsubscribe;
+  /**
+   * Fires when the user grants optional origin host permissions (e.g. for cross-origin iframes),
+   * so cached blocked-iframe notices can clear immediately.
+   */
+  onHostPermissionsAdded?(listener: (origins: string[]) => void): Unsubscribe;
 }
 
 // -----------------------------------------------------------------------------

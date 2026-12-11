@@ -78,7 +78,14 @@ export function createMacPlatform({ bridge, coreSlot, loadPageRuntime }: MacPlat
     },
 
     scripting: createEvaluatePageScripting({
-      evaluate: (tabId, body, args) => call("tabs.evaluate", { tabId, body, args: toJSON(args) as never }),
+      evaluate: (tabId, body, args, frameId) =>
+        call("tabs.evaluate", {
+          tabId,
+          body,
+          args: toJSON(args) as never,
+          ...(frameId !== undefined ? { frameId } : {}),
+        }),
+      listFrames: (tabId) => call("tabs.frames", { tabId }),
       runtimeSource: pageRuntime,
     }),
 

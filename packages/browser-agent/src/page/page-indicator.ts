@@ -510,7 +510,11 @@ function elementCenter(el: Element): { x: number; y: number; rect: DOMRect } | n
  * The on-page overlay. With `onStop`, its top bar has a Stop button that removes the overlay, calls
  * `onStop` and dispatches `STOP_EVENT_NAME` for the host; without it, the bar has no Stop button.
  */
-export function createPageIndicator(onStop?: () => void): PageIndicator {
+export function createPageIndicator(
+  onStop?: () => void,
+  options?: { subframe?: boolean },
+): PageIndicator {
+  const isSubframe = options?.subframe === true;
   let host: HTMLDivElement | null = null;
   let root: HTMLDivElement | null = null;
   let edgeGlow: HTMLDivElement | null = null;
@@ -558,38 +562,40 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
     root.className = "root";
     root.dataset.kind = "query";
 
-    edgeGlow = document.createElement("div");
-    edgeGlow.className = "edge-glow";
+    if (!isSubframe) {
+      edgeGlow = document.createElement("div");
+      edgeGlow.className = "edge-glow";
 
-    topBar = document.createElement("div");
-    topBar.className = "top-bar";
-    topBar.dataset.barKind = "query";
-    const barDot = document.createElement("span");
-    barDot.className = "bar-dot";
-    const barBrand = document.createElement("span");
-    barBrand.className = "bar-brand";
-    barBrand.textContent = "loopin";
-    const barSep = document.createElement("span");
-    barSep.className = "bar-sep";
-    barSep.textContent = "·";
-    barStatus = document.createElement("span");
-    barStatus.className = "bar-status";
-    topBar.append(barDot, barBrand, barSep, barStatus);
-    if (onStop) {
-      const barStop = document.createElement("button");
-      barStop.type = "button";
-      barStop.className = "bar-stop";
-      barStop.textContent = "Stop";
-      barStop.title = "Stop sharing this tab with your agent";
-      barStop.addEventListener("click", (event) => {
-        if (!event.isTrusted) return;
-        event.preventDefault();
-        event.stopPropagation();
-        api.destroy();
-        onStop();
-        window.dispatchEvent(new CustomEvent(STOP_EVENT_NAME));
-      });
-      topBar.append(barStop);
+      topBar = document.createElement("div");
+      topBar.className = "top-bar";
+      topBar.dataset.barKind = "query";
+      const barDot = document.createElement("span");
+      barDot.className = "bar-dot";
+      const barBrand = document.createElement("span");
+      barBrand.className = "bar-brand";
+      barBrand.textContent = "loopin";
+      const barSep = document.createElement("span");
+      barSep.className = "bar-sep";
+      barSep.textContent = "·";
+      barStatus = document.createElement("span");
+      barStatus.className = "bar-status";
+      topBar.append(barDot, barBrand, barSep, barStatus);
+      if (onStop) {
+        const barStop = document.createElement("button");
+        barStop.type = "button";
+        barStop.className = "bar-stop";
+        barStop.textContent = "Stop";
+        barStop.title = "Stop sharing this tab with your agent";
+        barStop.addEventListener("click", (event) => {
+          if (!event.isTrusted) return;
+          event.preventDefault();
+          event.stopPropagation();
+          api.destroy();
+          onStop();
+          window.dispatchEvent(new CustomEvent(STOP_EVENT_NAME));
+        });
+        topBar.append(barStop);
+      }
     }
 
     targetBox = document.createElement("div");
@@ -623,7 +629,11 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
     pill.append(dot, pillText);
 
     cursorWrap.append(pointerTilt, pill);
-    root.append(edgeGlow, targetBox, cursorWrap, topBar);
+    if (edgeGlow && topBar) {
+      root.append(edgeGlow, targetBox, cursorWrap, topBar);
+    } else {
+      root.append(targetBox, cursorWrap);
+    }
     shadow.append(styleEl, root);
     document.documentElement.appendChild(host);
     return true;
@@ -735,11 +745,12 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
   };
 
   const renderStatus = () => {
-    if (!topBar || !barStatus) return;
     const status = currentStatus(Date.now());
     if (!status) {
-      topBar.dataset.active = "false";
-      topBar.dataset.visible = "false";
+      if (topBar) {
+        topBar.dataset.active = "false";
+        topBar.dataset.visible = "false";
+      }
       if (barTimer !== null) {
         clearInterval(barTimer);
         barTimer = null;
@@ -747,10 +758,12 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
       return;
     }
     if (pillText) pillText.textContent = status.text;
-    topBar.dataset.barKind = status.kind;
-    topBar.dataset.active = motion === "busy" ? "true" : "false";
-    topBar.dataset.visible = "true";
-    barStatus.textContent = status.text;
+    if (topBar && barStatus) {
+      topBar.dataset.barKind = status.kind;
+      topBar.dataset.active = motion === "busy" ? "true" : "false";
+      topBar.dataset.visible = "true";
+      barStatus.textContent = status.text;
+    }
   };
 
   const ensureBarTicker = () => {
@@ -810,10 +823,9 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
 
   /** Shows the cursor in its busy state. Callers settle it (unless held) once the action is done. */
   const activateCursorVisual = (kind: IndicatorKind, label: string, keepActive: boolean) => {
-    if (!edgeGlow) return;
     activeHold = keepActive;
     showCursor(kind, label);
-    edgeGlow.dataset.visible = "true";
+    if (edgeGlow) edgeGlow.dataset.visible = "true";
     setMotion("busy");
   };
 
@@ -906,13 +918,13 @@ export function createPageIndicator(onStop?: () => void): PageIndicator {
     },
 
     markDone(label) {
-      if (!ensureMounted() || !edgeGlow) return;
+      if (!ensureMounted()) return;
       activeHold = false;
       showCursor("done", label);
       const at = pos ?? defaultIdlePosition();
       applyCursorPosition(at.x, at.y);
       pos = at;
-      edgeGlow.dataset.visible = "false";
+      if (edgeGlow) edgeGlow.dataset.visible = "false";
       setMotion("done");
       spawnRipple(at.x, at.y);
       scheduleFade();

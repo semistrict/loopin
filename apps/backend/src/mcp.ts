@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import type { CommandRecord, UserStatus } from "@loopin/protocol";
+import type { CommandRecord, RecentTabDetach, TabDetachReason, UserStatus } from "@loopin/protocol";
 import {
   type CommandOutcome,
   type SharedTabsListing,
@@ -11,14 +11,44 @@ import {
 } from "@loopin/mcp-tools";
 import type { UserDO } from "./user-do";
 
+function describeDetachReason(reason: TabDetachReason): string {
+  switch (reason) {
+    case "extension_reloaded":
+      return "the extension reloaded or updated (Chrome clears activeTab grants on update; the tab was not closed by the agent)";
+    case "user_stopped":
+      return "stopped by the user";
+    case "tab_closed":
+      return "tab was closed";
+    case "tab_replaced":
+      return "tab was discarded or replaced by the browser";
+    case "signed_out":
+      return "signed out";
+    case "e2ee_only":
+      return "switched to E2EE-only mode";
+  }
+}
+
+function formatRecentDetachLine(detach: RecentTabDetach): string {
+  const label = detach.title
+    ? `[${detach.title}]${detach.url ? ` (${detach.url})` : ""}`
+    : detach.url ?? `tab ${detach.shareId ?? detach.tabId}`;
+  const sharePart = detach.shareId ? ` tab=${detach.shareId}` : "";
+  return `- ${label}${sharePart} — ${describeDetachReason(detach.reason)}`;
+}
+
 function sharedTabsListing(status: UserStatus): SharedTabsListing {
   const browsers = status.extensionConnections;
+  const recent = status.recentDetaches ?? [];
+  const whenEmpty = [
+    "### No tabs shared",
+    "- Ask the user to click the loopin extension icon on a tab and click 'Share this tab'.",
+    ...(recent.length > 0
+      ? ["", "### Recently unshared", ...recent.map(formatRecentDetachLine)]
+      : []),
+  ];
   return {
     heading: `### Shared tabs (${browsers} browser${browsers === 1 ? "" : "s"} connected)`,
-    whenEmpty: [
-      "### No tabs shared",
-      "- Ask the user to click the loopin extension icon on a tab and click 'Share this tab'.",
-    ],
+    whenEmpty,
     tabs: status.tabs.map((tab, index) => ({
       index,
       current: tab.tabKey === status.currentTabKey,

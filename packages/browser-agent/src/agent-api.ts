@@ -71,7 +71,8 @@ export type AgentRequest =
   | { type: "browsish_handoff_tab"; tab: TabDescriptor; handoffId?: string }
   | { type: "browsish_handoff_status"; handoffId: string }
   | { type: "browsish_handoff_cancel"; handoffId: string }
-  | { type: "browsish_handoff_retry"; handoffId: string };
+  | { type: "browsish_handoff_retry"; handoffId: string }
+  | { type: "iframe_origin_granted"; pattern: string };
 
 /** Every request answers with the agent's state after handling it, or the reason it failed. */
 export type AgentResponse = { ok: true; data: AgentStateSnapshot } | { ok: false; error: string };

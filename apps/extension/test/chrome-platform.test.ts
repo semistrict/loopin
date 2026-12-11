@@ -8,7 +8,8 @@ type MessageListener = (message: unknown, sender: { tab?: { id?: number } }, sen
 
 function stubChrome() {
   const messageListeners = new Set<MessageListener>();
-  const permissionAddedListeners = new Set<() => void>();
+  const permissionAddedListeners = new Set<(permissions: { origins?: string[] }) => void>();
+  const tabReplacedListeners = new Set<(addedTabId: number, removedTabId: number) => void>();
   const chromeStub = {
     runtime: {
       onMessage: {
@@ -29,9 +30,14 @@ function stubChrome() {
     permissions: {
       contains: vi.fn(async () => true),
       onAdded: {
-        addListener: (l: () => void) => permissionAddedListeners.add(l),
-        removeListener: (l: () => void) => permissionAddedListeners.delete(l),
+        addListener: (l: (p: { origins?: string[] }) => void) => permissionAddedListeners.add(l),
+        removeListener: (l: (p: { origins?: string[] }) => void) => permissionAddedListeners.delete(l),
       },
+    },
+    scripting: {
+      executeScript: vi.fn(async (): Promise<Array<{ frameId: number; result: unknown }>> => [
+        { frameId: 0, result: true },
+      ]),
     },
     storage: {
       session: {
@@ -48,6 +54,10 @@ function stubChrome() {
       create: vi.fn(async (props: { windowId?: number }) => ({ id: 42, windowId: props.windowId ?? 9 })),
       update: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 9, active: true, status: "complete" })),
       captureVisibleTab: vi.fn(async () => "data:image/png;base64,iVBOR"),
+      onReplaced: {
+        addListener: (l: (a: number, r: number) => void) => tabReplacedListeners.add(l),
+        removeListener: (l: (a: number, r: number) => void) => tabReplacedListeners.delete(l),
+      },
     },
   };
   vi.stubGlobal("chrome", chromeStub);
@@ -57,10 +67,13 @@ function stubChrome() {
     const keptOpen = [...messageListeners].map((l) => l(message, sender, (r) => responses.push(r)));
     return { responses, keptOpen };
   };
-  const emitPermissionsAdded = () => {
-    for (const l of permissionAddedListeners) l();
+  const emitPermissionsAdded = (origins: string[] = []) => {
+    for (const l of permissionAddedListeners) l({ origins });
   };
-  return { chromeStub, deliver, messageListeners, emitPermissionsAdded };
+  const emitTabReplaced = (addedTabId: number, removedTabId: number) => {
+    for (const l of tabReplacedListeners) l(addedTabId, removedTabId);
+  };
+  return { chromeStub, deliver, messageListeners, emitPermissionsAdded, emitTabReplaced };
 }
 
 afterEach(() => {
@@ -214,5 +227,59 @@ describe("Chrome platform", () => {
 
     deliver({ type: BROWSISH_HANDOFF_PROGRESS_MESSAGE, progress });
     expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("ensures page-runtime.js across all accessible frames and targets specific frameIds for calls", async () => {
+    const { chromeStub } = stubChrome();
+    chromeStub.scripting.executeScript
+      .mockResolvedValueOnce([
+        { frameId: 5, result: false },
+        { frameId: 0, result: true },
+        { frameId: 8, result: false },
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+
+    const platform = createChromePlatform();
+    const frameIds = await platform.scripting.ensureAllFrames!(7, 8);
+    expect(frameIds).toEqual([0, 5, 8]);
+    expect(chromeStub.scripting.executeScript).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ target: { tabId: 7, allFrames: true }, world: "MAIN" }),
+    );
+    expect(chromeStub.scripting.executeScript).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        target: { tabId: 7, frameIds: [5, 8] },
+        world: "MAIN",
+        files: ["page-runtime.js"],
+      }),
+    );
+    expect(chromeStub.scripting.executeScript).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({ target: { tabId: 7, frameIds: [0] }, world: "ISOLATED" }),
+    );
+
+    chromeStub.scripting.executeScript.mockResolvedValueOnce([{ frameId: 5, result: { ok: true } }]);
+    expect(await platform.scripting.callRuntime(7, "click", ["f1e2", false], "error", 5)).toEqual({ ok: true });
+    expect(chromeStub.scripting.executeScript).toHaveBeenLastCalledWith(
+      expect.objectContaining({ target: { tabId: 7, frameIds: [5] }, world: "MAIN" }),
+    );
+  });
+
+  it("forwards chrome.tabs.onReplaced and chrome.permissions.onAdded origin grants", () => {
+    const { emitTabReplaced, emitPermissionsAdded } = stubChrome();
+    const platform = createChromePlatform();
+    const replaced: Array<[number, number]> = [];
+    const granted: string[][] = [];
+
+    platform.tabs.onReplaced!((added, removed) => replaced.push([added, removed]));
+    platform.channel.onHostPermissionsAdded!((origins) => granted.push(origins));
+
+    emitTabReplaced(22, 11);
+    emitPermissionsAdded(["https://support.cloud.google.com/*"]);
+
+    expect(replaced).toEqual([[22, 11]]);
+    expect(granted).toEqual([["https://support.cloud.google.com/*"]]);
   });
 });

@@ -581,4 +581,85 @@ describe("loopin MCP server & per-user UserDO", () => {
     chromeAgain.sock.close(1000, "done");
     brave.sock.close(1000, "done");
   });
+
+  it("records recent detach reasons so browser_tabs explains why a shared tab disappeared", async () => {
+    const bouncer = await createTestBouncerIdentity();
+    const { signAccessToken, mockFetch } = bouncer;
+    const handler = createAppHandler({ fetchImpl: mockFetch });
+    const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+
+    const userSub = "usr_detach_reason";
+    const session = await signInExtension(handler, bouncer, userSub);
+    const accessToken = await signAccessToken(userSub);
+
+    const wsRes = await handler.fetch!(
+      new Request(`http://127.0.0.1:8787/ws?session_token=${encodeURIComponent(session)}&v=0.9.0`, {
+        headers: { Upgrade: "websocket" },
+      }),
+      env,
+      ctx,
+    );
+    expect(wsRes.status).toBe(101);
+    const sock = wsRes.webSocket!;
+    sock.accept();
+
+    sock.send(
+      JSON.stringify({
+        type: "tab:detached",
+        tabId: 42,
+        reason: "extension_reloaded",
+        browserName: "Chrome",
+        url: "https://console.cloud.google.com/support/createcase/v2",
+        title: "Create case",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    const listTabs = async (id: number) => {
+      const res = await handler.fetch!(
+        mcpPost(accessToken, {
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name: "browser_tabs", arguments: { action: "list" } },
+        }),
+        env,
+        ctx,
+      );
+      const json = (await res.json()) as { result: { content: Array<{ type: string; text: string }> } };
+      return json.result.content[0]?.text ?? "";
+    };
+
+    const emptyWithReason = await listTabs(1);
+    expect(emptyWithReason).toContain("Connected browsers: 1");
+    expect(emptyWithReason).toContain("### No tabs shared");
+    expect(emptyWithReason).toContain("### Recently unshared");
+    expect(emptyWithReason).toContain("Create case");
+    expect(emptyWithReason).toContain("extension reloaded or updated");
+
+    // Re-attaching the tab clears its detach notice; E2EE-only clears all plaintext metadata.
+    sock.send(
+      JSON.stringify({
+        type: "tab:attached",
+        tab: {
+          tabId: 42,
+          browserName: "Chrome",
+          windowId: 1,
+          url: "https://console.cloud.google.com/support/createcase/v2",
+          title: "Create case",
+          activeTabGranted: true,
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    sock.send(JSON.stringify({ type: "tabs:clear_plaintext" }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    const afterE2ee = await listTabs(2);
+    expect(afterE2ee).not.toContain("### Recently unshared");
+    expect(afterE2ee).not.toContain("Create case");
+
+    sock.close(1000, "done");
+  });
 });

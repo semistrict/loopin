@@ -6,7 +6,7 @@ import type { CommandError, TabCommandResult } from "@loopin/protocol";
 import type { ActivityKind } from "../state/activity";
 
 /** Bump whenever {@link LoopinPageRuntime} changes, so stale runtimes in open tabs get replaced. */
-export const PAGE_RUNTIME_VERSION = 7;
+export const PAGE_RUNTIME_VERSION = 8;
 
 /**
  * DOM event the runtime dispatches on `window` when the user presses Stop in the page overlay.
@@ -34,6 +34,40 @@ export interface ElementCapture {
   truncated: boolean;
 }
 
+/** Metadata about one direct `<iframe>` element present in a frame's accessibility snapshot. */
+export interface ChildIframeInfo {
+  /** Exact ref of the `<iframe>` element in this frame's snapshot (e.g. "e286" or "f1e3"). */
+  ref: string;
+  /** Index of `iframe.contentWindow` inside this frame's `window[0..length-1]`, or -1 if unmatched. */
+  childIndex: number;
+  /** Resolved `src` URL (or raw attribute if relative/empty). */
+  src: string;
+  /** `http(s)` origin of `src` when parseable, e.g. `"https://support.cloud.google.com"`. */
+  origin?: string;
+  /** Whether `iframe.contentDocument` was readable from this frame. */
+  sameOrigin: boolean;
+}
+
+/** Per-frame accessibility snapshot returned by `snapshotFrame` before cross-frame stitching. */
+export interface FrameSnapshotData {
+  url: string;
+  title: string;
+  yaml: string;
+  /** Index path from `window.top`: `[]` for top frame, `[0]` for first child, `[0, 1]` for nested. */
+  framePath: number[];
+  iframes: ChildIframeInfo[];
+}
+
+/** Geometry of an `<iframe>`'s visible content area in its owning frame's visual viewport. */
+export interface IframeViewportBox {
+  /** Top-left corner of the iframe's content area (inside border/padding) in this frame's visual viewport. */
+  contentOrigin: { x: number; y: number };
+  /** Visible clipped region of the iframe's content area in this frame's visual viewport. */
+  visible: ViewportRect;
+  /** Visual viewport dimensions of this frame, in CSS px. */
+  viewport: { width: number; height: number };
+}
+
 export interface LoopinPageRuntime {
   version: number;
   snapshot(
@@ -41,6 +75,11 @@ export interface LoopinPageRuntime {
     includePatterns: string[] | null,
     showIndicator?: boolean,
   ): RuntimeActionResult<{ ok: true; result: TabCommandResult }>;
+  /** Captures this frame's unfiltered ARIA snapshot (prefixing refs with `f{frameSeq}` when `frameSeq > 0`). */
+  snapshotFrame(
+    frameSeq: number,
+    showIndicator?: boolean,
+  ): RuntimeActionResult<{ ok: true; frame: FrameSnapshotData }>;
   click(ref: string, doubleClick: boolean, label?: string): Promise<RuntimeActionResult>;
   hover(ref: string, label?: string): Promise<RuntimeActionResult>;
   drag(startRef: string, endRef: string, label?: string): Promise<RuntimeActionResult>;
@@ -54,6 +93,10 @@ export interface LoopinPageRuntime {
   ): Promise<RuntimeActionResult>;
   pressKey(key: string): Promise<RuntimeActionResult>;
   waitFor(timeSec: number | null, text: string | null, textGone: string | null): Promise<RuntimeActionResult>;
+  /** Whether this frame's rendered body text contains `needle`. */
+  hasText(needle: string): boolean;
+  /** Whether this frame currently holds keyboard focus on a non-iframe element. */
+  hasFocus(): boolean;
   historyNav(direction: "back" | "forward"): RuntimeActionResult;
   evaluate(
     fnSource: string,
@@ -65,6 +108,8 @@ export interface LoopinPageRuntime {
    * capture taken right afterwards will show it.
    */
   prepareElementCapture(ref: string): Promise<RuntimeActionResult<{ ok: true; capture: ElementCapture }>>;
+  /** Reports an `<iframe>` element's content-box geometry for translating nested element captures. */
+  getIframeViewportBox(ref: string): RuntimeActionResult<{ ok: true; box: IframeViewportBox }>;
   indicate(kind: ActivityKind, label: string): RuntimeActionResult;
   /** The agent says it has finished: shows its summary with a green check until the next command. */
   done(label: string): RuntimeActionResult;

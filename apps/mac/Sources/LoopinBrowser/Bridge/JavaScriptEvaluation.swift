@@ -20,9 +20,10 @@ enum JavaScriptEvaluation {
     /// Completion-handler form, for callers that must also be able to settle
     /// the call themselves (e.g. when its tab closes first).
     static func start(in webView: WKWebView, body: String, arguments: [String: JSONValue], world: WKContentWorld,
-                      context: String, completion: @escaping @MainActor (Result<JSONValue, BridgeError>) -> Void)
+                      frame: WKFrameInfo? = nil, context: String,
+                      completion: @escaping @MainActor (Result<JSONValue, BridgeError>) -> Void)
     {
-        webView.callAsyncJavaScript(body, arguments: arguments.mapValues(\.foundationObject), in: nil, in: world) {
+        webView.callAsyncJavaScript(body, arguments: arguments.mapValues(\.foundationObject), in: frame, in: world) {
             result in
             switch result {
             case .success(let value):

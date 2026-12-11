@@ -12,8 +12,10 @@ public protocol TabsService: AnyObject {
     func navigate(_ tabId: TabID, to url: URL) throws
     /// Selects the tab and brings its window forward.
     func activate(_ tabId: TabID) throws
-    /// Runs `body` as an async function in the page world of the tab's main frame.
-    func evaluate(_ tabId: TabID, body: String, args: [String: JSONValue]) async throws -> JSONValue
+    /// Known frame IDs for `tabId`, always starting with `0` for the main frame.
+    func frames(_ tabId: TabID) throws -> [Int]
+    /// Runs `body` as an async function in the page world of `frameId` (`nil` or `0` = main frame).
+    func evaluate(_ tabId: TabID, body: String, args: [String: JSONValue], frameId: Int?) async throws -> JSONValue
     /// Base64 image data of the tab's visible viewport.
     func screenshot(_ tabId: TabID, format: ScreenshotFormat, quality: Double?) async throws -> String
 }

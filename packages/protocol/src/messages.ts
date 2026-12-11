@@ -33,12 +33,36 @@ export const CommandRecordSchema = z.object({
 
 export type CommandRecord = z.infer<typeof CommandRecordSchema>;
 
+export const TabDetachReasonSchema = z.enum([
+  "user_stopped",
+  "tab_closed",
+  "tab_replaced",
+  "extension_reloaded",
+  "signed_out",
+  "e2ee_only",
+]);
+
+export type TabDetachReason = z.infer<typeof TabDetachReasonSchema>;
+
+export const RecentTabDetachSchema = z.object({
+  tabId: z.number().int().positive(),
+  shareId: z.string().min(2).optional(),
+  browserName: z.string().optional(),
+  url: z.string().optional(),
+  title: z.string().optional(),
+  reason: TabDetachReasonSchema,
+  detachedAt: z.number().int(),
+});
+
+export type RecentTabDetach = z.infer<typeof RecentTabDetachSchema>;
+
 export const UserStatusSchema = z.object({
   userSub: z.string(),
   extensionConnected: z.boolean(),
   extensionConnections: z.number().int().min(0),
   currentTabKey: z.string().nullable(),
   tabs: z.array(AttachedTabSchema),
+  recentDetaches: z.array(RecentTabDetachSchema).optional(),
 });
 
 export type UserStatus = z.infer<typeof UserStatusSchema>;
@@ -64,6 +88,10 @@ export const ExtensionToServerMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("tab:detached"),
     tabId: z.number().int().positive(),
+    reason: TabDetachReasonSchema.optional(),
+    browserName: z.string().optional(),
+    url: z.string().optional(),
+    title: z.string().optional(),
   }),
   z.object({
     type: z.literal("command:response"),

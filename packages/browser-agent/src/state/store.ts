@@ -26,6 +26,11 @@ export interface LocalAttachedTab extends TabDescriptor {
   activeTabGranted: boolean;
   /** Local-only recent agent command timestamps for toolbar/popup indicators. */
   activity?: TabActivity;
+  /**
+   * Local-only cross-origin iframe `http(s)` origins detected as inaccessible on the last snapshot
+   * (e.g. `["https://support.cloud.google.com"]`). Never sent to the server.
+   */
+  blockedIframeOrigins?: string[];
 }
 
 /** Direct-to-Bouncer keyed device session (`@bouncer/client/device`), carrying a signed `deviceCert`. */
@@ -148,6 +153,11 @@ export interface AgentStore {
   savePairedClients(clients: PairedCliClient[]): Promise<void>;
   saveKnownCertifiedDevices(devices: KnownCertifiedDevice[]): Promise<void>;
   savePendingPairing(pending: PendingPairing | null): Promise<void>;
+  /**
+   * Returns and clears any previously shared tabs dropped because the browser session ID changed
+   * (e.g. after a Chrome extension reload/update or browser restart).
+   */
+  consumeSessionResetTabs(): LocalAttachedTab[];
 }
 
 /**
@@ -171,6 +181,7 @@ export function createAgentStore(storage: KeyValueStorage, tabSessionId: () => P
   /** Asked once: a session ID never changes while the agent runs. */
   let currentTabSession: Promise<string> | null = null;
   const tabSession = (): Promise<string> => (currentTabSession ??= tabSessionId());
+  let sessionResetTabs: LocalAttachedTab[] = [];
 
   return {
     async read() {
@@ -195,6 +206,10 @@ export function createAgentStore(storage: KeyValueStorage, tabSessionId: () => P
         if (raw[STORAGE_KEYS.attachedTabsSession] === (await tabSession())) {
           attachedTabs = raw[STORAGE_KEYS.attachedTabs] as LocalAttachedTab[];
         } else {
+          const priorTabs = raw[STORAGE_KEYS.attachedTabs] as LocalAttachedTab[];
+          if (typeof raw[STORAGE_KEYS.attachedTabsSession] === "string" && priorTabs.length > 0) {
+            sessionResetTabs = [...sessionResetTabs, ...priorTabs];
+          }
           await storage.remove([STORAGE_KEYS.attachedTabs, STORAGE_KEYS.attachedTabsSession]);
         }
       }
@@ -297,5 +312,10 @@ export function createAgentStore(storage: KeyValueStorage, tabSessionId: () => P
     savePairedClients: (clients) => putList(STORAGE_KEYS.pairedClients, clients),
     saveKnownCertifiedDevices: (devices) => putList(STORAGE_KEYS.knownCertifiedDevices, devices),
     savePendingPairing: (pending) => putOptional(STORAGE_KEYS.pendingPairing, pending),
+    consumeSessionResetTabs() {
+      const out = sessionResetTabs;
+      sessionResetTabs = [];
+      return out;
+    },
   };
 }

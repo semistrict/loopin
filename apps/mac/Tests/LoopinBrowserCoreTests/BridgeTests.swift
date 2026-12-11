@@ -35,10 +35,13 @@ import Testing
         #expect(try decode("tabs.navigate", ["tabId": 1, "url": "https://b.test"])
             == .tabsNavigate(tabId: 1, url: "https://b.test"))
         #expect(try decode("tabs.activate", ["tabId": 2]) == .tabsActivate(tabId: 2))
+        #expect(try decode("tabs.frames", ["tabId": 2]) == .tabsFrames(tabId: 2))
         #expect(try decode("tabs.evaluate", ["tabId": 1, "body": "return x", "args": ["x": 1]])
-            == .tabsEvaluate(tabId: 1, body: "return x", args: ["x": 1]))
+            == .tabsEvaluate(tabId: 1, body: "return x", args: ["x": 1], frameId: nil))
+        #expect(try decode("tabs.evaluate", ["tabId": 1, "body": "return x", "args": ["x": 1], "frameId": 3])
+            == .tabsEvaluate(tabId: 1, body: "return x", args: ["x": 1], frameId: 3))
         #expect(try decode("tabs.evaluate", ["tabId": 1, "body": "return 1"])
-            == .tabsEvaluate(tabId: 1, body: "return 1", args: [:]))
+            == .tabsEvaluate(tabId: 1, body: "return 1", args: [:], frameId: nil))
         #expect(try decode("tabs.screenshot", ["tabId": 1, "format": "jpeg", "quality": 80])
             == .tabsScreenshot(tabId: 1, format: .jpeg, quality: 80))
         #expect(try decode("indicator.set", ["tabId": nil, "state": nil]) == .indicatorSet(tabId: nil, state: nil))
@@ -56,7 +59,7 @@ import Testing
         let samples: [BridgeRequest] = [
             .storageGet(keys: []), .storageSet(items: [:]), .storageRemove(keys: []), .tabsSessionId, .tabsList,
             .tabsGet(tabId: 1), .tabsActive, .tabsCreate(url: "", active: true), .tabsNavigate(tabId: 1, url: ""),
-            .tabsActivate(tabId: 1), .tabsEvaluate(tabId: 1, body: "", args: [:]),
+            .tabsActivate(tabId: 1), .tabsFrames(tabId: 1), .tabsEvaluate(tabId: 1, body: "", args: [:], frameId: nil),
             .tabsScreenshot(tabId: 1, format: .png, quality: nil), .indicatorSet(tabId: nil, state: nil),
             .coreRequest(request: nil), .clipboardWriteText(text: ""), .popupClose,
         ]
@@ -170,7 +173,11 @@ private final class FakeServices: TabsService, IndicatorService, AgentCoreServic
         navigated.append((tabId, url))
     }
     func activate(_ tabId: TabID) throws { _ = try info(tabId) }
-    func evaluate(_ tabId: TabID, body: String, args: [String: JSONValue]) async throws -> JSONValue {
+    func frames(_ tabId: TabID) throws -> [Int] {
+        _ = try info(tabId)
+        return [0, 1]
+    }
+    func evaluate(_ tabId: TabID, body: String, args: [String: JSONValue], frameId: Int?) async throws -> JSONValue {
         _ = try info(tabId)
         return ["body": .string(body), "args": .object(args)]
     }

@@ -1,6 +1,13 @@
 import type { CommandError, TabCommand, TabCommandResult } from "@loopin/protocol";
+import type { ElementCapture } from "../page/runtime-api";
 import type { BrowserPlatform } from "../platform";
 import { classifyCommand, type ActivityKind } from "../state/activity";
+import {
+  parseFrameRef,
+  stitchFrameSnapshots,
+  type CapturedFrameSnapshot,
+  type FrameAncestorLink,
+} from "./frame-snapshot";
 import type { PageRuntimeClient } from "./page-runtime-client";
 import { createTabLoadWatcher, NAV_WAIT_TIMEOUT_MS, type TabLoadWatcher } from "./tab-load-watcher";
 import { cropToElement, IMAGE_MIME_TYPES, type CropToElement, type ImageEncoding } from "./viewport-image";
@@ -17,8 +24,24 @@ export type TabActionPlatform = Pick<
   "tabAccess" | "tabs" | "showForCapture" | "captureScreenshot" | "classifyError" | "isTransientNavigationError"
 >;
 
+export interface TabCommandExecutorOptions {
+  crop?: CropToElement;
+  /** Called after each multi-frame snapshot with the tab's inaccessible cross-origin iframe origins. */
+  onBlockedIframes?: (tabId: number, origins: string[]) => void;
+}
+
 export interface TabCommandExecutor {
   execute(tabId: number, command: TabCommand): Promise<TabActionOutcome>;
+  /** Clears cached frame mappings for a tab that closed or detached. */
+  forgetTab?(tabId: number): void;
+}
+
+interface TabFrameTable {
+  nextSeq: number;
+  frameIdToSeq: Map<number, number>;
+  seqToFrameId: Map<number, number>;
+  ancestorsByFrameId: Map<number, FrameAncestorLink[]>;
+  lastActiveFrameId: number;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -26,8 +49,77 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 export function createTabCommandExecutor(
   platform: TabActionPlatform,
   runtime: PageRuntimeClient,
-  crop: CropToElement = cropToElement,
+  cropOrOptions: CropToElement | TabCommandExecutorOptions = cropToElement,
 ): TabCommandExecutor {
+  const options: TabCommandExecutorOptions =
+    typeof cropOrOptions === "function" ? { crop: cropOrOptions } : cropOrOptions;
+  const crop = options.crop ?? cropToElement;
+  const frameTables = new Map<number, TabFrameTable>();
+
+  const getFrameTable = (tabId: number): TabFrameTable => {
+    let table = frameTables.get(tabId);
+    if (!table) {
+      table = {
+        nextSeq: 1,
+        frameIdToSeq: new Map([[0, 0]]),
+        seqToFrameId: new Map([[0, 0]]),
+        ancestorsByFrameId: new Map(),
+        lastActiveFrameId: 0,
+      };
+      frameTables.set(tabId, table);
+    }
+    return table;
+  };
+
+  const assignFrameSeq = (table: TabFrameTable, frameId: number): number => {
+    if (frameId === 0) return 0;
+    const existing = table.frameIdToSeq.get(frameId);
+    if (existing !== undefined) return existing;
+    const seq = table.nextSeq;
+    table.nextSeq += 1;
+    table.frameIdToSeq.set(frameId, seq);
+    table.seqToFrameId.set(seq, frameId);
+    return seq;
+  };
+
+  const resolveFrameForRef = (
+    tabId: number,
+    ref: string,
+  ): { ok: true; frameId: number } | { ok: false; error: CommandError } => {
+    const { frameSeq } = parseFrameRef(ref);
+    if (frameSeq === 0) return { ok: true, frameId: 0 };
+    const table = frameTables.get(tabId);
+    const frameId = table?.seqToFrameId.get(frameSeq);
+    if (frameId === undefined) {
+      return {
+        ok: false,
+        error: {
+          code: "ELEMENT_NOT_FOUND",
+          message: `Ref "${ref}" belongs to a frame that is no longer available. Capture a fresh browser_snapshot first.`,
+        },
+      };
+    }
+    return { ok: true, frameId };
+  };
+
+  const recordActiveFrame = (tabId: number, frameId: number): void => {
+    getFrameTable(tabId).lastActiveFrameId = frameId;
+  };
+
+  const notifyTopFrameIfSubframe = async (
+    tabId: number,
+    frameId: number,
+    kind: ActivityKind,
+    label: string,
+  ): Promise<void> => {
+    if (frameId === 0) return;
+    try {
+      await runtime.call(tabId, "indicate", [kind, label]);
+    } catch {
+      // Best-effort top-frame bar update when acting inside an iframe
+    }
+  };
+
   const failure = (err: unknown): TabActionOutcome => ({ ok: false, error: platform.classifyError(err) });
 
   /**
@@ -47,13 +139,71 @@ export function createTabCommandExecutor(
     },
   });
 
-  const takeSnapshot = (
+  const takeSnapshot = async (
     tabId: number,
     onlyInteractive: boolean,
     includePatterns: string[] | null,
     showIndicator: boolean,
-  ): Promise<TabActionOutcome> =>
-    runtime.call(tabId, "snapshot", [onlyInteractive, includePatterns, showIndicator]);
+  ): Promise<TabActionOutcome> => {
+    if (!runtime.supportsMultiFrame) {
+      return runtime.call(tabId, "snapshot", [onlyInteractive, includePatterns, showIndicator]);
+    }
+
+    const frameIds = await runtime.ensureAllFrames(tabId);
+    const table = getFrameTable(tabId);
+
+    // Prune frame IDs no longer present in the tab so stale refs fail cleanly.
+    const liveIds = new Set(frameIds);
+    for (const [id, seq] of [...table.frameIdToSeq.entries()]) {
+      if (id !== 0 && !liveIds.has(id)) {
+        table.frameIdToSeq.delete(id);
+        table.seqToFrameId.delete(seq);
+      }
+    }
+
+    const topRes = await runtime.callInFrame(tabId, 0, "snapshotFrame", [0, showIndicator]);
+    if (!topRes.ok) return topRes;
+
+    const captured: CapturedFrameSnapshot[] = [{ frameId: 0, frameSeq: 0, data: topRes.frame }];
+    const subframes = frameIds.filter((id) => id !== 0);
+
+    if (subframes.length > 0) {
+      const subResults = await Promise.all(
+        subframes.map(async (frameId): Promise<CapturedFrameSnapshot | null> => {
+          const frameSeq = assignFrameSeq(table, frameId);
+          try {
+            const res = await runtime.callInFrame(tabId, frameId, "snapshotFrame", [frameSeq, false]);
+            return res.ok ? { frameId, frameSeq, data: res.frame } : null;
+          } catch {
+            // Subframe may have navigated or detached mid-snapshot; ignore it.
+            return null;
+          }
+        }),
+      );
+      for (const item of subResults) {
+        if (item) captured.push(item);
+      }
+    }
+
+    const stitched = stitchFrameSnapshots(captured, {
+      onlyInteractive,
+      includePatterns: includePatterns ?? undefined,
+      tabAccess: platform.tabAccess,
+    });
+    table.ancestorsByFrameId = stitched.ancestorsByFrameId;
+    options.onBlockedIframes?.(tabId, stitched.blockedOrigins);
+
+    return {
+      ok: true,
+      result: {
+        type: "snapshot",
+        url: stitched.url,
+        title: stitched.title,
+        yaml: stitched.yaml,
+        ...(stitched.note ? { note: stitched.note } : {}),
+      },
+    };
+  };
 
   const freshSnapshot = async (tabId: number): Promise<TabActionOutcome> => {
     try {
@@ -158,13 +308,73 @@ export function createTabCommandExecutor(
       return { ok: true, result: { type: "screenshot", mimeType: IMAGE_MIME_TYPES[encoding.format], base64 } };
     });
 
+  /** Translates a subframe element capture rect into top-frame visual viewport coordinates. */
+  const translateSubframeCapture = async (
+    tabId: number,
+    frameId: number,
+    ref: string,
+    capture: ElementCapture,
+  ): Promise<{ ok: true; capture: ElementCapture } | { ok: false; error: CommandError }> => {
+    const ancestors = frameTables.get(tabId)?.ancestorsByFrameId.get(frameId) ?? [];
+    if (ancestors.length === 0) return { ok: true, capture };
+
+    let current: ElementCapture = capture;
+    for (const { parentFrameId, iframeRef } of ancestors) {
+      const boxRes = await runtime.callInFrame(tabId, parentFrameId, "getIframeViewportBox", [iframeRef]);
+      if (!boxRes.ok) return boxRes;
+      const { contentOrigin, visible, viewport } = boxRes.box;
+
+      const shiftedLeft = current.clip.x + contentOrigin.x;
+      const shiftedTop = current.clip.y + contentOrigin.y;
+      const shiftedRight = shiftedLeft + current.clip.width;
+      const shiftedBottom = shiftedTop + current.clip.height;
+
+      const left = Math.max(shiftedLeft, visible.x);
+      const top = Math.max(shiftedTop, visible.y);
+      const right = Math.min(shiftedRight, visible.x + visible.width);
+      const bottom = Math.min(shiftedBottom, visible.y + visible.height);
+
+      if (right - left < 1 || bottom - top < 1) {
+        return {
+          ok: false,
+          error: {
+            code: "EXECUTION_FAILED",
+            message: `Ref "${ref}" is outside the visible area of its enclosing iframe.`,
+          },
+        };
+      }
+
+      current = {
+        clip: { x: left, y: top, width: right - left, height: bottom - top },
+        viewport,
+        truncated:
+          current.truncated ||
+          left > shiftedLeft ||
+          top > shiftedTop ||
+          right < shiftedRight ||
+          bottom < shiftedBottom,
+      };
+    }
+
+    return { ok: true, capture: current };
+  };
+
   const captureElement = (tabId: number, ref: string, encoding: ImageEncoding): Promise<TabActionOutcome> =>
     whileCapturable(tabId, async () => {
+      const resolved = resolveFrameForRef(tabId, ref);
+      if (!resolved.ok) return resolved;
       // The runtime measures once the page has settled (and repainted without the overlay):
       // capture right away, before anything moves.
-      const prepared = await runtime.call(tabId, "prepareElementCapture", [ref]);
+      const prepared = await runtime.callInFrame(tabId, resolved.frameId, "prepareElementCapture", [ref]);
       if (!prepared.ok) return prepared;
-      const { capture } = prepared;
+
+      const translated =
+        resolved.frameId === 0
+          ? { ok: true as const, capture: prepared.capture }
+          : await translateSubframeCapture(tabId, resolved.frameId, ref, prepared.capture);
+      if (!translated.ok) return translated;
+
+      const { capture } = translated;
       // Capture losslessly, so the crop is the only lossy encoding.
       const png = await platform.captureScreenshot(tabId, "png");
       const base64 = await crop(png, capture, encoding);
@@ -192,6 +402,73 @@ export function createTabCommandExecutor(
     return outcome;
   };
 
+  const anyFrameHasText = async (tabId: number, needle: string): Promise<boolean> => {
+    const frameIds = await runtime.ensureAllFrames(tabId);
+    const checks = await Promise.all(
+      frameIds.map(async (frameId) => {
+        try {
+          return (await runtime.callInFrame(tabId, frameId, "hasText", [needle])) === true;
+        } catch {
+          return false;
+        }
+      }),
+    );
+    return checks.some(Boolean);
+  };
+
+  const waitForMultiFrame = async (
+    tabId: number,
+    time: number | null,
+    text: string | null,
+    textGone: string | null,
+  ): Promise<TabActionOutcome | { ok: true }> => {
+    if (time !== null && time > 0) {
+      const waitRes = await runtime.call(tabId, "waitFor", [time, null, null]);
+      if (!waitRes.ok) return waitRes;
+    }
+    if (!text && !textGone) return { ok: true };
+
+    const waitLabel = text
+      ? `Waiting for "${text.slice(0, 18)}${text.length > 18 ? "…" : ""}"`
+      : "Waiting for text to clear";
+    try {
+      await runtime.call(tabId, "indicate", ["query", waitLabel]);
+    } catch {
+      // Best-effort
+    }
+
+    const deadline = Date.now() + 12_000;
+    if (textGone) {
+      while (await anyFrameHasText(tabId, textGone)) {
+        if (Date.now() > deadline) {
+          return {
+            ok: false,
+            error: {
+              code: "COMMAND_TIMEOUT",
+              message: `Timed out waiting for text to disappear: "${textGone}"`,
+            },
+          };
+        }
+        await sleep(150);
+      }
+    }
+    if (text) {
+      while (!(await anyFrameHasText(tabId, text))) {
+        if (Date.now() > deadline) {
+          return {
+            ok: false,
+            error: {
+              code: "COMMAND_TIMEOUT",
+              message: `Timed out waiting for text to appear: "${text}"`,
+            },
+          };
+        }
+        await sleep(150);
+      }
+    }
+    return { ok: true };
+  };
+
   const run = async (tabId: number, command: TabCommand): Promise<TabActionOutcome> => {
     const { kind, label } = classifyCommand(command);
 
@@ -209,36 +486,97 @@ export function createTabCommandExecutor(
         }
 
       case "browser_click":
-        return pageAction(tabId, kind, label, () =>
-          runtime.call(tabId, "click", [command.ref, command.doubleClick ?? false, label]),
-        );
+        return pageAction(tabId, kind, label, async () => {
+          const resolved = resolveFrameForRef(tabId, command.ref);
+          if (!resolved.ok) return resolved;
+          recordActiveFrame(tabId, resolved.frameId);
+          await notifyTopFrameIfSubframe(tabId, resolved.frameId, kind, label);
+          return runtime.callInFrame(tabId, resolved.frameId, "click", [
+            command.ref,
+            command.doubleClick ?? false,
+            label,
+          ]);
+        });
 
       case "browser_hover":
-        return pageAction(tabId, kind, label, () => runtime.call(tabId, "hover", [command.ref, label]));
+        return pageAction(tabId, kind, label, async () => {
+          const resolved = resolveFrameForRef(tabId, command.ref);
+          if (!resolved.ok) return resolved;
+          recordActiveFrame(tabId, resolved.frameId);
+          await notifyTopFrameIfSubframe(tabId, resolved.frameId, kind, label);
+          return runtime.callInFrame(tabId, resolved.frameId, "hover", [command.ref, label]);
+        });
 
       case "browser_drag":
-        return pageAction(tabId, kind, label, () =>
-          runtime.call(tabId, "drag", [command.startRef, command.endRef, label]),
-        );
+        return pageAction(tabId, kind, label, async () => {
+          const start = resolveFrameForRef(tabId, command.startRef);
+          if (!start.ok) return start;
+          const end = resolveFrameForRef(tabId, command.endRef);
+          if (!end.ok) return end;
+          if (start.frameId !== end.frameId) {
+            return {
+              ok: false,
+              error: {
+                code: "EXECUTION_FAILED",
+                message: "Cannot drag between elements in different frames.",
+              },
+            };
+          }
+          recordActiveFrame(tabId, start.frameId);
+          await notifyTopFrameIfSubframe(tabId, start.frameId, kind, label);
+          return runtime.callInFrame(tabId, start.frameId, "drag", [
+            command.startRef,
+            command.endRef,
+            label,
+          ]);
+        });
 
       case "browser_select_option":
-        return pageAction(tabId, kind, label, () =>
-          runtime.call(tabId, "selectOption", [command.ref, command.values, label]),
-        );
+        return pageAction(tabId, kind, label, async () => {
+          const resolved = resolveFrameForRef(tabId, command.ref);
+          if (!resolved.ok) return resolved;
+          recordActiveFrame(tabId, resolved.frameId);
+          await notifyTopFrameIfSubframe(tabId, resolved.frameId, kind, label);
+          return runtime.callInFrame(tabId, resolved.frameId, "selectOption", [
+            command.ref,
+            command.values,
+            label,
+          ]);
+        });
 
       case "browser_type":
-        return pageAction(tabId, kind, label, () =>
-          runtime.call(tabId, "type", [
+        return pageAction(tabId, kind, label, async () => {
+          const resolved = resolveFrameForRef(tabId, command.ref);
+          if (!resolved.ok) return resolved;
+          recordActiveFrame(tabId, resolved.frameId);
+          await notifyTopFrameIfSubframe(tabId, resolved.frameId, kind, label);
+          return runtime.callInFrame(tabId, resolved.frameId, "type", [
             command.ref,
             command.text,
             command.submit ?? false,
             command.slowly ?? false,
             label,
-          ]),
-        );
+          ]);
+        });
 
       case "browser_press_key":
-        return pageAction(tabId, kind, label, () => runtime.call(tabId, "pressKey", [command.key]));
+        return pageAction(tabId, kind, label, async () => {
+          let targetFrameId = 0;
+          if (runtime.supportsMultiFrame) {
+            const focusResults = await runtime.callAllFramesIfPresent(tabId, "hasFocus", []);
+            const focusedSubframe = focusResults.find((r) => r.frameId !== 0 && r.result === true);
+            if (focusedSubframe) {
+              targetFrameId = focusedSubframe.frameId;
+            } else {
+              const last = frameTables.get(tabId)?.lastActiveFrameId ?? 0;
+              if (last !== 0 && frameTables.get(tabId)?.frameIdToSeq.has(last)) {
+                targetFrameId = last;
+              }
+            }
+          }
+          await notifyTopFrameIfSubframe(tabId, targetFrameId, kind, label);
+          return runtime.callInFrame(tabId, targetFrameId, "pressKey", [command.key]);
+        });
 
       case "browser_navigate":
         return navigation(
@@ -264,17 +602,30 @@ export function createTabCommandExecutor(
         return screenshot(tabId, command, label);
 
       case "browser_wait_for": {
-        const res = await runtime.call(tabId, "waitFor", [
-          command.time ?? null,
-          command.text ?? null,
-          command.textGone ?? null,
-        ]);
+        const res = runtime.supportsMultiFrame
+          ? await waitForMultiFrame(tabId, command.time ?? null, command.text ?? null, command.textGone ?? null)
+          : await runtime.call(tabId, "waitFor", [
+              command.time ?? null,
+              command.text ?? null,
+              command.textGone ?? null,
+            ]);
         if (!res.ok) return res;
         return freshSnapshot(tabId);
       }
 
       case "browser_evaluate": {
-        const res = await runtime.call(tabId, "evaluate", [command.function, command.ref ?? null, label]);
+        let targetFrameId = 0;
+        if (command.ref) {
+          const resolved = resolveFrameForRef(tabId, command.ref);
+          if (!resolved.ok) return resolved;
+          targetFrameId = resolved.frameId;
+        }
+        await notifyTopFrameIfSubframe(tabId, targetFrameId, kind, label);
+        const res = await runtime.callInFrame(tabId, targetFrameId, "evaluate", [
+          command.function,
+          command.ref ?? null,
+          label,
+        ]);
         if (!res.ok) return res;
         return { ok: true, result: { type: "evaluate", valueJson: res.valueJson } };
       }
@@ -294,6 +645,9 @@ export function createTabCommandExecutor(
       } catch (err) {
         return failure(err);
       }
+    },
+    forgetTab(tabId) {
+      frameTables.delete(tabId);
     },
   };
 }

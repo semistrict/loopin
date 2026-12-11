@@ -14,12 +14,14 @@ import {
   type CommandError,
   type CommandRecord,
   type ExecuteCommandRequest,
+  type RecentTabDetach,
   type RelayPeerInfo,
   type RelaySendRequest,
   type RelaySendResponse,
   type ServerToExtensionMessage,
   type TabCommand,
   type TabCommandResult,
+  type TabDetachReason,
   type UserStatus,
 } from "@loopin/protocol";
 
@@ -97,6 +99,19 @@ const TAB_COLUMNS =
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 20_000;
 const MAX_COMMAND_HISTORY = 100;
+const MAX_RECENT_DETACHES = 5;
+const RECENT_DETACH_TTL_MS = 30 * 60_000;
+
+interface RecentDetachRow {
+  tab_id: number;
+  share_id: string | null;
+  browser_name: string | null;
+  url: string | null;
+  title: string | null;
+  reason: string;
+  detached_at: number;
+  [key: string]: SqlStorageValue;
+}
 
 function makeTabKey(connectionId: string, tabId: number): string {
   return `${connectionId}:${tabId}`;
@@ -164,6 +179,17 @@ export class UserDO extends DurableObject<Env> {
           active_tab_granted INTEGER NOT NULL DEFAULT 1,
           attached_at INTEGER NOT NULL,
           updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS recent_detaches (
+          id TEXT PRIMARY KEY,
+          tab_id INTEGER NOT NULL,
+          share_id TEXT,
+          browser_name TEXT,
+          url TEXT,
+          title TEXT,
+          reason TEXT NOT NULL,
+          detached_at INTEGER NOT NULL
         );
       `);
 
@@ -267,12 +293,14 @@ export class UserDO extends DurableObject<Env> {
     const extensionConnections = this.ctx.getWebSockets("extension").length;
     const tabs = this.readAttachedTabs();
     const currentTabKey = this.resolveCurrentTabKey(tabs);
+    const recentDetaches = this.readRecentDetaches();
     return {
       userSub,
       extensionConnected: extensionConnections > 0,
       extensionConnections,
       currentTabKey,
       tabs,
+      ...(recentDetaches.length > 0 ? { recentDetaches } : {}),
     };
   }
 
@@ -635,6 +663,9 @@ export class UserDO extends DurableObject<Env> {
           now,
           now,
         );
+        // Clear any prior detach notice for this share ID now that the tab is shared again.
+        const shareId = formatTabShareId(attachment.browserPrefix, msg.tab.tabId);
+        this.ctx.storage.sql.exec(`DELETE FROM recent_detaches WHERE share_id = ?`, shareId);
         // Set as current tab if none is selected yet (or when user newly shares a tab).
         if (!this.getCurrentTabKey()) {
           this.setCurrentTabKey(tabKey);
@@ -656,9 +687,21 @@ export class UserDO extends DurableObject<Env> {
 
       case "tab:detached": {
         const tabKey = makeTabKey(attachment.connectionId, msg.tabId);
+        const existing = this.queryTab(`WHERE tab_key = ?`, tabKey);
         this.ctx.storage.sql.exec(`DELETE FROM attached_tabs WHERE tab_key = ?`, tabKey);
         if (this.getCurrentTabKey() === tabKey) {
           this.clearCurrentTabKey();
+        }
+        if (msg.reason) {
+          this.recordRecentDetach({
+            tabId: msg.tabId,
+            shareId: formatTabShareId(attachment.browserPrefix, msg.tabId),
+            browserName: msg.browserName ?? existing?.browser_name ?? undefined,
+            url: msg.url ?? existing?.url ?? undefined,
+            title: msg.title ?? existing?.title ?? undefined,
+            reason: msg.reason,
+            detachedAt: now,
+          });
         }
         return;
       }
@@ -678,6 +721,7 @@ export class UserDO extends DurableObject<Env> {
           `DELETE FROM attached_tabs WHERE connection_id = ?`,
           attachment.connectionId,
         );
+        this.ctx.storage.sql.exec(`DELETE FROM recent_detaches`);
         const currentKey = this.getCurrentTabKey();
         if (currentKey?.startsWith(`${attachment.connectionId}:`)) {
           this.clearCurrentTabKey();
@@ -1009,6 +1053,53 @@ export class UserDO extends DurableObject<Env> {
         this.ctx.storage.sql.exec(`DELETE FROM attached_tabs WHERE tab_key = ?`, row.tab_key);
       }
     }
+  }
+
+  private recordRecentDetach(detach: RecentTabDetach): void {
+    const id = crypto.randomUUID();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO recent_detaches (id, tab_id, share_id, browser_name, url, title, reason, detached_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      detach.tabId,
+      detach.shareId ?? null,
+      detach.browserName ?? null,
+      detach.url ?? null,
+      detach.title ?? null,
+      detach.reason,
+      detach.detachedAt,
+    );
+    this.ctx.storage.sql.exec(
+      `DELETE FROM recent_detaches
+       WHERE id NOT IN (
+         SELECT id FROM recent_detaches ORDER BY detached_at DESC LIMIT ?
+       )`,
+      MAX_RECENT_DETACHES,
+    );
+  }
+
+  private readRecentDetaches(): RecentTabDetach[] {
+    const cutoff = Date.now() - RECENT_DETACH_TTL_MS;
+    this.ctx.storage.sql.exec(`DELETE FROM recent_detaches WHERE detached_at < ?`, cutoff);
+    const rows = this.ctx.storage.sql
+      .exec<RecentDetachRow>(
+        `SELECT tab_id, share_id, browser_name, url, title, reason, detached_at
+         FROM recent_detaches
+         ORDER BY detached_at DESC
+         LIMIT ?`,
+        MAX_RECENT_DETACHES,
+      )
+      .toArray();
+
+    return rows.map((row) => ({
+      tabId: row.tab_id,
+      ...(row.share_id ? { shareId: row.share_id } : {}),
+      ...(row.browser_name ? { browserName: row.browser_name } : {}),
+      ...(row.url ? { url: row.url } : {}),
+      ...(row.title ? { title: row.title } : {}),
+      reason: row.reason as TabDetachReason,
+      detachedAt: row.detached_at,
+    }));
   }
 
   private readAttachedTabs(): AttachedTab[] {

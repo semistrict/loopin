@@ -54,8 +54,10 @@ public final class BridgeRouter {
         case .tabsActivate(let tabId):
             try tabs.activate(tabId)
             return .null
-        case .tabsEvaluate(let tabId, let body, let args):
-            return try await tabs.evaluate(tabId, body: body, args: args)
+        case .tabsFrames(let tabId):
+            return .array(try tabs.frames(tabId).map { .number(Double($0)) })
+        case .tabsEvaluate(let tabId, let body, let args, let frameId):
+            return try await tabs.evaluate(tabId, body: body, args: args, frameId: frameId)
         case .tabsScreenshot(let tabId, let format, let quality):
             if let quality, !(0...100).contains(quality) {
                 throw BridgeError("tabs.screenshot: quality must be between 0 and 100")

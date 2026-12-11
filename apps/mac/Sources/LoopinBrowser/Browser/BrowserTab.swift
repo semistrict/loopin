@@ -35,6 +35,8 @@ final class BrowserTab: NSObject {
     private var reportedTitle = ""
     private var reportedURL = "about:blank"
     private var pendingCalls: [UUID: @MainActor (Result<JSONValue, BridgeError>) -> Void] = [:]
+    private var subframes: [Int: WKFrameInfo] = [:]
+    private var nextFrameID = 1
 
     init(id: TabID, configuration: WKWebViewConfiguration, faviconLoader: FaviconLoader) {
         self.id = id
@@ -80,15 +82,46 @@ final class BrowserTab: NSObject {
         webView.loadHTMLString("", baseURL: nil)
     }
 
-    /// Runs `body` as an async function in the main frame. Settles with an
+    /// Registers a subframe's `WKFrameInfo` so multi-frame scripting can address it by ID.
+    func registerSubframe(_ frameInfo: WKFrameInfo) {
+        guard !isClosed, !frameInfo.isMainFrame else { return }
+        if subframes.values.contains(where: { $0.isEqual(frameInfo) }) { return }
+        let frameID = nextFrameID
+        nextFrameID += 1
+        subframes[frameID] = frameInfo
+    }
+
+    /// Known frame IDs for this tab: `0` (main frame) followed by registered subframes.
+    var frameIDs: [Int] {
+        [0] + subframes.keys.sorted()
+    }
+
+    /// Runs `body` as an async function in `frameId` (`nil` or `0` = main frame). Settles with an
     /// error if the tab closes before the page answers.
-    func evaluate(body: String, arguments: [String: JSONValue], world: WKContentWorld) async throws -> JSONValue {
+    func evaluate(body: String, arguments: [String: JSONValue], world: WKContentWorld,
+                  frameId: Int? = nil) async throws -> JSONValue
+    {
         guard !isClosed else { throw BridgeError.noTab(id) }
+        let targetFrame: WKFrameInfo?
+        if let frameId, frameId != 0 {
+            guard let found = subframes[frameId] else {
+                throw BridgeError("The frame targeted in tab \(id) no longer exists")
+            }
+            targetFrame = found
+        } else {
+            targetFrame = nil
+        }
+
         let callID = UUID()
         return try await withCheckedThrowingContinuation { continuation in
             pendingCalls[callID] = { result in continuation.resume(with: result) }
             JavaScriptEvaluation.start(in: webView, body: body, arguments: arguments, world: world,
-                                       context: "tab \(id)") { [weak self] result in
+                                       frame: targetFrame, context: "tab \(id)") { [weak self] result in
+                if case .failure(let err) = result, let frameId, frameId != 0,
+                   err.message.contains("no longer exists")
+                {
+                    self?.subframes.removeValue(forKey: frameId)
+                }
                 self?.pendingCalls.removeValue(forKey: callID)?(result)
             }
         }
@@ -111,6 +144,7 @@ final class BrowserTab: NSObject {
         guard !isClosed else { return }
         isClosed = true
         observations.removeAll()
+        subframes.removeAll()
         let calls = pendingCalls
         pendingCalls.removeAll()
         for settle in calls.values {
@@ -232,6 +266,7 @@ extension BrowserTab: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        subframes.removeAll()
         setStatus(.loading)
     }
 

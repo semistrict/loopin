@@ -63,8 +63,10 @@ export class FakeBrowser {
 
   private readonly updatedListeners = new Set<UpdatedListener>();
   private readonly removedListeners = new Set<(tabId: number) => void>();
+  private readonly replacedListeners = new Set<(addedTabId: number, removedTabId: number) => void>();
   private requestHandler: ((request: AgentRequest) => Promise<AgentResponse>) | null = null;
   private readonly stopListeners = new Set<(tabId: number) => void>();
+  private readonly hostPermissionsAddedListeners = new Set<(origins: string[]) => void>();
 
   readonly tabAccess: TabAccessModel;
   readonly runtimeVersion: number;
@@ -131,6 +133,24 @@ export class FakeBrowser {
   closeTab(tabId: number): void {
     this.tabsById.delete(tabId);
     for (const listener of this.removedListeners) listener(tabId);
+  }
+
+  replaceTab(removedTabId: number, addedTabId: number, options: { granted?: boolean } = {}): void {
+    const old = this.tabsById.get(removedTabId);
+    this.tabsById.delete(removedTabId);
+    if (old) {
+      this.tabsById.set(addedTabId, {
+        ...old,
+        tabId: addedTabId,
+        granted: options.granted ?? (this.tabAccess === "permanent"),
+        runtimeVersion: null,
+      });
+    }
+    for (const listener of this.replacedListeners) listener(addedTabId, removedTabId);
+  }
+
+  emitHostPermissionsAdded(origins: string[]): void {
+    for (const listener of this.hostPermissionsAddedListeners) listener(origins);
   }
 
   pressStop(tabId: number): void {
@@ -220,6 +240,10 @@ export class FakeBrowser {
           this.removedListeners.add(listener);
           return () => this.removedListeners.delete(listener);
         },
+        onReplaced: (listener) => {
+          this.replacedListeners.add(listener);
+          return () => this.replacedListeners.delete(listener);
+        },
       },
       scripting: {
         ensureRuntime: async (tabId, version) => {
@@ -259,6 +283,10 @@ export class FakeBrowser {
             return () => this.stopListeners.delete(listener);
           },
         }),
+        onHostPermissionsAdded: (listener: (origins: string[]) => void) => {
+          this.hostPermissionsAddedListeners.add(listener);
+          return () => this.hostPermissionsAddedListeners.delete(listener);
+        },
       },
       showForCapture: async (tabId) => {
         this.requireTab(tabId);

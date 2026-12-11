@@ -308,4 +308,52 @@ describe("extension popup on Chrome APIs", () => {
     await expect.poll(() => calls(page)).toContainEqual(["window.close"]);
     await page.close();
   });
+
+  it("never prompts Chrome for embedded-frame permission until the user confirms inside loopin's own panel", async () => {
+    const sharedWithBlockedIframe = [
+      {
+        tabId: 11,
+        windowId: 1,
+        url: "https://app.acme.dev/",
+        title: "Acme",
+        activeTabGranted: true,
+        blockedIframeOrigins: ["https://support.cloud.google.com"],
+      },
+      ...STATE.attachedTabs,
+    ];
+
+    const page = await openPopup(
+      { ...STATE, attachedTabs: sharedWithBlockedIframe },
+      { permissionGranted: false },
+    );
+
+    // 1. Opening popup checks permission silently, renders row, and NEVER calls chrome.permissions.request.
+    await page.locator("#iframe-row:not(.hidden)").waitFor();
+    expect(await page.locator("#iframe-sub").textContent()).toContain("support.cloud.google.com");
+    expect((await calls(page)).some((c) => (c as unknown[])[0] === "permissions.request")).toBe(false);
+
+    // 2. Clicking "Allow…" opens loopin's own inline confirmation panel — STILL never calls chrome.permissions.request.
+    await page.locator("#iframe-allow-btn").click();
+    await page.locator("#iframe-confirm-panel:not(.hidden)").waitFor();
+    expect(await page.locator("#iframe-confirm-text").textContent()).toContain("support.cloud.google.com");
+    expect((await calls(page)).some((c) => (c as unknown[])[0] === "permissions.request")).toBe(false);
+
+    // 3. Clicking Cancel closes the panel and STILL never triggers Chrome's permission prompt.
+    await page.locator("#iframe-confirm-cancel").click();
+    expect(await page.locator("#iframe-confirm-panel").isVisible()).toBe(false);
+    expect((await calls(page)).some((c) => (c as unknown[])[0] === "permissions.request")).toBe(false);
+
+    // 4. Only after clicking Allow… AND explicitly clicking Continue does chrome.permissions.request run.
+    await page.locator("#iframe-allow-btn").click();
+    await page.locator("#iframe-confirm-continue").click();
+    await expect.poll(() => calls(page)).toContainEqual([
+      "permissions.request",
+      { origins: ["https://support.cloud.google.com/*"] },
+    ]);
+    await expect.poll(() => calls(page)).toContainEqual([
+      "sendMessage",
+      { type: "iframe_origin_granted", pattern: "https://support.cloud.google.com/*" },
+    ]);
+    await page.close();
+  });
 });

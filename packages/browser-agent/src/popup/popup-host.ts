@@ -27,6 +27,25 @@ export interface BrowsishPopupBridge {
   requestPermission(pattern: string): Promise<boolean>;
 }
 
+export interface IframeOriginPermission {
+  origin: string;
+  pattern: string;
+  host: string;
+  granted: boolean;
+}
+
+/**
+ * Chrome-specific popup bridge for opting into cross-origin embedded frame access on a shared tab.
+ * Never opens Chrome's permission prompt automatically — the popup always renders its own inline
+ * confirmation first, and only calls `requestOrigin` when the user clicks Continue.
+ */
+export interface IframePermissionsPopupBridge {
+  /** Checks whether optional host permission is already granted for each origin. Never prompts. */
+  checkOrigins(origins: readonly string[]): Promise<IframeOriginPermission[]>;
+  /** Must be invoked synchronously inside the user's Continue click gesture (no preceding await). */
+  requestOrigin(pattern: string): Promise<boolean>;
+}
+
 /** What the page showing the popup provides (Chrome: the action popup; Mac: a popover web view). */
 export interface PopupHost {
   /** URL of the 48px loopin icon shown in the header, resolvable from the popup page. */
@@ -45,4 +64,6 @@ export interface PopupHost {
   onStateChanged(listener: () => void): void;
   /** Optional (Chrome extension): enables the "Open in Browsish" handoff row for shared tabs. */
   browsishHandoff?: BrowsishPopupBridge;
+  /** Optional (Chrome extension): enables opt-in host permission grants for blocked cross-origin iframes. */
+  iframePermissions?: IframePermissionsPopupBridge;
 }

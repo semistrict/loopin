@@ -37,7 +37,8 @@ public enum BridgeRequest: Sendable, Equatable {
     case tabsCreate(url: String, active: Bool)
     case tabsNavigate(tabId: TabID, url: String)
     case tabsActivate(tabId: TabID)
-    case tabsEvaluate(tabId: TabID, body: String, args: [String: JSONValue])
+    case tabsFrames(tabId: TabID)
+    case tabsEvaluate(tabId: TabID, body: String, args: [String: JSONValue], frameId: Int? = nil)
     case tabsScreenshot(tabId: TabID, format: ScreenshotFormat, quality: Double?)
     case indicatorSet(tabId: TabID?, state: IndicatorState?)
     case coreRequest(request: JSONValue)
@@ -56,6 +57,7 @@ public enum BridgeRequest: Sendable, Equatable {
         case .tabsCreate: "tabs.create"
         case .tabsNavigate: "tabs.navigate"
         case .tabsActivate: "tabs.activate"
+        case .tabsFrames: "tabs.frames"
         case .tabsEvaluate: "tabs.evaluate"
         case .tabsScreenshot: "tabs.screenshot"
         case .indicatorSet: "indicator.set"
@@ -96,9 +98,12 @@ public enum BridgeRequest: Sendable, Equatable {
             self = .tabsNavigate(tabId: try params.tabId("tabId"), url: try params.string("url"))
         case "tabs.activate":
             self = .tabsActivate(tabId: try params.tabId("tabId"))
+        case "tabs.frames":
+            self = .tabsFrames(tabId: try params.tabId("tabId"))
         case "tabs.evaluate":
             self = .tabsEvaluate(tabId: try params.tabId("tabId"), body: try params.string("body"),
-                                 args: try params.optionalObject("args") ?? [:])
+                                 args: try params.optionalObject("args") ?? [:],
+                                 frameId: try params.optionalInt("frameId"))
         case "tabs.screenshot":
             let formatName = try params.string("format")
             guard let format = ScreenshotFormat(rawValue: formatName) else {
@@ -155,6 +160,14 @@ private struct Params {
         guard let field = field(name) else { return nil }
         guard let number = field.numberValue else { throw invalid(name, expected: "a number") }
         return number
+    }
+
+    func optionalInt(_ name: String) throws -> Int? {
+        guard let field = field(name) else { return nil }
+        guard let number = field.numberValue, number.rounded() == number, let id = Int(exactly: number) else {
+            throw invalid(name, expected: "an integer")
+        }
+        return id
     }
 
     func tabId(_ name: String) throws -> TabID {

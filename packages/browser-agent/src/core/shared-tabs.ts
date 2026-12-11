@@ -1,4 +1,4 @@
-import type { ExtensionToServerMessage } from "@loopin/protocol";
+import type { ExtensionToServerMessage, TabDetachReason } from "@loopin/protocol";
 import type { TabChangeInfo, TabInfo } from "../platform";
 import { getRecentActivityKind } from "../state/activity";
 import type { LocalAttachedTab, TabDescriptor } from "../state/store";
@@ -19,8 +19,8 @@ export interface SharedTabs {
   /** Shares (or re-shares, restoring access to) a tab. */
   attach(tab: TabDescriptor): Promise<void>;
   /** Stops sharing a tab, optionally removing its page overlay too. */
-  detach(tabId: number, options: { clearOverlay: boolean }): Promise<void>;
-  detachAll(): Promise<void>;
+  detach(tabId: number, options: { clearOverlay: boolean; reason?: TabDetachReason }): Promise<void>;
+  detachAll(reason?: TabDetachReason): Promise<void>;
   /**
    * On `"everyTab"` hosts, records every open tab that is not shared yet (at startup, and when
    * the connection opens, e.g. after sign-in) without telling the server: `announceAll` does, once
@@ -33,6 +33,12 @@ export interface SharedTabs {
   clear(): Promise<void>;
   handleTabUpdated(tabId: number, change: TabChangeInfo, tab: TabInfo): Promise<void>;
   handleTabRemoved(tabId: number): Promise<void>;
+  /** Migrates or detaches a shared tab whose ID was replaced by the browser (e.g. discard/prerender). */
+  handleTabReplaced(addedTabId: number, removedTabId: number): Promise<void>;
+  /** Updates the tab's local list of inaccessible cross-origin iframe origins from the latest snapshot. */
+  setBlockedIframeOrigins(tabId: number, origins: readonly string[]): Promise<void>;
+  /** Removes origins that are now covered by newly granted Chrome optional host permissions. */
+  clearGrantedIframeOrigins(patterns: readonly string[]): Promise<void>;
   /** Forgets shared tabs that closed while the agent was not running to hear about it. */
   forgetClosed(): Promise<void>;
 }
@@ -45,12 +51,48 @@ const describeTab = (tab: TabInfo): TabDescriptor => ({
   favIconUrl: tab.favIconUrl,
 });
 
+function sameStringList(a: readonly string[] | undefined, b: readonly string[]): boolean {
+  const left = a ?? [];
+  if (left.length !== b.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+// Whether a Chrome host-permission pattern (e.g. `https://support.cloud.google.com/*` or `*://*/*`) covers `origin`.
+function originMatchesPattern(origin: string, pattern: string): boolean {
+  if (pattern === "<all_urls>" || pattern === "*://*/*") return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  const match = /^(\*|https?):\/\/(\*|\*\.[^/]+|[^/]+)\//.exec(pattern);
+  if (!match) return false;
+  const [, scheme, hostPattern] = match;
+  if (scheme !== "*" && `${scheme}:` !== parsed.protocol) return false;
+  if (hostPattern === "*") return true;
+  if (hostPattern?.startsWith("*.")) {
+    const suffix = hostPattern.slice(2).toLowerCase();
+    const host = parsed.hostname.toLowerCase();
+    return host === suffix || host.endsWith(`.${suffix}`);
+  }
+  return hostPattern?.toLowerCase() === parsed.host.toLowerCase() || hostPattern?.toLowerCase() === parsed.hostname.toLowerCase();
+}
+
 export function createSharedTabs(
   ctx: AgentContext,
-  deps: { connection: Connection; indicators: ActivityIndicators; runtime: PageRuntimeClient },
+  deps: {
+    connection: Connection;
+    indicators: ActivityIndicators;
+    runtime: PageRuntimeClient;
+    onTabForgotten?: (tabId: number) => void;
+  },
 ): SharedTabs {
   const { store, platform } = ctx;
-  const { connection, indicators, runtime } = deps;
+  const { connection, indicators, runtime, onTabForgotten } = deps;
   const sharesEveryTab = platform.tabSharing === "everyTab";
 
   /**
@@ -77,6 +119,18 @@ export function createSharedTabs(
     },
   });
 
+  const detachedMessage = (
+    tab: Pick<LocalAttachedTab, "tabId" | "url" | "title">,
+    reason: TabDetachReason,
+  ): ExtensionToServerMessage => ({
+    type: "tab:detached",
+    tabId: tab.tabId,
+    reason,
+    browserName: platform.browserName,
+    ...(tab.url ? { url: tab.url } : {}),
+    ...(tab.title ? { title: tab.title } : {}),
+  });
+
   // The helpers below assume they run inside `exclusive`; the returned methods take it.
 
   const update: SharedTabs["update"] = async (tabId, updater) => {
@@ -94,10 +148,15 @@ export function createSharedTabs(
   const attach = async (tab: TabDescriptor): Promise<void> => {
     const { attachedTabs, e2eeOnly } = await store.read();
     const existingIdx = attachedTabs.findIndex((t) => t.tabId === tab.tabId);
+    const existing = existingIdx >= 0 ? attachedTabs[existingIdx] : undefined;
+    const sameUrl = existing?.url && tab.url && existing.url === tab.url;
     const attached: LocalAttachedTab = {
       ...tab,
       activeTabGranted: true,
-      activity: attachedTabs[existingIdx]?.activity,
+      activity: existing?.activity,
+      ...(sameUrl && existing?.blockedIframeOrigins?.length
+        ? { blockedIframeOrigins: existing.blockedIframeOrigins }
+        : {}),
     };
     await store.saveAttachedTabs(
       existingIdx >= 0
@@ -110,18 +169,20 @@ export function createSharedTabs(
   };
 
   /** Forgets a tab that closed or that the user stopped sharing; returns whether it was shared. */
-  const forget = async (tabId: number): Promise<boolean> => {
+  const forget = async (tabId: number, reason: TabDetachReason): Promise<boolean> => {
     indicators.forget(tabId);
+    onTabForgotten?.(tabId);
     const { attachedTabs, e2eeOnly } = await store.read();
-    if (!attachedTabs.some((t) => t.tabId === tabId)) return false;
+    const existing = attachedTabs.find((t) => t.tabId === tabId);
+    if (!existing) return false;
     await store.saveAttachedTabs(attachedTabs.filter((t) => t.tabId !== tabId));
-    if (!e2eeOnly) connection.send({ type: "tab:detached", tabId });
+    if (!e2eeOnly) connection.send(detachedMessage(existing, reason));
     return true;
   };
 
   /** On `activeTab` hosts, a completed load that withholds the URL means access was revoked. */
   const revokeAccess = async (tabId: number, e2eeOnly: boolean): Promise<void> => {
-    await update(tabId, (t) => ({ ...t, activeTabGranted: false }));
+    await update(tabId, (t) => ({ ...t, activeTabGranted: false, blockedIframeOrigins: undefined }));
     if (!e2eeOnly) {
       connection.send({ type: "tab:grant_revoked", tabId, reason: "cross_origin_navigation" });
     }
@@ -163,15 +224,57 @@ export function createSharedTabs(
       const nextTitle = tab.title ?? target.title;
       const nextFavIcon = tab.favIconUrl ?? target.favIconUrl;
       if (nextUrl !== target.url || nextTitle !== target.title || nextFavIcon !== target.favIconUrl) {
+        const urlChanged = nextUrl !== target.url;
         const updated = await update(tabId, (t) => ({
           ...t,
           url: nextUrl,
           title: nextTitle,
           favIconUrl: nextFavIcon,
+          ...(urlChanged ? { blockedIframeOrigins: undefined } : {}),
         }));
         if (updated && !e2eeOnly) connection.send(attachedMessage(updated));
       }
     }
+  };
+
+  const handleTabReplaced: SharedTabs["handleTabReplaced"] = async (addedTabId, removedTabId) => {
+    const { attachedTabs, e2eeOnly } = await store.read();
+    const existing = attachedTabs.find((t) => t.tabId === removedTabId);
+    if (!existing) return;
+
+    indicators.forget(removedTabId);
+    onTabForgotten?.(removedTabId);
+
+    const replacement = await platform.tabs.get(addedTabId).catch(() => null);
+    if (!replacement) {
+      await store.saveAttachedTabs(attachedTabs.filter((t) => t.tabId !== removedTabId));
+      if (!e2eeOnly) connection.send(detachedMessage(existing, "tab_replaced"));
+      await indicators.refresh();
+      return;
+    }
+
+    // Migrate the shared tab to its new ID. On activeTab hosts, if Chrome withheld the URL
+    // (e.g. after Memory Saver discarded the tab), keep it listed as paused so the user can resume.
+    const activeTabGranted = platform.tabAccess === "permanent" || Boolean(replacement.url);
+    const migrated: LocalAttachedTab = {
+      ...existing,
+      tabId: addedTabId,
+      windowId: replacement.windowId,
+      url: replacement.url ?? existing.url,
+      title: replacement.title ?? existing.title,
+      favIconUrl: replacement.favIconUrl ?? existing.favIconUrl,
+      activeTabGranted,
+      blockedIframeOrigins: undefined,
+    };
+    const next = attachedTabs
+      .filter((t) => t.tabId !== removedTabId && t.tabId !== addedTabId)
+      .concat(migrated);
+    await store.saveAttachedTabs(next);
+    if (!e2eeOnly) {
+      connection.send(detachedMessage(existing, "tab_replaced"));
+      connection.send(attachedMessage(migrated));
+    }
+    await indicators.refresh();
   };
 
   return {
@@ -179,20 +282,21 @@ export function createSharedTabs(
 
     attach: (tab) => exclusive(() => attach(tab)),
 
-    detach: (tabId, { clearOverlay }) =>
+    detach: (tabId, { clearOverlay, reason = "user_stopped" }) =>
       exclusive(async () => {
-        await forget(tabId);
+        await forget(tabId, reason);
         if (clearOverlay) void runtime.destroyOverlay(tabId);
         await indicators.resetTab(tabId);
         await indicators.refresh();
       }),
 
-    detachAll: () =>
+    detachAll: (reason = "user_stopped") =>
       exclusive(async () => {
         indicators.forgetAll();
         const { attachedTabs, e2eeOnly } = await store.read();
         for (const tab of attachedTabs) {
-          if (!e2eeOnly) connection.send({ type: "tab:detached", tabId: tab.tabId });
+          onTabForgotten?.(tab.tabId);
+          if (!e2eeOnly) connection.send(detachedMessage(tab, reason));
           void runtime.destroyOverlay(tab.tabId);
           await indicators.resetTab(tab.tabId);
         }
@@ -216,10 +320,14 @@ export function createSharedTabs(
 
     announceAll: async () => {
       const { attachedTabs, e2eeOnly } = await store.read();
+      const resetTabs = store.consumeSessionResetTabs();
       if (e2eeOnly) {
         // Strict E2EE-only mode: never send plaintext tab metadata to Cloudflare.
         connection.send({ type: "tabs:clear_plaintext" });
         return;
+      }
+      for (const tab of resetTabs) {
+        connection.send(detachedMessage(tab, "extension_reloaded"));
       }
       for (const tab of attachedTabs) connection.send(attachedMessage(tab));
     },
@@ -229,6 +337,7 @@ export function createSharedTabs(
         indicators.forgetAll();
         const { attachedTabs } = await store.read();
         for (const tab of attachedTabs) {
+          onTabForgotten?.(tab.tabId);
           void runtime.destroyOverlay(tab.tabId);
           await indicators.resetTab(tab.tabId);
         }
@@ -239,7 +348,42 @@ export function createSharedTabs(
 
     handleTabRemoved: (tabId) =>
       exclusive(async () => {
-        if (await forget(tabId)) await indicators.refresh();
+        if (await forget(tabId, "tab_closed")) await indicators.refresh();
+      }),
+
+    handleTabReplaced: (addedTabId, removedTabId) =>
+      exclusive(() => handleTabReplaced(addedTabId, removedTabId)),
+
+    setBlockedIframeOrigins: (tabId, origins) =>
+      exclusive(async () => {
+        const { attachedTabs } = await store.read();
+        const target = attachedTabs.find((t) => t.tabId === tabId);
+        if (!target) return;
+        if (sameStringList(target.blockedIframeOrigins, origins)) return;
+        await update(tabId, (t) => ({
+          ...t,
+          blockedIframeOrigins: origins.length > 0 ? [...origins] : undefined,
+        }));
+      }),
+
+    clearGrantedIframeOrigins: (patterns) =>
+      exclusive(async () => {
+        if (patterns.length === 0) return;
+        const { attachedTabs } = await store.read();
+        let changed = false;
+        const next = attachedTabs.map((tab) => {
+          if (!tab.blockedIframeOrigins?.length) return tab;
+          const remaining = tab.blockedIframeOrigins.filter(
+            (origin) => !patterns.some((pattern) => originMatchesPattern(origin, pattern)),
+          );
+          if (remaining.length === tab.blockedIframeOrigins.length) return tab;
+          changed = true;
+          return {
+            ...tab,
+            blockedIframeOrigins: remaining.length > 0 ? remaining : undefined,
+          };
+        });
+        if (changed) await store.saveAttachedTabs(next);
       }),
 
     forgetClosed: () =>
@@ -250,7 +394,7 @@ export function createSharedTabs(
             () => true,
             () => false,
           );
-          if (!open) await forget(tabId);
+          if (!open) await forget(tabId, "tab_closed");
         }
       }),
   };

@@ -40,4 +40,22 @@ mountPopup({
     clearPendingHandoff: clearPendingBrowsishHandoff,
     requestPermission: (pattern) => chrome.permissions.request({ origins: [pattern] }),
   },
+  iframePermissions: {
+    async checkOrigins(origins) {
+      return Promise.all(
+        origins.map(async (origin) => {
+          const pattern = `${origin}/*`;
+          let host = origin;
+          try {
+            host = new URL(origin).host;
+          } catch {
+            // keep origin string
+          }
+          const granted = await chrome.permissions.contains({ origins: [pattern] });
+          return { origin, pattern, host, granted };
+        }),
+      );
+    },
+    requestOrigin: (pattern) => chrome.permissions.request({ origins: [pattern] }),
+  },
 });

@@ -11,6 +11,7 @@ export type {
   AgentChannel,
   BrowserPlatform,
   BrowserTabs,
+  FrameCallResult,
   HostDistribution,
   KeyValueStorage,
   PageScripting,

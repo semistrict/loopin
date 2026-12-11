@@ -1,7 +1,10 @@
-import { chromium, type Browser } from "playwright-core";
+import { createServer, type Server } from "node:http";
+import { chromium, type Browser, type Frame } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PAGE_RUNTIME_VERSION, STOP_EVENT_NAME } from "../src/page/runtime-api";
 import { createEvaluatePageScripting, type EvaluateInPage } from "../src/tabs/evaluate-page-scripting";
+import { createPageRuntimeClient } from "../src/tabs/page-runtime-client";
+import { createTabCommandExecutor, type TabActionPlatform } from "../src/tabs/tab-actions";
 import { buildPageRuntime } from "./page-bundles";
 
 /** The runtime as a `"chosen"` host (the Chrome extension) builds it; most tests use this one. */
@@ -307,5 +310,249 @@ describe("page runtime & on-page visual indicator", () => {
     expect(snap).toMatchObject({ ok: true, result: { type: "snapshot", title: "Plain" } });
     expect(JSON.stringify(snap)).toContain('button \\"Go\\"');
     await page.close();
+  });
+
+  it("snapshots, drives, evaluates, waits for, and screenshots elements inside nested cross-origin iframes", async () => {
+    const servers: Server[] = [];
+    const serveHtml = async (html: string): Promise<string> => {
+      const server = createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(html);
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      servers.push(server);
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
+      return `http://127.0.0.1:${addr.port}`;
+    };
+
+    try {
+      const innerOrigin = await serveHtml(`<!doctype html>
+        <html><body style="margin:0;padding:12px">
+          <form id="case-form">
+            <label>GKE Cluster Name <input id="cluster" type="text" /></label>
+            <label>Mode
+              <select id="mode">
+                <option value="standard">Standard</option>
+                <option value="autopilot">Autopilot</option>
+              </select>
+            </label>
+            <button id="submit-btn" type="button">Create Case</button>
+            <p id="status"></p>
+          </form>
+          <script>
+            document.getElementById("submit-btn").addEventListener("click", () => {
+              const name = document.getElementById("cluster").value;
+              const mode = document.getElementById("mode").value;
+              setTimeout(() => {
+                document.getElementById("status").textContent = "Case ready: " + name + " (" + mode + ")";
+              }, 120);
+            });
+          </script>
+        </body></html>`);
+
+      const midOrigin = await serveHtml(`<!doctype html>
+        <html><body style="margin:0;padding:16px">
+          <h2>Embedded Portal</h2>
+          <iframe id="inner-frame" src="${innerOrigin}/form" width="500" height="240" style="border:2px solid #ccc;padding:4px"></iframe>
+        </body></html>`);
+
+      const topOrigin = await serveHtml(`<!doctype html>
+        <html><head><title>Cloud Console</title></head><body style="margin:0;padding:24px">
+          <h1>Support</h1>
+          <iframe id="portal-frame" src="${midOrigin}/embed" width="600" height="340" style="border:1px solid #999"></iframe>
+        </body></html>`);
+
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      await page.goto(`${topOrigin}/support`, { waitUntil: "networkidle" });
+
+      // Map Playwright frames to numeric frame IDs (0 = main frame, 1..N = subframes).
+      const frameMap = new Map<number, Frame>();
+      const assignFrames = (allowCrossOrigin: boolean): number[] => {
+        frameMap.clear();
+        const frames = page.frames();
+        const ids: number[] = [];
+        let nextId = 1;
+        for (const frame of frames) {
+          if (frame === page.mainFrame()) {
+            frameMap.set(0, frame);
+            ids.unshift(0);
+          } else if (allowCrossOrigin) {
+            const id = nextId++;
+            frameMap.set(id, frame);
+            ids.push(id);
+          }
+        }
+        return ids;
+      };
+
+      let allowCrossOrigin = false;
+      const blockedReports: string[][] = [];
+
+      const evaluate: EvaluateInPage = async (_tabId, functionBody, args, frameId = 0) => {
+        const frame = frameMap.get(frameId) ?? (frameId === 0 ? page.mainFrame() : undefined);
+        if (!frame) throw new Error(`No frame with id ${frameId}`);
+        return frame.evaluate(
+          ({ body, namedArgs }) =>
+            new Function(...Object.keys(namedArgs), `return (async () => {\n${body}\n})();`)(
+              ...Object.values(namedArgs),
+            ),
+          { body: functionBody, namedArgs: args },
+        );
+      };
+
+      const scripting = createEvaluatePageScripting({
+        evaluate,
+        listFrames: async () => assignFrames(allowCrossOrigin),
+        runtimeSource: async () => runtimeJs,
+      });
+
+      const tabPlatform: TabActionPlatform = {
+        tabAccess: "activeTab",
+        tabs: {
+          sessionId: async () => "s1",
+          list: async () => [],
+          get: async (tabId) => ({
+            tabId,
+            windowId: 1,
+            url: page.url(),
+            title: await page.title(),
+            status: "complete",
+            active: true,
+          }),
+          create: async () => undefined,
+          navigate: async () => undefined,
+          onUpdated: () => () => undefined,
+          onRemoved: () => () => undefined,
+        },
+        captureScreenshot: async () => (await page.screenshot({ type: "png" })).toString("base64"),
+        classifyError: (err) => ({ code: "EXECUTION_FAILED", message: err instanceof Error ? err.message : String(err) }),
+        isTransientNavigationError: () => false,
+      };
+
+      const capturedCrops: Array<{ x: number; y: number; width: number; height: number; viewportW: number; viewportH: number }> = [];
+      const executor = createTabCommandExecutor(
+        tabPlatform,
+        createPageRuntimeClient({ tabs: tabPlatform.tabs, scripting }),
+        {
+          onBlockedIframes: (_tabId, origins) => blockedReports.push(origins),
+          crop: async (_png, capture) => {
+            capturedCrops.push({
+              x: capture.clip.x,
+              y: capture.clip.y,
+              width: capture.clip.width,
+              height: capture.clip.height,
+              viewportW: capture.viewport.width,
+              viewportH: capture.viewport.height,
+            });
+            return "Q1JPUA==";
+          },
+        },
+      );
+
+      // 1. Without cross-origin host permission: iframe is clearly annotated as inaccessible.
+      const blockedSnap = await executor.execute(1, { type: "browser_snapshot" });
+      expect(blockedSnap.ok).toBe(true);
+      if (blockedSnap.ok && blockedSnap.result.type === "snapshot") {
+        expect(blockedSnap.result.yaml).toContain(`[cross-origin=${midOrigin}, inaccessible]`);
+        expect(blockedSnap.result.note).toContain(midOrigin);
+        expect(blockedSnap.result.note).toContain("activeTab");
+      }
+      expect(blockedReports.at(-1)).toEqual([midOrigin]);
+
+      // 2. Once cross-origin frames are accessible: full nested 2-level iframe tree is stitched with f1/f2 refs.
+      allowCrossOrigin = true;
+      const fullSnap = await executor.execute(1, { type: "browser_snapshot" });
+      expect(fullSnap.ok).toBe(true);
+      if (!fullSnap.ok || fullSnap.result.type !== "snapshot") throw new Error("Expected snapshot");
+      expect(fullSnap.result.note).toBeUndefined();
+      expect(blockedReports.at(-1)).toEqual([]);
+
+      const yaml = fullSnap.result.yaml;
+      expect(yaml).toContain('heading "Embedded Portal"');
+      const clusterRef = /textbox "GKE Cluster Name" \[ref=(f\d+e\d+)\]/.exec(yaml)?.[1];
+      const modeRef = /combobox "Mode" \[ref=(f\d+e\d+)\]/.exec(yaml)?.[1];
+      const submitRef = /button "Create Case" \[ref=(f\d+e\d+)\]/.exec(yaml)?.[1];
+      expect(clusterRef).toBeTruthy();
+      expect(modeRef).toBeTruthy();
+      expect(submitRef).toBeTruthy();
+
+      // 3. Drive form controls inside the 2-level nested cross-origin iframe.
+      const typed = await executor.execute(1, {
+        type: "browser_type",
+        element: "GKE Cluster Name",
+        ref: clusterRef!,
+        text: "prod-us-central",
+      });
+      expect(typed.ok).toBe(true);
+
+      const selected = await executor.execute(1, {
+        type: "browser_select_option",
+        element: "Mode",
+        ref: modeRef!,
+        values: ["autopilot"],
+      });
+      expect(selected.ok).toBe(true);
+
+      // Evaluate inside the nested iframe by passing its element ref.
+      const evaluated = await executor.execute(1, {
+        type: "browser_evaluate",
+        element: "Cluster input",
+        ref: clusterRef!,
+        function: "(el) => ({ value: el.value, origin: location.origin })",
+      });
+      expect(evaluated).toEqual({
+        ok: true,
+        result: {
+          type: "evaluate",
+          valueJson: JSON.stringify({ value: "prod-us-central", origin: innerOrigin }, null, 2),
+        },
+      });
+
+      // Click Submit and wait for async status text inside the nested iframe.
+      const clicked = await executor.execute(1, {
+        type: "browser_click",
+        element: "Create Case",
+        ref: submitRef!,
+      });
+      expect(clicked.ok).toBe(true);
+
+      const waited = await executor.execute(1, {
+        type: "browser_wait_for",
+        text: "Case ready: prod-us-central (autopilot)",
+      });
+      expect(waited.ok).toBe(true);
+      if (waited.ok && waited.result.type === "snapshot") {
+        expect(waited.result.yaml).toContain("Case ready: prod-us-central (autopilot)");
+      }
+
+      // 4. Screenshot an element inside the nested iframe: coordinates are translated into top-frame viewport.
+      const shot = await executor.execute(1, {
+        type: "browser_take_screenshot",
+        element: "Create Case",
+        ref: submitRef!,
+      });
+      expect(shot.ok).toBe(true);
+      expect(capturedCrops).toHaveLength(1);
+      // Nested inside top(padding 24) -> mid(padding 16 + border 1) -> inner(padding 12 + border 2 + pad 4)
+      expect(capturedCrops[0]!.x).toBeGreaterThan(40);
+      expect(capturedCrops[0]!.y).toBeGreaterThan(40);
+      expect(capturedCrops[0]!.viewportW).toBe(800);
+      expect(capturedCrops[0]!.viewportH).toBe(600);
+
+      // 5. Subframes must NOT mount a duplicate top status bar / Stop button.
+      for (const frame of page.frames()) {
+        if (frame === page.mainFrame()) continue;
+        const hasOverlayTopBar = await frame.evaluate(() => {
+          const host = document.documentElement.querySelector(":scope > [data-loopin-overlay]");
+          return host?.textContent?.includes("Stop") ?? false;
+        });
+        expect(hasOverlayTopBar).toBe(false);
+      }
+
+      await page.close();
+    } finally {
+      for (const server of servers) server.close();
+    }
   });
 });

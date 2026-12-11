@@ -5,7 +5,7 @@ import { describeRecentActivity, getRecentActivityKind } from "../state/activity
 import type { LocalAttachedTab, PairedCliClient, TabDescriptor } from "../state/store";
 import { buildTabShareMessage, buildTabShareUrl } from "./agent-instructions";
 import markup from "./popup-markup.html?raw";
-import type { PopupHost } from "./popup-host";
+import type { IframeOriginPermission, PopupHost } from "./popup-host";
 import { formatHost, isScriptableUrl, monogramFor } from "./tab-display";
 import "./popup.css";
 
@@ -117,6 +117,14 @@ export function mountPopup(host: PopupHost): void {
   const shareRow = el<HTMLDivElement>("share-row");
   const shareUrl = el<HTMLElement>("share-url");
   const copyBtn = el<HTMLButtonElement>("copy-btn");
+  const iframeRow = el<HTMLDivElement>("iframe-row");
+  const iframeTitle = el<HTMLDivElement>("iframe-title");
+  const iframeSub = el<HTMLDivElement>("iframe-sub");
+  const iframeAllowBtn = el<HTMLButtonElement>("iframe-allow-btn");
+  const iframeConfirmPanel = el<HTMLDivElement>("iframe-confirm-panel");
+  const iframeConfirmText = el<HTMLParagraphElement>("iframe-confirm-text");
+  const iframeConfirmContinue = el<HTMLButtonElement>("iframe-confirm-continue");
+  const iframeConfirmCancel = el<HTMLButtonElement>("iframe-confirm-cancel");
   const browsishRow = el<HTMLDivElement>("browsish-row");
   const browsishSub = el<HTMLDivElement>("browsish-sub");
   const browsishBtn = el<HTMLButtonElement>("browsish-btn");
@@ -172,6 +180,9 @@ export function mountPopup(host: PopupHost): void {
     pattern: string;
     siteDomain: string;
   } | null = null;
+  let pendingIframeOrigins: IframeOriginPermission[] = [];
+  let iframeCheckGeneration = 0;
+  let iframeConfirm: { tabId: number; item: IframeOriginPermission } | null = null;
 
   // -----------------------------------------------------------------------------
   // Background actions
@@ -483,6 +494,81 @@ export function mountPopup(host: PopupHost): void {
     }
   }
 
+  function renderIframePermissions(state: AgentStateSnapshot): void {
+    const tab = currentActiveTab;
+    const entry = state.attachedTabs.find((t) => t.tabId === tab?.tabId);
+    const bridge = host.iframePermissions;
+    const blocked = entry?.activeTabGranted ? (entry.blockedIframeOrigins ?? []) : [];
+
+    if (!bridge || !tab || blocked.length === 0) {
+      pendingIframeOrigins = [];
+      iframeConfirm = null;
+      iframeRow.classList.add("hidden");
+      iframeConfirmPanel.classList.add("hidden");
+      return;
+    }
+
+    const ungranted = pendingIframeOrigins.filter((item) => !item.granted && blocked.includes(item.origin));
+    if (ungranted.length === 0) {
+      iframeConfirm = null;
+      iframeRow.classList.add("hidden");
+      iframeConfirmPanel.classList.add("hidden");
+      return;
+    }
+
+    if (iframeConfirm && (iframeConfirm.tabId !== tab.tabId || !ungranted.some((u) => u.origin === iframeConfirm!.item.origin))) {
+      iframeConfirm = null;
+    }
+
+    const first = ungranted[0]!;
+    const extra = ungranted.length - 1;
+    iframeTitle.textContent = ungranted.length > 1 ? "Embedded frames" : "Embedded frame";
+    iframeRow.classList.remove("hidden");
+
+    if (iframeConfirm) {
+      iframeSub.textContent = `Needs site access for ${iframeConfirm.item.host}`;
+      iframeAllowBtn.disabled = true;
+      iframeConfirmText.textContent =
+        `Chrome will ask for permission to access ${iframeConfirm.item.host} so your agent can see and use embedded frames from it (saved for this site).`;
+      iframeConfirmPanel.classList.remove("hidden");
+      return;
+    }
+
+    iframeSub.textContent =
+      extra > 0
+        ? `${first.host} (+${extra} more) · blocked by Chrome`
+        : `${first.host} · blocked by Chrome`;
+    iframeAllowBtn.disabled = false;
+    iframeConfirmPanel.classList.add("hidden");
+  }
+
+  function syncIframePermissions(state: AgentStateSnapshot): void {
+    const tab = currentActiveTab;
+    const entry = state.attachedTabs.find((t) => t.tabId === tab?.tabId);
+    const bridge = host.iframePermissions;
+    const blocked = entry?.activeTabGranted ? (entry.blockedIframeOrigins ?? []) : [];
+
+    if (!bridge || !tab || blocked.length === 0) {
+      pendingIframeOrigins = [];
+      renderIframePermissions(state);
+      return;
+    }
+
+    const gen = ++iframeCheckGeneration;
+    void bridge
+      .checkOrigins(blocked)
+      .then((checked) => {
+        if (gen !== iframeCheckGeneration) return;
+        pendingIframeOrigins = checked;
+        if (currentState) renderIframePermissions(currentState);
+      })
+      .catch(() => {
+        if (gen !== iframeCheckGeneration) return;
+        pendingIframeOrigins = [];
+        if (currentState) renderIframePermissions(currentState);
+      });
+  }
+
   function renderBrowsish(state: AgentStateSnapshot): void {
     const tab = currentActiveTab;
     const entry = state.attachedTabs.find((t) => t.tabId === tab?.tabId);
@@ -580,6 +666,8 @@ export function mountPopup(host: PopupHost): void {
 
     browserLabel.textContent = state.browserName;
     renderCurrentTab(state);
+    renderIframePermissions(state);
+    syncIframePermissions(state);
     renderBrowsish(state);
     renderOtherTabs(state);
     renderEncryption(state);
@@ -699,6 +787,47 @@ export function mountPopup(host: PopupHost): void {
         if (!/was cancelled/i.test(msg)) showError(msg);
       });
   }
+
+  iframeAllowBtn.addEventListener("click", () => {
+    if (!currentState || !currentActiveTab) return;
+    const blocked =
+      currentState.attachedTabs.find((t) => t.tabId === currentActiveTab?.tabId)?.blockedIframeOrigins ?? [];
+    const next = pendingIframeOrigins.find((item) => !item.granted && blocked.includes(item.origin));
+    if (!next) return;
+    showError(null);
+    // Never call chrome.permissions.request here — always show loopin's own confirmation first.
+    iframeConfirm = { tabId: currentActiveTab.tabId, item: next };
+    renderIframePermissions(currentState);
+  });
+
+  iframeConfirmCancel.addEventListener("click", () => {
+    iframeConfirm = null;
+    if (currentState) renderIframePermissions(currentState);
+  });
+
+  iframeConfirmContinue.addEventListener("click", () => {
+    const confirm = iframeConfirm;
+    const bridge = host.iframePermissions;
+    if (!confirm || !bridge || !currentState) return;
+    showError(null);
+    // Invoked synchronously inside the user's explicit Continue click gesture (no preceding await).
+    void bridge
+      .requestOrigin(confirm.item.pattern)
+      .then((granted) => {
+        iframeConfirm = null;
+        if (!granted) {
+          if (currentState) renderIframePermissions(currentState);
+          showError(`Embedded frame access for ${confirm.item.host} was not granted.`);
+          return;
+        }
+        act(() => sendRequest({ type: "iframe_origin_granted", pattern: confirm.item.pattern }));
+      })
+      .catch((err: unknown) => {
+        iframeConfirm = null;
+        if (currentState) renderIframePermissions(currentState);
+        showError(err instanceof Error ? err.message : String(err));
+      });
+  });
 
   browsishDeviceCancel.addEventListener("click", () => {
     act(() => sendRequest({ type: "browsish_auth_cancel" }));

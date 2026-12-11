@@ -1,9 +1,14 @@
 import type { CommandError } from "@loopin/protocol";
 import { InjectedScript, type PlaywrightInjectedScriptInstance } from "virtual:playwright-injected-script";
 import type { TabSharingModel } from "../platform";
+import { prefixYamlRefs } from "../tabs/frame-snapshot";
 import { evaluateJsInJs } from "./js-interpreter";
 import { createPageIndicator } from "./page-indicator";
-import { PAGE_RUNTIME_VERSION, type LoopinPageRuntime } from "./runtime-api";
+import {
+  PAGE_RUNTIME_VERSION,
+  type ChildIframeInfo,
+  type LoopinPageRuntime,
+} from "./runtime-api";
 import { filterPlaywrightSnapshot } from "./snapshot-filter";
 
 /**
@@ -103,18 +108,117 @@ function framesRendered(count: number): Promise<void> {
   });
 }
 
+/** Computes this frame's index path from `window.top` using cross-origin-safe `WindowProxy` indexing. */
+function computeFramePath(): number[] {
+  const path: number[] = [];
+  let current: Window = window;
+  for (let depth = 0; depth < 32; depth += 1) {
+    let parent: Window;
+    try {
+      parent = current.parent;
+    } catch {
+      break;
+    }
+    if (!parent || parent === current) break;
+    let index = -1;
+    try {
+      const len = parent.length;
+      for (let i = 0; i < len; i += 1) {
+        if (parent[i] === current) {
+          index = i;
+          break;
+        }
+      }
+    } catch {
+      // Cross-origin frame index lookup unexpectedly blocked
+    }
+    path.unshift(index);
+    current = parent;
+  }
+  return path;
+}
+
+function parseHttpOrigin(rawUrl: string): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    const parsed = new URL(rawUrl, window.location.href);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.origin;
+    }
+  } catch {
+    // Non-URL or opaque src
+  }
+  return undefined;
+}
+
+function collectChildIframes(refsByKey: ReadonlyMap<string, Element>): ChildIframeInfo[] {
+  const iframes: ChildIframeInfo[] = [];
+  const childCount = (() => {
+    try {
+      return window.length;
+    } catch {
+      return 0;
+    }
+  })();
+
+  for (const [ref, el] of refsByKey.entries()) {
+    if (el.tagName !== "IFRAME") continue;
+    const iframe = el as HTMLIFrameElement;
+    let childIndex = -1;
+    try {
+      const cw = iframe.contentWindow;
+      if (cw) {
+        for (let i = 0; i < childCount; i += 1) {
+          if (window[i] === cw) {
+            childIndex = i;
+            break;
+          }
+        }
+      }
+    } catch {
+      // Unmatched child window
+    }
+
+    const src = iframe.src || iframe.getAttribute("src") || "";
+    let sameOrigin = false;
+    try {
+      sameOrigin = Boolean(iframe.contentDocument);
+    } catch {
+      sameOrigin = false;
+    }
+
+    const origin = parseHttpOrigin(src);
+    iframes.push({
+      ref,
+      childIndex,
+      src,
+      ...(origin ? { origin } : {}),
+      sameOrigin,
+    });
+  }
+  return iframes;
+}
+
 function createRuntime(): LoopinPageRuntime {
   let injected: PlaywrightInjectedScriptInstance | null = null;
   let lastRefs = new Map<string, Element>();
   let stopGeneration = 0;
+  const isSubframe = (() => {
+    try {
+      return window !== window.top;
+    } catch {
+      return true;
+    }
+  })();
 
-  // Only where the user picks the tabs to share can they stop sharing one from the page.
+  // Only the top frame on `"chosen"` hosts mounts the top status bar with a Stop button.
   const indicator = createPageIndicator(
-    __LOOPIN_TAB_SHARING__ === "chosen"
+    !isSubframe && __LOOPIN_TAB_SHARING__ === "chosen"
       ? () => {
           stopGeneration += 1;
         }
       : undefined,
+    { subframe: isSubframe },
   );
 
   const getInjected = (): PlaywrightInjectedScriptInstance => {
@@ -145,20 +249,40 @@ function createRuntime(): LoopinPageRuntime {
     },
   });
 
+  const captureAriaFrame = (frameSeq: number) => {
+    if (!document.body) {
+      lastRefs = new Map();
+      return {
+        yaml: "",
+        iframes: [] as ChildIframeInfo[],
+      };
+    }
+    const { ariaSnapshot, refs } = getInjected().ariaSnapshotForRecorder();
+    const rawRefs = new Set<string>();
+    const nextRefs = new Map<string, Element>();
+    const prefix = frameSeq > 0 ? `f${frameSeq}` : "";
+    for (const [k, v] of refs.entries()) {
+      if (typeof v === "string" && k instanceof Element) {
+        rawRefs.add(v);
+        nextRefs.set(prefix + v, k);
+      } else if (typeof k === "string" && (v as unknown) instanceof Element) {
+        rawRefs.add(k);
+        nextRefs.set(prefix + k, v as unknown as Element);
+      }
+    }
+    lastRefs = nextRefs;
+    const yaml = prefixYamlRefs(ariaSnapshot, frameSeq, rawRefs);
+    return {
+      yaml,
+      iframes: collectChildIframes(nextRefs),
+    };
+  };
+
   return {
     version: PAGE_RUNTIME_VERSION,
     snapshot(onlyInteractive, includePatterns, showIndicator = true) {
-      const { ariaSnapshot, refs } = getInjected().ariaSnapshotForRecorder();
-      const nextRefs = new Map<string, Element>();
-      for (const [k, v] of refs.entries()) {
-        if (typeof v === "string" && k instanceof Element) {
-          nextRefs.set(v, k);
-        } else if (typeof k === "string" && (v as unknown) instanceof Element) {
-          nextRefs.set(k, v as unknown as Element);
-        }
-      }
-      lastRefs = nextRefs;
-      const filtered = filterPlaywrightSnapshot(ariaSnapshot, {
+      const { yaml } = captureAriaFrame(0);
+      const filtered = filterPlaywrightSnapshot(yaml, {
         onlyInteractive,
         includePatterns: includePatterns ?? undefined,
       });
@@ -172,6 +296,23 @@ function createRuntime(): LoopinPageRuntime {
           url: window.location.href,
           title: document.title,
           yaml: filtered || "- document: (empty)",
+        },
+      };
+    },
+
+    snapshotFrame(frameSeq, showIndicator = false) {
+      const { yaml, iframes } = captureAriaFrame(frameSeq);
+      if (showIndicator && !isSubframe) {
+        indicator.showActivity({ kind: "query", label: "Reading page" });
+      }
+      return {
+        ok: true,
+        frame: {
+          url: window.location.href,
+          title: document.title,
+          yaml,
+          framePath: computeFramePath(),
+          iframes,
         },
       };
     },
@@ -433,6 +574,21 @@ function createRuntime(): LoopinPageRuntime {
       }
     },
 
+    hasText(needle) {
+      return (document.body?.innerText || "").includes(needle);
+    },
+
+    hasFocus() {
+      const active = document.activeElement;
+      return Boolean(
+        document.hasFocus() &&
+          active &&
+          active !== document.body &&
+          active !== document.documentElement &&
+          active.tagName !== "IFRAME",
+      );
+    },
+
     historyNav(direction) {
       indicator.showActivity({
         kind: "mutation",
@@ -541,6 +697,53 @@ function createRuntime(): LoopinPageRuntime {
             visible.top > rect.top ||
             visible.right < rect.right ||
             visible.bottom < rect.bottom,
+        },
+      };
+    },
+
+    getIframeViewportBox(ref) {
+      const target = resolveRef(ref);
+      if (!target) return notFound(ref);
+      const rect = target.getBoundingClientRect();
+      const style = getComputedStyle(target);
+      const layoutWidth = target.offsetWidth || rect.width;
+      const layoutHeight = target.offsetHeight || rect.height;
+      const scaleX = layoutWidth > 0 ? rect.width / layoutWidth : 1;
+      const scaleY = layoutHeight > 0 ? rect.height / layoutHeight : 1;
+      const borderLeft = parseFloat(style.borderLeftWidth) || 0;
+      const borderTop = parseFloat(style.borderTopWidth) || 0;
+      const padLeft = parseFloat(style.paddingLeft) || 0;
+      const padTop = parseFloat(style.paddingTop) || 0;
+      const borderRight = parseFloat(style.borderRightWidth) || 0;
+      const borderBottom = parseFloat(style.borderBottomWidth) || 0;
+      const padRight = parseFloat(style.paddingRight) || 0;
+      const padBottom = parseFloat(style.paddingBottom) || 0;
+
+      const contentBox: Box = {
+        left: rect.left + (borderLeft + padLeft) * scaleX,
+        top: rect.top + (borderTop + padTop) * scaleY,
+        right: rect.right - (borderRight + padRight) * scaleX,
+        bottom: rect.bottom - (borderBottom + padBottom) * scaleY,
+      };
+      let visible: Box = contentBox;
+      for (const box of [visibleArea(), ...clippingBoxes(target)]) visible = intersect(visible, box);
+      const visual = window.visualViewport;
+      const scale = visual?.scale ?? 1;
+      const origin = { x: visual?.offsetLeft ?? 0, y: visual?.offsetTop ?? 0 };
+      return {
+        ok: true,
+        box: {
+          contentOrigin: {
+            x: contentBox.left - origin.x,
+            y: contentBox.top - origin.y,
+          },
+          visible: {
+            x: visible.left - origin.x,
+            y: visible.top - origin.y,
+            width: Math.max(0, visible.right - visible.left),
+            height: Math.max(0, visible.bottom - visible.top),
+          },
+          viewport: { width: window.innerWidth / scale, height: window.innerHeight / scale },
         },
       };
     },
