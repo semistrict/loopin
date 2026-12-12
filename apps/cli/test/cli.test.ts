@@ -587,26 +587,30 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(allWire).not.toContain("Zero-Pairing PQ Vault");
   });
 
-  it("shows loopin-cli in help by default, detects loopin when invoked as loopin, and opens browser on login", async () => {
-    expect(detectProgramName(["node", "/Users/dev/.npm/_npx/123/node_modules/.bin/loopin-cli"])).toBe("loopin-cli");
-    expect(detectProgramName(["node", "/Users/dev/apps/cli/dist/cli.js"])).toBe("loopin-cli");
-    expect(detectProgramName(["node", "/Users/dev/.local/bin/loopin"])).toBe("loopin");
+  it("detects npx @semistrict/loopin vs loopin in help and opens browser on login", async () => {
+    expect(
+      detectProgramName(["node", "/Users/dev/.npm/_npx/123/node_modules/.bin/loopin"], {}),
+    ).toBe("npx @semistrict/loopin");
+    expect(
+      detectProgramName(["node", "/Users/dev/apps/cli/dist/cli.js"], { npm_command: "exec" }),
+    ).toBe("npx @semistrict/loopin");
+    expect(detectProgramName(["node", "/Users/dev/.local/bin/loopin"], {})).toBe("loopin");
 
-    const outDefault: string[] = [];
+    const outNpx: string[] = [];
     expect(
       await runCli(["--help"], {
         store: createMemoryConfigStore(),
-        io: { stdout: (s) => outDefault.push(s), stderr: () => {} },
+        programName: "npx @semistrict/loopin",
+        io: { stdout: (s) => outNpx.push(s), stderr: () => {} },
       }),
     ).toBe(0);
-    expect(outDefault.join("\n")).toContain("loopin-cli login");
-    expect(outDefault.join("\n")).not.toContain("  loopin login");
+    expect(outNpx.join("\n")).toContain("npx @semistrict/loopin login");
+    expect(outNpx.join("\n")).not.toContain("  loopin login");
 
     const outLoopin: string[] = [];
     expect(
       await runCli(["--help"], {
         store: createMemoryConfigStore(),
-        programName: "loopin",
         io: { stdout: (s) => outLoopin.push(s), stderr: () => {} },
       }),
     ).toBe(0);

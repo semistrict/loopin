@@ -31,7 +31,7 @@ for page in agent.html popup.html page-runtime.js; do
   }
 done
 
-cli_binary="$(pnpm --dir "$repo_dir" --silent --filter loopin-cli build:sea | tail -n 1)"
+cli_binary="$(pnpm --dir "$repo_dir" --silent --filter @semistrict/loopin build:sea | tail -n 1)"
 [[ -x "$cli_binary" ]] || { echo "error: the loopin CLI binary was not built" >&2; exit 1; }
 
 swift build --package-path "$mac_dir" -c "$configuration"

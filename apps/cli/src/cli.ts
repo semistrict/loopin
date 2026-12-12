@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
-import { basename } from "node:path";
 import { parseArgs } from "node:util";
 import { skillGuide } from "@loopin/mcp-tools";
 import { formatKeyFingerprint, PQ_RPC_SUITE, type TabCommand } from "@loopin/protocol";
@@ -17,9 +16,15 @@ const VERSION = pkg.version;
  */
 export const SKILL_GUIDE_END = `[loopin:skill] end of guide (loopin ${VERSION})`;
 
-export function detectProgramName(argv: readonly string[]): string {
-  const invoked = basename(argv[1] || argv[0] || "");
-  return invoked === "loopin" ? "loopin" : "loopin-cli";
+export function detectProgramName(
+  argv: readonly string[],
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const scriptPath = argv[1] || "";
+  if (env.npm_command === "exec" || /[/\\]_npx[/\\]/.test(scriptPath)) {
+    return "npx @semistrict/loopin";
+  }
+  return "loopin";
 }
 
 function defaultOpenBrowser(url: string): boolean {
@@ -159,7 +164,7 @@ export async function runCli(
 ): Promise<number> {
   const io = deps.io ?? defaultIo;
   const store = deps.store ?? createFileConfigStore();
-  const cmd = deps.programName ?? "loopin-cli";
+  const cmd = deps.programName ?? "loopin";
   const openBrowser = deps.openBrowser ?? defaultOpenBrowser;
 
   if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") {

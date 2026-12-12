@@ -482,7 +482,7 @@ describe("loopin MCP server & per-user UserDO", () => {
     const tabDocText = await tabDocRes.text();
     expect(tabDocText).toContain(`tab=${chromeShareId}`);
     expect(tabDocText).toContain("npx -y mcporter call");
-    expect(tabDocText).toContain(`npx -y loopin-cli snapshot --tab ${chromeShareId}`);
+    expect(tabDocText).toContain(`npx -y @semistrict/loopin snapshot --tab ${chromeShareId}`);
     expect(tabDocText).toContain(`${env.BOUNCER_ORIGIN}/skill.md`);
 
     // GET /tab/<shareId>?e2ee=1 presents only the CLI option and hides all mention of MCP
@@ -494,8 +494,8 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect(e2eeTabDocRes.status).toBe(200);
     expect(e2eeTabDocRes.headers.get("content-type")).toContain("text/markdown");
     const e2eeTabDocText = await e2eeTabDocRes.text();
-    expect(e2eeTabDocText).toContain(`npx -y loopin-cli snapshot --tab ${chromeShareId}`);
-    expect(e2eeTabDocText).toContain("npx -y loopin-cli login");
+    expect(e2eeTabDocText).toContain(`npx -y @semistrict/loopin snapshot --tab ${chromeShareId}`);
+    expect(e2eeTabDocText).toContain("npx -y @semistrict/loopin login");
     expect(e2eeTabDocText).toContain(`${env.BOUNCER_ORIGIN}/skill.md?e2ee=1`);
     expect(e2eeTabDocText).not.toMatch(/\bmcp\b/i);
     expect(e2eeTabDocText).not.toMatch(/mcporter/i);
@@ -511,8 +511,8 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect(skillRes.headers.get("content-type")).toContain("text/markdown");
     const skillText = await skillRes.text();
     expect(skillText).toContain("Stick with what is already set up");
-    expect(skillText).toContain("npx -y loopin-cli pair");
-    expect(skillText).toContain("npx -y loopin-cli mcp");
+    expect(skillText).toContain("npx -y @semistrict/loopin pair");
+    expect(skillText).toContain("npx -y @semistrict/loopin mcp");
     expect(skillText).toContain("E2EE_REQUIRED");
     expect(skillText).toContain("Same-origin navigations keep access automatically");
     expect(skillText).toContain("Stop");
@@ -527,8 +527,8 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect(e2eeSkillRes.status).toBe(200);
     expect(e2eeSkillRes.headers.get("content-type")).toContain("text/markdown");
     const e2eeSkillText = await e2eeSkillRes.text();
-    expect(e2eeSkillText).toContain("npx -y loopin-cli login");
-    expect(e2eeSkillText).toContain("npx -y loopin-cli snapshot --tab <shareId>");
+    expect(e2eeSkillText).toContain("npx -y @semistrict/loopin login");
+    expect(e2eeSkillText).toContain("npx -y @semistrict/loopin snapshot --tab <shareId>");
     expect(e2eeSkillText).toContain("Same-origin navigations keep access automatically");
     expect(e2eeSkillText).toContain("Stop");
     expect(e2eeSkillText).toContain("ACTIVE_TAB_REQUIRED");

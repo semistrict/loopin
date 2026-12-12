@@ -2,7 +2,7 @@
 # Builds dist-sea/loopin: the CLI as one standalone executable (a Node.js single executable
 # application, embedding the Node that runs this script), for Loopin.app to ship.
 #
-#   scripts/build-sea.sh        (pnpm --filter loopin-cli build:sea)
+#   scripts/build-sea.sh        (pnpm --filter @semistrict/loopin build:sea)
 #
 # Needs Node 25.5+ (`node --build-sea`). On macOS the binary is ad-hoc signed, as the app's
 # nested code must be before the app itself is signed.
