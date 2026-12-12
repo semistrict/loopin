@@ -21,7 +21,7 @@ packages/
   mcp-tools/      # @loopin/mcp-tools — MCP tools, result formatting and agent skills shared by the hosted and CLI MCP servers
 apps/
   backend/      # @loopin/backend — Cloudflare Worker MCP server + blind E2EE relay + per-user SQLite UserDO
-  cli/          # @loopin/cli — open-source post-quantum E2EE CLI (`loopin`) and local stdio MCP bridge (`loopin mcp`)
+  cli/          # loopin-cli — open-source post-quantum E2EE CLI (`loopin` / `npx loopin-cli`) and local stdio MCP bridge (`loopin mcp`)
   extension/    # @loopin/extension — Chrome MV3 host of @loopin/browser-agent (activeTab only, no host_permissions)
   mac/          # @loopin/mac — Mac browser (Swift package + web/ agent and popup pages) hosting @loopin/browser-agent
 ```
@@ -75,7 +75,7 @@ Other apps (and agents) open pages in Loopin like in any browser: `open -b com.s
 
 #### Agent tools
 
-Loopin.app carries everything a coding agent needs: `Contents/Helpers/loopin` is the CLI built as a Node single executable (`pnpm --filter @loopin/cli build:sea`), and `Contents/Resources/skills/` holds the repository's `skills/`. At startup the app offers to install them (and **Loopin → Install Command-Line Tool & Agent Skills…** does it any time) as symlinks into the app: `~/.local/bin/loopin`, `~/.agents/skills/<name>`, and `~/.claude/skills/<name>` when Claude Code is set up. It never replaces a file or link that isn't its own.
+Loopin.app carries everything a coding agent needs: `Contents/Helpers/loopin` is the CLI built as a Node single executable (`pnpm --filter loopin-cli build:sea`), and `Contents/Resources/skills/` holds the repository's `skills/`. At startup the app offers to install them (and **Loopin → Install Command-Line Tool & Agent Skills…** does it any time) as symlinks into the app: `~/.local/bin/loopin`, `~/.agents/skills/<name>`, and `~/.claude/skills/<name>` when Claude Code is set up. It never replaces a file or link that isn't its own.
 
 The `loopin-browser` skill is a stub that runs `loopin skill`, which prints the guide built into that CLI version (`packages/mcp-tools/guides/loopin-browser.md`), so the instructions always match the installed app. Then "open example.com in Loopin" is all an agent needs to hear.
 
@@ -89,10 +89,12 @@ The self-check (`apps/mac/scripts/self-check.mjs`) launches the app with throwaw
 
 If you want the Cloudflare backend to act strictly as a blind ciphertext proxy (unable to read URLs, titles, snapshots, screenshots, clicks, or typed text):
 
-1. Build and sign in with the open-source CLI (Bouncer certifies your CLI's post-quantum keys directly — confirm the displayed fingerprint on Bouncer before approving):
+1. Run directly via `npx` (Node 22+) or build from source, and sign in with the open-source CLI (Bouncer certifies your CLI's post-quantum keys directly — confirm the displayed fingerprint on Bouncer before approving):
 
    ```bash
-   pnpm --filter @loopin/cli build
+   npx loopin-cli login
+   # or from this repo:
+   pnpm --filter loopin-cli build
    node apps/cli/dist/cli.js login
    ```
 

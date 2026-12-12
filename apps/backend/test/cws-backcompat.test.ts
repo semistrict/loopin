@@ -719,7 +719,7 @@ describe("Chrome Web Store release back-compat & upgrade ratchet", () => {
       ctx,
     );
     expect(e2eeTabRes.status).toBe(200);
-    expect(await e2eeTabRes.text()).toContain(`loopin snapshot --tab ${shareId}`);
+    expect(await e2eeTabRes.text()).toContain(`npx -y loopin-cli snapshot --tab ${shareId}`);
 
     // Both browser_snapshot (0.6.0+) and browser_done (0.7.0) succeed on unversioned 0.7.0
     const doneRes = await handler.fetch!(

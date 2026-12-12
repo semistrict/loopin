@@ -29,7 +29,7 @@ import {
   type RelaySendResponse,
 } from "@loopin/protocol";
 import { describe, expect, it, vi } from "vitest";
-import { runCli, SKILL_GUIDE_END } from "../src/cli";
+import { detectProgramName, runCli, SKILL_GUIDE_END } from "../src/cli";
 import { LoopinRelayClient } from "../src/client";
 import { createMemoryConfigStore } from "../src/config";
 import { createLocalE2eeMcpServer } from "../src/mcp-stdio";
@@ -585,5 +585,89 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     const allWire = relayInterceptedBodies.join("\n");
     expect(allWire).not.toContain("zero-pair.internal");
     expect(allWire).not.toContain("Zero-Pairing PQ Vault");
+  });
+
+  it("shows loopin-cli in help by default, detects loopin when invoked as loopin, and opens browser on login", async () => {
+    expect(detectProgramName(["node", "/Users/dev/.npm/_npx/123/node_modules/.bin/loopin-cli"])).toBe("loopin-cli");
+    expect(detectProgramName(["node", "/Users/dev/apps/cli/dist/cli.js"])).toBe("loopin-cli");
+    expect(detectProgramName(["node", "/Users/dev/.local/bin/loopin"])).toBe("loopin");
+
+    const outDefault: string[] = [];
+    expect(
+      await runCli(["--help"], {
+        store: createMemoryConfigStore(),
+        io: { stdout: (s) => outDefault.push(s), stderr: () => {} },
+      }),
+    ).toBe(0);
+    expect(outDefault.join("\n")).toContain("loopin-cli login");
+    expect(outDefault.join("\n")).not.toContain("  loopin login");
+
+    const outLoopin: string[] = [];
+    expect(
+      await runCli(["--help"], {
+        store: createMemoryConfigStore(),
+        programName: "loopin",
+        io: { stdout: (s) => outLoopin.push(s), stderr: () => {} },
+      }),
+    ).toBe(0);
+    expect(outLoopin.join("\n")).toContain("  loopin login");
+
+    const openedUrls: string[] = [];
+    const errLogin: string[] = [];
+    const loginSpy = vi
+      .spyOn(LoopinRelayClient.prototype, "login")
+      .mockImplementation(async (onDeviceCode) => {
+        onDeviceCode({
+          userCode: "ABCD-EFGH",
+          verificationUriComplete: "https://bouncer.example.test/device?code=ABCD-EFGH",
+          deviceFingerprint: "fp-1234",
+        });
+        return {
+          kind: "device",
+          accessToken: "at",
+          refreshToken: "rt",
+          expiresAt: Date.now() + 60_000,
+          deviceCert: "cert",
+          deviceId: "dev_1",
+          deviceCertExp: Math.floor(Date.now() / 1000) + 3600,
+          fingerprint: "fp-1234",
+          user: {
+            sub: "u1",
+            role: "member",
+            roles: ["member"],
+            permissions: [],
+            appRole: "member",
+            isAdmin: false,
+            waitlisted: false,
+          },
+        };
+      });
+    try {
+      const code = await runCli(["login"], {
+        store: createMemoryConfigStore(),
+        io: { stdout: () => {}, stderr: (s) => errLogin.push(s) },
+        openBrowser: (url) => {
+          openedUrls.push(url);
+          return true;
+        },
+      });
+      expect(code).toBe(0);
+      expect(openedUrls).toEqual(["https://bouncer.example.test/device?code=ABCD-EFGH"]);
+      expect(errLogin.join("\n")).toContain("Opening browser to approve sign-in:");
+
+      openedUrls.length = 0;
+      const noOpenCode = await runCli(["login", "--no-open"], {
+        store: createMemoryConfigStore(),
+        io: { stdout: () => {}, stderr: () => {} },
+        openBrowser: (url) => {
+          openedUrls.push(url);
+          return true;
+        },
+      });
+      expect(noOpenCode).toBe(0);
+      expect(openedUrls).toEqual([]);
+    } finally {
+      loginSpy.mockRestore();
+    }
   });
 });

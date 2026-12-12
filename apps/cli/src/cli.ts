@@ -1,12 +1,15 @@
+import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
+import { basename } from "node:path";
 import { parseArgs } from "node:util";
 import { skillGuide } from "@loopin/mcp-tools";
 import { formatKeyFingerprint, PQ_RPC_SUITE, type TabCommand } from "@loopin/protocol";
+import pkg from "../package.json";
 import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
 import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
 import { formatTabsListMarkdown, runStdioMcpServer } from "./mcp-stdio";
 
-const VERSION = "0.1.0";
+const VERSION = pkg.version;
 
 /**
  * The last line of `loopin skill`. The installed loopin-browser skill tells agents to look for it:
@@ -14,49 +17,73 @@ const VERSION = "0.1.0";
  */
 export const SKILL_GUIDE_END = `[loopin:skill] end of guide (loopin ${VERSION})`;
 
-const HELP_TEXT = `loopin ${VERSION} — Post-quantum end-to-end encrypted CLI & local MCP bridge
+export function detectProgramName(argv: readonly string[]): string {
+  const invoked = basename(argv[1] || argv[0] || "");
+  return invoked === "loopin" ? "loopin" : "loopin-cli";
+}
+
+function defaultOpenBrowser(url: string): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  const [command, args] =
+    process.platform === "darwin"
+      ? ["open", [url]]
+      : process.platform === "win32"
+        ? ["cmd", ["/c", "start", "", url]]
+        : ["xdg-open", [url]];
+  try {
+    const child = spawn(command, args, { stdio: "ignore", detached: true });
+    child.on("error", () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function formatHelpText(cmd: string): string {
+  return `${cmd} ${VERSION} — Post-quantum end-to-end encrypted CLI & local MCP bridge
 Suite: ${PQ_RPC_SUITE} (ML-KEM-1024 + P-384 + ML-DSA-87 + HKDF-SHA-384 + AES-256-GCM)
 
 Usage:
-  loopin <command> [options]
+  ${cmd} <command> [options]
 
 Setup & Auth:
-  loopin login [--origin <url>] [--name <label>] Sign in & certify keys via Bouncer (zero pairing)
-  loopin logout                                  Revoke device session and sign out
-  loopin status                                  Show login, fingerprint, and connected browsers
-  loopin pair <lp2...> [--name <label>]          Optional manual offline pairing fallback
-  loopin unpair <prefix | --all>                 Remove a manually paired browser locally
+  ${cmd} login [--origin <url>] [--name <label>] [--no-open] Sign in & certify keys via Bouncer
+  ${cmd} logout                                  Revoke device session and sign out
+  ${cmd} status                                  Show login, fingerprint, and connected browsers
+  ${cmd} pair <lp2...> [--name <label>]          Optional manual offline pairing fallback
+  ${cmd} unpair <prefix | --all>                 Remove a manually paired browser locally
 
 Agents:
-  loopin skill                          Print the agent guide for this version (the loopin-browser skill)
+  ${cmd} skill                          Print the agent guide for this version (the loopin-browser skill)
 
 Local E2EE MCP Bridge:
-  loopin mcp                            Run a local stdio MCP server (Playwright-MCP tools over PQ E2EE)
+  ${cmd} mcp                            Run a local stdio MCP server (Playwright-MCP tools over PQ E2EE)
 
 Browser Commands (all encrypted end-to-end; Cloudflare acts strictly as a dumb relay):
-  loopin tabs                           List shared tabs across paired browsers
-  loopin select <index | shareId>       Select a tab and print its snapshot
-  loopin snapshot [--tab <id>] [--interactive] [--include <pat>...]
-  loopin click <ref> [--element <desc>] [--double] [--tab <id>]
-  loopin hover <ref> [--element <desc>] [--tab <id>]
-  loopin drag <startRef> <endRef> [--start-element <d>] [--end-element <d>] [--tab <id>]
-  loopin select-option <ref> <val...> [--element <desc>] [--tab <id>]
-  loopin type <ref> <text> [--element <desc>] [--submit] [--slowly] [--tab <id>]
-  loopin press <key> [--tab <id>]
-  loopin navigate <url> [--tab <id>]
-  loopin back [--tab <id>]
-  loopin forward [--tab <id>]
-  loopin screenshot [--ref <ref>] [--element <desc>] [--raw] [--out <file>] [--tab <id>]
-  loopin wait [--time <sec>] [--text <str>] [--text-gone <str>] [--tab <id>]
-  loopin eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>]
-  loopin done [<summary>] [--tab <id>]  Tell the user you have finished in this tab
+  ${cmd} tabs                           List shared tabs across paired browsers
+  ${cmd} select <index | shareId>       Select a tab and print its snapshot
+  ${cmd} snapshot [--tab <id>] [--interactive] [--include <pat>...]
+  ${cmd} click <ref> [--element <desc>] [--double] [--tab <id>]
+  ${cmd} hover <ref> [--element <desc>] [--tab <id>]
+  ${cmd} drag <startRef> <endRef> [--start-element <d>] [--end-element <d>] [--tab <id>]
+  ${cmd} select-option <ref> <val...> [--element <desc>] [--tab <id>]
+  ${cmd} type <ref> <text> [--element <desc>] [--submit] [--slowly] [--tab <id>]
+  ${cmd} press <key> [--tab <id>]
+  ${cmd} navigate <url> [--tab <id>]
+  ${cmd} back [--tab <id>]
+  ${cmd} forward [--tab <id>]
+  ${cmd} screenshot [--ref <ref>] [--element <desc>] [--raw] [--out <file>] [--tab <id>]
+  ${cmd} wait [--time <sec>] [--text <str>] [--text-gone <str>] [--tab <id>]
+  ${cmd} eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>]
+  ${cmd} done [<summary>] [--tab <id>]  Tell the user you have finished in this tab
 
 Global Options:
   --origin <url>                        Override relay origin (default: https://loopin.semistrict.com)
   --json                                Print raw JSON output
   -h, --help                            Show this help message
-  -v, --version                         Show version
-`;
+  -v, --version                         Show version`;
+}
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -122,13 +149,21 @@ function printCommandOutcome(
 
 export async function runCli(
   argv: string[],
-  deps: { store?: ConfigStore; fetchImpl?: typeof fetch; io?: CliIo } = {},
+  deps: {
+    store?: ConfigStore;
+    fetchImpl?: typeof fetch;
+    io?: CliIo;
+    programName?: string;
+    openBrowser?: (url: string) => boolean | void;
+  } = {},
 ): Promise<number> {
   const io = deps.io ?? defaultIo;
   const store = deps.store ?? createFileConfigStore();
+  const cmd = deps.programName ?? "loopin-cli";
+  const openBrowser = deps.openBrowser ?? defaultOpenBrowser;
 
   if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") {
-    io.stdout(HELP_TEXT.trimEnd());
+    io.stdout(formatHelpText(cmd));
     return 0;
   }
   if (argv[0] === "-v" || argv[0] === "--version") {
@@ -155,6 +190,7 @@ export async function runCli(
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
       name: { type: "string" },
+      "no-open": { type: "boolean", default: false },
       all: { type: "boolean", default: false },
       tab: { type: "string" },
       interactive: { type: "boolean", default: false },
@@ -175,7 +211,7 @@ export async function runCli(
   });
 
   if (parsed.values.help) {
-    io.stdout(HELP_TEXT.trimEnd());
+    io.stdout(formatHelpText(cmd));
     return 0;
   }
 
@@ -196,9 +232,15 @@ export async function runCli(
     switch (command) {
       case "login": {
         const nameOpt = typeof parsed.values.name === "string" ? parsed.values.name : undefined;
+        const noOpen = parsed.values["no-open"] === true;
         const session = await client.login(
           ({ userCode, verificationUriComplete, deviceFingerprint }) => {
-            io.stderr(`Open this URL to approve sign-in:\n  ${verificationUriComplete}`);
+            const opened = !noOpen && openBrowser(verificationUriComplete) !== false;
+            io.stderr(
+              opened
+                ? `Opening browser to approve sign-in:\n  ${verificationUriComplete}`
+                : `Open this URL to approve sign-in:\n  ${verificationUriComplete}`,
+            );
             io.stderr(`Code:        ${userCode}`);
             io.stderr(`Fingerprint: ${deviceFingerprint}`);
             io.stderr("Confirm this fingerprint on Bouncer before clicking Approve.\nWaiting for approval...");
@@ -235,7 +277,7 @@ export async function runCli(
       case "pair": {
         const tokenArg = pos.join(" ").trim();
         if (!tokenArg) {
-          io.stderr("Usage: loopin pair <lp2.prefix.keyId.secret> [--name <label>]");
+          io.stderr(`Usage: ${cmd} pair <lp2.prefix.keyId.secret> [--name <label>]`);
           return 1;
         }
         const nameOpt = typeof parsed.values.name === "string" ? parsed.values.name : undefined;
@@ -253,7 +295,7 @@ export async function runCli(
       case "unpair": {
         const target = parsed.values.all === true ? "all" : pos[0];
         if (!target) {
-          io.stderr("Usage: loopin unpair <browserPrefix | --all>");
+          io.stderr(`Usage: ${cmd} unpair <browserPrefix | --all>`);
           return 1;
         }
         const removed = client.unpair(target);
@@ -335,7 +377,7 @@ export async function runCli(
           io.stdout(JSON.stringify(info, null, 2));
         } else {
           io.stdout(`Origin: ${info.origin}`);
-          io.stdout(`Signed in: ${info.signedIn ? (certified ? "yes (Bouncer device cert)" : "yes (legacy session — re-run 'loopin login')") : "no"}`);
+          io.stdout(`Signed in: ${info.signedIn ? (certified ? "yes (Bouncer device cert)" : `yes (legacy session — re-run '${cmd} login')`) : "no"}`);
           io.stdout(`PQ Suite: ${info.suite}`);
           if (fp) io.stdout(`CLI Fingerprint: ${fp}`);
           if (cfg.currentTab) io.stdout(`Current Tab: ${cfg.currentTab.shareId}`);
@@ -372,7 +414,7 @@ export async function runCli(
       case "select": {
         const target = pos[0];
         if (!target) {
-          io.stderr("Usage: loopin select <index | shareId>");
+          io.stderr(`Usage: ${cmd} select <index | shareId>`);
           return 1;
         }
         const selected = await client.selectTab(target);
@@ -406,7 +448,7 @@ export async function runCli(
       case "click": {
         const ref = pos[0];
         if (!ref) {
-          io.stderr("Usage: loopin click <ref> [--element <desc>] [--double] [--tab <id>]");
+          io.stderr(`Usage: ${cmd} click <ref> [--element <desc>] [--double] [--tab <id>]`);
           return 1;
         }
         const element =
@@ -429,7 +471,7 @@ export async function runCli(
       case "hover": {
         const ref = pos[0];
         if (!ref) {
-          io.stderr("Usage: loopin hover <ref> [--element <desc>] [--tab <id>]");
+          io.stderr(`Usage: ${cmd} hover <ref> [--element <desc>] [--tab <id>]`);
           return 1;
         }
         const element =
@@ -444,7 +486,7 @@ export async function runCli(
       case "drag": {
         const [startRef, endRef] = pos;
         if (!startRef || !endRef) {
-          io.stderr("Usage: loopin drag <startRef> <endRef> [--tab <id>]");
+          io.stderr(`Usage: ${cmd} drag <startRef> <endRef> [--tab <id>]`);
           return 1;
         }
         const startElement =
@@ -468,7 +510,7 @@ export async function runCli(
       case "select-option": {
         const [ref, ...values] = pos;
         if (!ref || values.length === 0) {
-          io.stderr("Usage: loopin select-option <ref> <value...> [--element <desc>] [--tab <id>]");
+          io.stderr(`Usage: ${cmd} select-option <ref> <value...> [--element <desc>] [--tab <id>]`);
           return 1;
         }
         const element =
@@ -486,7 +528,7 @@ export async function runCli(
       case "type": {
         const [ref, ...textParts] = pos;
         if (!ref || textParts.length === 0) {
-          io.stderr("Usage: loopin type <ref> <text> [--element <desc>] [--submit] [--slowly] [--tab <id>]");
+          io.stderr(`Usage: ${cmd} type <ref> <text> [--element <desc>] [--submit] [--slowly] [--tab <id>]`);
           return 1;
         }
         const element =
@@ -511,7 +553,7 @@ export async function runCli(
       case "press": {
         const key = pos[0];
         if (!key) {
-          io.stderr("Usage: loopin press <key> [--tab <id>]");
+          io.stderr(`Usage: ${cmd} press <key> [--tab <id>]`);
           return 1;
         }
         return printCommandOutcome(
@@ -524,7 +566,7 @@ export async function runCli(
       case "navigate": {
         const url = pos[0];
         if (!url) {
-          io.stderr("Usage: loopin navigate <url> [--tab <id>]");
+          io.stderr(`Usage: ${cmd} navigate <url> [--tab <id>]`);
           return 1;
         }
         return printCommandOutcome(
@@ -572,7 +614,7 @@ export async function runCli(
         const textGone =
           typeof parsed.values["text-gone"] === "string" ? parsed.values["text-gone"] : undefined;
         if (time === undefined && !text && !textGone) {
-          io.stderr("Usage: loopin wait [--time <sec>] [--text <str>] [--text-gone <str>] [--tab <id>]");
+          io.stderr(`Usage: ${cmd} wait [--time <sec>] [--text <str>] [--text-gone <str>] [--tab <id>]`);
           return 1;
         }
         return printCommandOutcome(
@@ -588,7 +630,7 @@ export async function runCli(
       case "eval": {
         const fn = pos.join(" ").trim();
         if (!fn) {
-          io.stderr("Usage: loopin eval <js-function> [--ref <ref>] [--element <desc>] [--tab <id>]");
+          io.stderr(`Usage: ${cmd} eval <js-function> [--ref <ref>] [--element <desc>] [--tab <id>]`);
           return 1;
         }
         const ref = typeof parsed.values.ref === "string" ? parsed.values.ref : undefined;
@@ -614,7 +656,7 @@ export async function runCli(
       }
 
       default:
-        io.stderr(`Unknown command: ${command}\nRun 'loopin --help' for usage.`);
+        io.stderr(`Unknown command: ${command}\nRun '${cmd} --help' for usage.`);
         return 1;
     }
   } catch (err) {

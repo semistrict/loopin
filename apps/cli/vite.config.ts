@@ -4,24 +4,14 @@ import { defineConfig, type UserConfig } from "vite";
 
 const nodeBuiltins = [...builtinModules, ...builtinModules.map((m) => `node:${m}`)];
 
-/** Runtime dependencies the npm package installs next to `dist/cli.js`. */
-const npmDependencies = [
-  "@bouncer/client",
-  "@bouncer/client/device",
-  "@bouncer/client/token",
-  "@modelcontextprotocol/sdk",
-  /^@modelcontextprotocol\/sdk\//,
-  "@noble/post-quantum",
-  /^@noble\/post-quantum\//,
-  "zod",
-];
-
 /**
- * The `loopin` executable (src/bin.ts) as one ES module.
+ * The `loopin` executable (src/bin.ts) as one self-contained ES module with all JS dependencies
+ * bundled in (zero runtime npm dependencies, so `npx loopin-cli` works without needing the private
+ * workspace packages or the `@bouncer` custom registry).
  *
- * - `pnpm build`: `dist/cli.js`, the npm `bin`, importing its dependencies from node_modules.
- * - `pnpm build:sea` (scripts/build-sea.sh): `dist-sea/loopin.mjs` with every dependency bundled
- *   in, the source of the standalone binary Loopin.app ships.
+ * - `pnpm build`: `dist/cli.js`, the npm `bin` (`loopin-cli` / `loopin`) with a node shebang.
+ * - `pnpm build:sea` (scripts/build-sea.sh): `dist-sea/loopin.mjs`, the source of the standalone
+ *   binary Loopin.app ships.
  */
 export function cliBuildConfig(target: "npm" | "sea"): UserConfig {
   const sea = target === "sea";
@@ -30,14 +20,14 @@ export function cliBuildConfig(target: "npm" | "sea"): UserConfig {
       outDir: sea ? "dist-sea" : "dist",
       emptyOutDir: true,
       target: "node22",
-      sourcemap: !sea,
+      sourcemap: false,
       lib: {
         entry: resolve(import.meta.dirname, "src/bin.ts"),
         formats: ["es"],
         fileName: () => (sea ? "loopin.mjs" : "cli.js"),
       },
       rollupOptions: {
-        external: sea ? nodeBuiltins : [...nodeBuiltins, ...npmDependencies],
+        external: nodeBuiltins,
         output: sea ? {} : { banner: "#!/usr/bin/env node" },
       },
     },

@@ -1,11 +1,30 @@
 {
-  "name": "@loopin/cli",
-  "version": "0.1.0",
+  "name": "loopin-cli",
+  "version": "0.1.1",
   "description": "Open-source post-quantum end-to-end encrypted CLI and local stdio MCP bridge for loopin",
   "license": "BSD-3-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/semistrict/loopin.git",
+    "directory": "apps/cli"
+  },
+  "homepage": "https://loopin.semistrict.com",
+  "keywords": [
+    "loopin",
+    "mcp",
+    "playwright",
+    "browser",
+    "cli",
+    "e2ee",
+    "post-quantum"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "type": "module",
   "bin": {
-    "loopin": "./dist/cli.js"
+    "loopin-cli": "dist/cli.js",
+    "loopin": "dist/cli.js"
   },
   "files": [
     "dist"
@@ -13,21 +32,20 @@
   "scripts": {
     "build": "vite build && chmod +x dist/cli.js",
     "build:sea": "scripts/build-sea.sh",
+    "prepublishOnly": "npm run build && npm run test",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
-  "dependencies": {
+  "devDependencies": {
     "@bouncer/client": "^0.8.0",
     "@loopin/mcp-tools": "workspace:*",
     "@loopin/protocol": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@noble/post-quantum": "^0.7.1",
-    "zod": "^4.6.7"
-  },
-  "devDependencies": {
     "@types/node": "^22.15.0",
     "typescript": "^5.8.3",
     "vite": "^8.4.1",
-    "vitest": "^4.1.0"
+    "vitest": "^4.1.0",
+    "zod": "^4.6.7"
   }
 }
