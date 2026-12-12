@@ -47,7 +47,8 @@ export {
   type AgentConfig,
 } from "./config";
 export type { IconDotSpec, ToolbarVisualState, VisualActivityMode } from "./state/activity";
-export { PAGE_RUNTIME_VERSION, STOP_EVENT_NAME } from "./page/runtime-api";
+export { PAGE_RUNTIME_VERSION, STOP_EVENT_NAME, type FrameSnapshotData } from "./page/runtime-api";
+export { stitchFrameSnapshots } from "./tabs/frame-snapshot";
 export { invokePageRuntime, isPageRuntimeCurrent, type WhenRuntimeMissing } from "./page/page-functions";
 export {
   createEvaluatePageScripting,

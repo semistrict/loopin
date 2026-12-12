@@ -82,10 +82,10 @@ const OVERLAY_PROBE = `
   return true;
 `;
 
-/** The `[ref=eN]` of the first snapshot line that mentions `role "name"`. */
+/** The `[ref=eN]` or `[ref=fMeN]` of the first snapshot line that mentions `role "name"`. */
 function refFor(yaml: string, role: string, name: string): string {
   const line = yaml.split("\n").find((l) => l.includes(`${role} "${name}"`));
-  const ref = line && /\[ref=(e\d+)\]/.exec(line)?.[1];
+  const ref = line && /\[ref=((?:f\d+)?e\d+)\]/.exec(line)?.[1];
   if (!ref) throw new Error(`no ref for ${role} "${name}" in snapshot:\n${yaml.slice(0, 2000)}`);
   return ref;
 }
@@ -437,6 +437,52 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
       return { overlay };
     });
     await expectSnapshot("command.snapshotShowsOverlay", tabB.tabId, () => ({ type: "browser_snapshot" }), "Second tab");
+  }
+
+  // --- Nested cross-origin iframes (2-level cross-origin WKWebView subframes) ---------------
+  const iframeTab = await checks.run("tabs.openNestedIframes", () =>
+    open(new URL("nested-iframes.html", fixtureUrl).href, true),
+  );
+  if (iframeTab) {
+    await checks.run("command.nestedCrossOriginIframes", async () => {
+      await announced(iframeTab.tabId);
+      const snap = snapshotOf(await dispatch(iframeTab.tabId, { type: "browser_snapshot" }), "iframe snapshot");
+      assert(snap.yaml.includes('heading "Embedded Support Portal"'), `mid cross-origin frame in snapshot:\n${snap.yaml}`);
+      const clusterRef = refFor(snap.yaml, "textbox", "Cluster");
+      const submitRef = refFor(snap.yaml, "button", "Create Case");
+      assert(/^f\d+e\d+$/.test(clusterRef) && /^f\d+e\d+$/.test(submitRef), `subframe refs: ${clusterRef}, ${submitRef}`);
+
+      const typed = await dispatch(iframeTab.tabId, {
+        type: "browser_type",
+        element: "Cluster",
+        ref: clusterRef,
+        text: "gke-prod",
+      });
+      assert(typed.ok, JSON.stringify(typed));
+
+      const clicked = await dispatch(iframeTab.tabId, {
+        type: "browser_click",
+        element: "Create Case",
+        ref: submitRef,
+      });
+      const afterClick = snapshotOf(clicked, "iframe click");
+      assert(afterClick.yaml.includes("Submitted gke-prod"), `updated status in nested iframe:\n${afterClick.yaml}`);
+
+      const evalRes = await dispatch(iframeTab.tabId, {
+        type: "browser_evaluate",
+        element: "Cluster",
+        ref: clusterRef,
+        function: "(el) => ({ value: el.value, origin: location.origin })",
+      });
+      assert(
+        evalRes.ok &&
+          evalRes.result.type === "evaluate" &&
+          evalRes.result.valueJson.includes('"gke-prod"') &&
+          !evalRes.result.valueJson.includes(new URL(fixtureUrl).origin),
+        `nested evaluate in cross-origin frame: ${JSON.stringify(evalRes)}`,
+      );
+      return { clusterRef, submitRef, evalJson: evalRes.result.valueJson };
+    });
   }
 
   // --- Errors as the agent reports them ----------------------------------------------------------

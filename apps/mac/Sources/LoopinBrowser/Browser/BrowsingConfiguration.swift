@@ -8,15 +8,32 @@ enum ContentWorlds {
     static let browser = WKContentWorld.defaultClient
 }
 
+/// Subframe lifecycle events sent from `ContentWorlds.browser`.
+enum SubframeEvent {
+    case ready(key: String, frameInfo: WKFrameInfo)
+    case hide(key: String)
+}
+
 /// Receives subframe registration messages from `ContentWorlds.browser` without exposing any
 /// bridge to page scripts.
 @MainActor
 private final class SubframeMessageHandler: NSObject, WKScriptMessageHandler {
-    var onSubframe: ((WKWebView, WKFrameInfo) -> Void)?
+    var onEvent: ((WKWebView, SubframeEvent) -> Void)?
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let webView = message.webView, !message.frameInfo.isMainFrame else { return }
-        onSubframe?(webView, message.frameInfo)
+        guard let body = message.body as? [String: Any],
+              let type = body["type"] as? String,
+              let key = body["key"] as? String, !key.isEmpty
+        else { return }
+        switch type {
+        case "ready":
+            onEvent?(webView, .ready(key: key, frameInfo: message.frameInfo))
+        case "hide":
+            onEvent?(webView, .hide(key: key))
+        default:
+            break
+        }
     }
 }
 
@@ -29,21 +46,23 @@ final class BrowsingConfiguration {
     private static let frameAnnouncementScript = """
         (() => {
           if (window === window.top) return;
-          const announce = () => {
-            try { window.webkit?.messageHandlers?.loopinFrames?.postMessage("ready"); } catch {}
+          const key = Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
+          const post = (type) => {
+            try { window.webkit?.messageHandlers?.loopinFrames?.postMessage({ type, key }); } catch {}
           };
-          announce();
-          window.addEventListener("pageshow", announce);
+          post("ready");
+          window.addEventListener("pageshow", () => post("ready"));
+          window.addEventListener("pagehide", () => post("hide"));
         })();
         """
 
     let userContentController = WKUserContentController()
     private let subframeHandler = SubframeMessageHandler()
 
-    /// Invoked whenever a subframe in any browsing tab registers its `WKFrameInfo`.
-    var onSubframeRegistered: ((WKWebView, WKFrameInfo) -> Void)? {
-        get { subframeHandler.onSubframe }
-        set { subframeHandler.onSubframe = newValue }
+    /// Invoked whenever a subframe in any browsing tab registers or hides itself.
+    var onSubframeEvent: ((WKWebView, SubframeEvent) -> Void)? {
+        get { subframeHandler.onEvent }
+        set { subframeHandler.onEvent = newValue }
     }
 
     init() {

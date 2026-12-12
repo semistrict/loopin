@@ -21,6 +21,12 @@ let package = Package(
             name: "LoopinBrowserCoreTests",
             dependencies: ["LoopinBrowserCore"]
         ),
+        // Live WKWebView integration tests (real WebKit content processes, WKUserScript,
+        // cross-origin subframes, and BrowserTabsService evaluation).
+        .testTarget(
+            name: "LoopinBrowserWebKitTests",
+            dependencies: ["LoopinBrowser", "LoopinBrowserCore"]
+        ),
     ],
     swiftLanguageModes: [.v6]
 )

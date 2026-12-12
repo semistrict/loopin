@@ -1,0 +1,572 @@
+/**
+ * Full-stack end-to-end test:
+ *   Real MCP Client (@modelcontextprotocol/sdk)
+ *     → HTTP /mcp on Real Cloudflare Worker (apps/backend via wrangler unstable_startWorker + UserDO)
+ *     → Real WebSocket (/ws)
+ *     → Real Chrome Extension MV3 Service Worker running in headless Chromium (--load-extension)
+ *     → Real chrome.scripting.executeScript({ allFrames: true }) on live same-origin & nested cross-origin iframes
+ *     → Real chrome.tabs.onRemoved detach reason surfaced back via MCP browser_tabs.
+ */
+import { base64UrlEncode, generateOriginKeyPair, type JwksDocument } from "@bouncer/client";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { chromium, type BrowserContext, type Worker } from "playwright-core";
+import { build } from "vite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { unstable_startWorker } from "wrangler";
+
+const REPO_ROOT = resolve(import.meta.dirname, "../../..");
+const BOUNCER_ORIGIN = "https://loopin.semistrict.com";
+const encoder = new TextEncoder();
+
+interface FakeBouncerServer {
+  issuer: string;
+  signAccessToken(sub: string, aud: string): string;
+  close(): void;
+}
+
+async function startFakeBouncer(): Promise<FakeBouncerServer> {
+  const sigKeys = ml_dsa65.keygen(crypto.getRandomValues(new Uint8Array(32)));
+  const kemKeys = ml_kem768.keygen();
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const sigKid = `e2e-sig-${suffix}`;
+  const kemKid = `e2e-kem-${suffix}`;
+  const jwks: JwksDocument = {
+    keys: [
+      { kty: "AKP", alg: "ML-DSA-65", use: "sig", kid: sigKid, pub: base64UrlEncode(sigKeys.publicKey) },
+      { kty: "AKP", alg: "ML-KEM-768", use: "enc", kid: kemKid, pub: base64UrlEncode(kemKeys.publicKey) },
+    ],
+  };
+
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/.well-known/jwks.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(jwks));
+      return;
+    }
+    res.writeHead(404);
+    res.end("Not found");
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
+  const issuer = `http://127.0.0.1:${addr.port}`;
+
+  function signAccessToken(sub: string, aud: string): string {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const headerB64 = base64UrlEncode(encoder.encode(JSON.stringify({ alg: "ML-DSA-65", typ: "at+jwt", kid: sigKid })));
+    const payloadB64 = base64UrlEncode(
+      encoder.encode(
+        JSON.stringify({
+          iss: issuer,
+          aud,
+          sub,
+          client_id: aud === BOUNCER_ORIGIN ? BOUNCER_ORIGIN : "e2e_mcp_client",
+          scope: "openid offline_access",
+          actor_type: "user",
+          role: "member",
+          roles: ["member"],
+          permissions: [],
+          iat: nowSec,
+          exp: nowSec + 3600,
+        }),
+      ),
+    );
+    const sig = ml_dsa65.sign(encoder.encode(`${headerB64}.${payloadB64}`), sigKeys.secretKey);
+    return `${headerB64}.${payloadB64}.${base64UrlEncode(sig)}`;
+  }
+
+  return {
+    issuer,
+    signAccessToken,
+    close: () => server.close(),
+  };
+}
+
+interface FixtureServers {
+  topOrigin: string;
+  midOrigin: string;
+  innerOrigin: string;
+  close(): void;
+}
+
+async function startFixtureServers(): Promise<FixtureServers> {
+  const servers: Server[] = [];
+  const listen = async (handler: (path: string) => string): Promise<string> => {
+    const server = createServer((req, res) => {
+      const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(handler(path));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    servers.push(server);
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
+    return `http://127.0.0.1:${addr.port}`;
+  };
+
+  const innerOrigin = await listen(
+    () => `<!doctype html>
+      <html><body style="margin:0;padding:12px">
+        <form id="case-form">
+          <label>GKE Cluster Name <input id="cluster" type="text" /></label>
+          <label>Mode
+            <select id="mode">
+              <option value="standard">Standard</option>
+              <option value="autopilot">Autopilot</option>
+            </select>
+          </label>
+          <button id="submit-btn" type="button">Create Case</button>
+          <p id="status">idle</p>
+        </form>
+        <script>
+          document.getElementById("submit-btn").addEventListener("click", () => {
+            const name = document.getElementById("cluster").value;
+            const mode = document.getElementById("mode").value;
+            setTimeout(() => {
+              document.getElementById("status").textContent = "Case ready: " + name + " (" + mode + ")";
+            }, 120);
+          });
+        </script>
+      </body></html>`,
+  );
+
+  const midOrigin = await listen(
+    () => `<!doctype html>
+      <html><body style="margin:0;padding:16px">
+        <h2>Embedded Portal</h2>
+        <iframe id="inner-frame" src="${innerOrigin}/form" width="500" height="240" style="border:2px solid #ccc;padding:4px"></iframe>
+      </body></html>`,
+  );
+
+  const topOrigin = await listen((path) => {
+    if (path === "/same") {
+      return `<!doctype html>
+        <html><body>
+          <button id="same-btn" type="button">Same-Origin Ping</button>
+          <p id="same-out">unclicked</p>
+          <script>
+            document.getElementById("same-btn").addEventListener("click", () => {
+              document.getElementById("same-out").textContent = "pong";
+            });
+          </script>
+        </body></html>`;
+    }
+    return `<!doctype html>
+      <html><head><title>Cloud Console</title></head><body style="margin:0;padding:24px">
+        <h1>Support</h1>
+        <iframe id="same-frame" src="/same" width="320" height="120"></iframe>
+        <iframe id="portal-frame" src="${midOrigin}/embed" width="600" height="340" style="border:1px solid #999"></iframe>
+      </body></html>`;
+  });
+
+  return {
+    topOrigin,
+    midOrigin,
+    innerOrigin,
+    close() {
+      for (const s of servers) s.close();
+    },
+  };
+}
+
+async function createMcpClient(workerOrigin: string, accessToken: string): Promise<Client> {
+  const client = new Client({ name: "loopin-e2e-client", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL("/mcp", workerOrigin), {
+    requestInit: {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+  });
+  await client.connect(transport);
+  return client;
+}
+
+type ToolContent =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+
+async function callMcpTool(
+  client: Client,
+  name: string,
+  args: Record<string, unknown> = {},
+): Promise<{ text: string; images: Array<{ data: string; mimeType: string }>; isError: boolean }> {
+  const result = await client.callTool({ name, arguments: args });
+  const content = (result.content ?? []) as ToolContent[];
+  const text = content
+    .filter((c): c is { type: "text"; text: string } => c.type === "text")
+    .map((c) => c.text)
+    .join("\n");
+  const images = content
+    .filter((c): c is { type: "image"; data: string; mimeType: string } => c.type === "image")
+    .map((c) => ({ data: c.data, mimeType: c.mimeType }));
+  return { text, images, isError: Boolean(result.isError) };
+}
+
+async function launchExtension(extPath: string): Promise<{
+  ctx: BrowserContext;
+  sw: Worker;
+  extId: string;
+  cleanup: () => Promise<void>;
+}> {
+  const userDataDir = mkdtempSync(join(tmpdir(), "loopin-e2e-profile-"));
+  const ctx = await chromium.launchPersistentContext(userDataDir, {
+    channel: "chromium",
+    headless: true,
+    args: [
+      `--disable-extensions-except=${extPath}`,
+      `--load-extension=${extPath}`,
+      "--enable-unsafe-extension-debugging",
+      "--no-sandbox",
+    ],
+  });
+  let [sw] = ctx.serviceWorkers();
+  if (!sw) sw = await ctx.waitForEvent("serviceworker", { timeout: 15_000 });
+  const extId = new URL(sw.url()).host;
+  return {
+    ctx,
+    sw,
+    extId,
+    async cleanup() {
+      await ctx.close();
+      rmSync(userDataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function triggerRealActiveTab(ctx: BrowserContext, extId: string, pageUrl: string): Promise<void> {
+  const browser = ctx.browser();
+  if (!browser) throw new Error("Browser handle unavailable");
+  const browserCdp = await browser.newBrowserCDPSession();
+  try {
+    const { targetInfos } = (await browserCdp.send("Target.getTargets", {
+      filter: [{ type: "tab" }],
+    })) as { targetInfos: Array<{ targetId: string; type: string; url: string }> };
+    const tabTarget = targetInfos.find((t) => t.type === "tab" && t.url === pageUrl);
+    if (!tabTarget) {
+      throw new Error(`No tab target for ${pageUrl}; got ${JSON.stringify(targetInfos)}`);
+    }
+    await browserCdp.send("Extensions.triggerAction", { id: extId, targetId: tabTarget.targetId });
+  } finally {
+    await browserCdp.detach();
+  }
+}
+
+/**
+ * Seeds a valid DeviceSession for `sub` into the extension's storage and attaches `tabId` through
+ * a real `chrome.runtime.sendMessage` from an extension page so the background service worker opens
+ * a live WebSocket to the local Cloudflare Worker and announces the tab.
+ */
+async function signInAndAttachTab(
+  ctx: BrowserContext,
+  sw: Worker,
+  extId: string,
+  opts: { sub: string; wsAccessToken: string; tabId: number; url: string; title: string },
+): Promise<void> {
+  await sw.evaluate(
+    async ({ sub, accessToken }) => {
+      await chrome.storage.local.set({
+        loopin_bouncer_session: {
+          kind: "device",
+          user: {
+            sub,
+            role: "member",
+            roles: ["member"],
+            permissions: [],
+            appRole: "member",
+            isAdmin: false,
+            waitlisted: false,
+          },
+          accessToken,
+          refreshToken: "e2e-refresh-token",
+          expiresAt: Date.now() + 3_600_000,
+          deviceCert: "eyJhbGciOiJNTC1EU0EtNjUifQ.eyJzdWIiOiJlMmUifQ.c2ln",
+          deviceId: `dev_${sub}`,
+          deviceCertExp: Math.floor(Date.now() / 1000) + 86_400,
+          fingerprint: "e2e0-0000-0000-0000",
+        },
+      });
+    },
+    { sub: opts.sub, accessToken: opts.wsAccessToken },
+  );
+
+  // Send real runtime messages from an extension page to background.js, just as the popup does.
+  const helperPage = await ctx.newPage();
+  try {
+    await helperPage.goto(`chrome-extension://${extId}/popup.html`, { waitUntil: "domcontentloaded" });
+    const attachResp = await helperPage.evaluate(
+      ({ tabId, url, title }) =>
+        chrome.runtime.sendMessage({
+          type: "tab_attach",
+          tab: { tabId, windowId: 1, url, title },
+        }),
+      { tabId: opts.tabId, url: opts.url, title: opts.title },
+    );
+    expect(attachResp).toMatchObject({ ok: true });
+  } finally {
+    await helperPage.close();
+  }
+}
+
+let bouncer: FakeBouncerServer;
+let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
+let workerOrigin: string;
+let builtExtDir: string;
+let fixtures: FixtureServers;
+
+beforeAll(async () => {
+  bouncer = await startFakeBouncer();
+  fixtures = await startFixtureServers();
+
+  const { seed } = await generateOriginKeyPair();
+  worker = await unstable_startWorker({
+    config: resolve(REPO_ROOT, "apps/backend/wrangler.jsonc"),
+    dev: {
+      server: { hostname: "127.0.0.1", port: 0 },
+      inspector: false,
+      liveReload: false,
+      persist: false,
+    },
+    bindings: {
+      BOUNCER_ORIGIN_SEED: { type: "secret_text", value: seed },
+      BOUNCER_ISSUER: { type: "plain_text", value: bouncer.issuer },
+      BOUNCER_ORIGIN: { type: "plain_text", value: BOUNCER_ORIGIN },
+    },
+  });
+  workerOrigin = (await worker.url).origin;
+
+  // Build the real Chrome extension pointed at the local Worker + local Fake Bouncer.
+  const extRoot = resolve(REPO_ROOT, "apps/extension");
+  builtExtDir = mkdtempSync(join(tmpdir(), "loopin-fullstack-ext-"));
+  await build({
+    root: extRoot,
+    configFile: join(extRoot, "vite.config.ts"),
+    logLevel: "silent",
+    define: {
+      "import.meta.env.VITE_BACKEND_URL": JSON.stringify(workerOrigin),
+      "import.meta.env.VITE_BOUNCER_ISSUER": JSON.stringify(bouncer.issuer),
+    },
+    build: { outDir: builtExtDir, emptyOutDir: true, sourcemap: false },
+  });
+  await build({
+    root: extRoot,
+    configFile: join(extRoot, "vite.page-runtime.config.ts"),
+    logLevel: "silent",
+    build: { outDir: builtExtDir, emptyOutDir: false, sourcemap: false },
+  });
+}, 60_000);
+
+afterAll(async () => {
+  await worker?.dispose();
+  bouncer?.close();
+  fixtures?.close();
+  if (builtExtDir) rmSync(builtExtDir, { recursive: true, force: true });
+});
+
+describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome extension E2E", () => {
+  it("drives same-origin iframes under real activeTab and annotates unpermitted cross-origin iframes over MCP", async () => {
+    const sub = "usr_e2e_activetab";
+    const mcpClient = await createMcpClient(
+      workerOrigin,
+      bouncer.signAccessToken(sub, `${BOUNCER_ORIGIN}/mcp`),
+    );
+    const { ctx, sw, extId, cleanup } = await launchExtension(builtExtDir);
+
+    try {
+      const page = await ctx.newPage();
+      const topUrl = `${fixtures.topOrigin}/`;
+      await page.goto(topUrl, { waitUntil: "networkidle" });
+      await page.bringToFront();
+
+      // Trigger real Chrome activeTab on the live tab (zero install-time host permissions).
+      await triggerRealActiveTab(ctx, extId, topUrl);
+
+      const tabId = await sw.evaluate(async () => {
+        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+        return tabs[0]?.id;
+      });
+      expect(typeof tabId).toBe("number");
+
+      await signInAndAttachTab(ctx, sw, extId, {
+        sub,
+        wsAccessToken: bouncer.signAccessToken(sub, BOUNCER_ORIGIN),
+        tabId: tabId!,
+        url: topUrl,
+        title: "Cloud Console",
+      });
+      await page.bringToFront();
+
+      // Wait until the real WebSocket announces the tab to UserDO and MCP browser_tabs sees it.
+      await expect
+        .poll(async () => (await callMcpTool(mcpClient, "browser_tabs", { action: "list" })).text, {
+          timeout: 15_000,
+        })
+        .toContain("Cloud Console");
+
+      // MCP browser_snapshot flows: MCP → Worker → UserDO → WS → Chrome extension → live page + same-origin iframe.
+      const snap = await callMcpTool(mcpClient, "browser_snapshot");
+      expect(snap.isError, snap.text).toBe(false);
+      expect(snap.text).toContain('heading "Support"');
+      expect(snap.text).toContain('button "Same-Origin Ping"');
+      expect(snap.text).toContain(`[cross-origin=${fixtures.midOrigin}, inaccessible]`);
+      expect(snap.text).toContain("activeTab");
+
+      // Click the button inside the same-origin iframe through MCP using its f1e... ref.
+      const pingRef = /button "Same-Origin Ping" \[ref=(f\d+e\d+)\]/.exec(snap.text)?.[1];
+      expect(pingRef).toBeTruthy();
+
+      const clicked = await callMcpTool(mcpClient, "browser_click", {
+        element: "Same-Origin Ping",
+        ref: pingRef!,
+      });
+      expect(clicked.isError, clicked.text).toBe(false);
+      expect(clicked.text).toContain("pong");
+
+      // Verify the extension recorded the blocked cross-origin iframe locally for the popup opt-in UI.
+      await expect
+        .poll(() =>
+          sw.evaluate(async () => {
+            const data = await chrome.storage.local.get("loopin_attached_tabs");
+            return (data.loopin_attached_tabs as Array<{ blockedIframeOrigins?: string[] }> | undefined)?.[0]
+              ?.blockedIframeOrigins;
+          }),
+        )
+        .toEqual([fixtures.midOrigin]);
+    } finally {
+      await mcpClient.close();
+      await cleanup();
+    }
+  });
+
+  it("drives 2-level nested cross-origin iframes and reports real tab-close detach reasons end-to-end over MCP", async () => {
+    const grantedExtDir = mkdtempSync(join(tmpdir(), "loopin-fullstack-granted-"));
+    try {
+      cpSync(builtExtDir, grantedExtDir, { recursive: true });
+      const manifestPath = join(grantedExtDir, "manifest.json");
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+      manifest.host_permissions = [
+        `${fixtures.topOrigin}/*`,
+        `${fixtures.midOrigin}/*`,
+        `${fixtures.innerOrigin}/*`,
+      ];
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+      const sub = "usr_e2e_cross_origin";
+      const mcpClient = await createMcpClient(
+        workerOrigin,
+        bouncer.signAccessToken(sub, `${BOUNCER_ORIGIN}/mcp`),
+      );
+      const { ctx, sw, extId, cleanup } = await launchExtension(grantedExtDir);
+
+      try {
+        const page = await ctx.newPage();
+        const topUrl = `${fixtures.topOrigin}/`;
+        await page.goto(topUrl, { waitUntil: "networkidle" });
+        await page.bringToFront();
+
+        // Trigger real activeTab on the shared tab (matches user clicking the extension icon to share).
+        await triggerRealActiveTab(ctx, extId, topUrl);
+
+        const tabId = await sw.evaluate(async () => {
+          const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+          return tabs[0]?.id;
+        });
+        expect(typeof tabId).toBe("number");
+
+        await signInAndAttachTab(ctx, sw, extId, {
+          sub,
+          wsAccessToken: bouncer.signAccessToken(sub, BOUNCER_ORIGIN),
+          tabId: tabId!,
+          url: topUrl,
+          title: "Cloud Console",
+        });
+        await page.bringToFront();
+
+        // Wait for live tab registration in UserDO via MCP.
+        await expect
+          .poll(async () => (await callMcpTool(mcpClient, "browser_tabs", { action: "list" })).text, {
+            timeout: 15_000,
+          })
+          .toContain("Cloud Console");
+
+        // 1. Full 2-level nested cross-origin snapshot via MCP.
+        const snap = await callMcpTool(mcpClient, "browser_snapshot");
+        expect(snap.isError).toBe(false);
+        expect(snap.text).toContain('heading "Embedded Portal"');
+        expect(snap.text).not.toContain("inaccessible");
+
+        const clusterRef = /textbox "GKE Cluster Name" \[ref=(f\d+e\d+)\]/.exec(snap.text)?.[1];
+        const modeRef = /combobox "Mode" \[ref=(f\d+e\d+)\]/.exec(snap.text)?.[1];
+        const submitRef = /button "Create Case" \[ref=(f\d+e\d+)\]/.exec(snap.text)?.[1];
+        expect(clusterRef).toBeTruthy();
+        expect(modeRef).toBeTruthy();
+        expect(submitRef).toBeTruthy();
+
+        // 2. Type, select, evaluate, click, waitFor, and screenshot inside the nested cross-origin iframe via MCP.
+        const typed = await callMcpTool(mcpClient, "browser_type", {
+          element: "GKE Cluster Name",
+          ref: clusterRef!,
+          text: "prod-us-central",
+        });
+        expect(typed.isError).toBe(false);
+
+        const selected = await callMcpTool(mcpClient, "browser_select_option", {
+          element: "Mode",
+          ref: modeRef!,
+          values: ["autopilot"],
+        });
+        expect(selected.isError).toBe(false);
+
+        const evaluated = await callMcpTool(mcpClient, "browser_evaluate", {
+          element: "GKE Cluster Name",
+          ref: clusterRef!,
+          function: "(el) => ({ value: el.value, origin: location.origin })",
+        });
+        expect(evaluated.isError).toBe(false);
+        expect(evaluated.text).toContain('"prod-us-central"');
+        expect(evaluated.text).toContain(fixtures.innerOrigin);
+
+        const clicked = await callMcpTool(mcpClient, "browser_click", {
+          element: "Create Case",
+          ref: submitRef!,
+        });
+        expect(clicked.isError).toBe(false);
+
+        const waited = await callMcpTool(mcpClient, "browser_wait_for", {
+          text: "Case ready: prod-us-central (autopilot)",
+        });
+        expect(waited.isError).toBe(false);
+        expect(waited.text).toContain("Case ready: prod-us-central (autopilot)");
+
+        const shot = await callMcpTool(mcpClient, "browser_take_screenshot", {
+          element: "Create Case",
+          ref: submitRef!,
+        });
+        expect(shot.isError, shot.text).toBe(false);
+        expect(shot.images.length).toBe(1);
+        expect(shot.images[0]!.data.length).toBeGreaterThan(100);
+
+        // 3. Close the live Chromium tab → real chrome.tabs.onRemoved → tab:detached (reason: "tab_closed")
+        //    → MCP browser_tabs surfaces "### Recently unshared" explaining why the tab vanished.
+        await page.close();
+
+        await expect
+          .poll(async () => (await callMcpTool(mcpClient, "browser_tabs", { action: "list" })).text, {
+            timeout: 15_000,
+          })
+          .toMatch(/No tabs shared[\s\S]*### Recently unshared[\s\S]*Cloud Console[\s\S]*tab was closed/i);
+      } finally {
+        await mcpClient.close();
+        await cleanup();
+      }
+    } finally {
+      rmSync(grantedExtDir, { recursive: true, force: true });
+    }
+  });
+});

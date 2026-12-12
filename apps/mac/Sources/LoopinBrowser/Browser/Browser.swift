@@ -58,8 +58,14 @@ final class Browser {
 
     init(configuration: BrowsingConfiguration) {
         self.configuration = configuration
-        configuration.onSubframeRegistered = { [weak self] webView, frameInfo in
-            self?.tab(for: webView)?.registerSubframe(frameInfo)
+        configuration.onSubframeEvent = { [weak self] webView, event in
+            guard let tab = self?.tab(for: webView) else { return }
+            switch event {
+            case .ready(let key, let frameInfo):
+                tab.registerSubframe(frameInfo, key: key)
+            case .hide(let key):
+                tab.unregisterSubframe(key: key)
+            }
         }
     }
 

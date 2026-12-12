@@ -23,8 +23,55 @@ const reportPath = join(outDir, "report.json");
 
 const CONTENT_TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css" };
 
+// Two extra loopback servers on distinct ports give the self-check real 2-level nested cross-origin iframes.
+const innerIframeServer = createServer((_req, res) => {
+  res.writeHead(200, { "Content-Type": CONTENT_TYPES[".html"] }).end(`<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Inner cross-origin form</title></head>
+  <body style="font: 14px -apple-system, sans-serif; margin: 12px;">
+    <form id="case-form">
+      <label>Cluster <input id="cluster" type="text" /></label>
+      <button id="create-case" type="button">Create Case</button>
+      <p id="case-status">Idle</p>
+    </form>
+    <script>
+      document.getElementById("create-case").addEventListener("click", () => {
+        document.getElementById("case-status").textContent =
+          "Submitted " + document.getElementById("cluster").value;
+      });
+    </script>
+  </body>
+</html>`);
+});
+await new Promise((done) => innerIframeServer.listen(0, "127.0.0.1", done));
+const innerIframeOrigin = `http://127.0.0.1:${innerIframeServer.address().port}`;
+
+const midIframeServer = createServer((_req, res) => {
+  res.writeHead(200, { "Content-Type": CONTENT_TYPES[".html"] }).end(`<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Mid cross-origin frame</title></head>
+  <body style="font: 14px -apple-system, sans-serif; margin: 12px;">
+    <h2>Embedded Support Portal</h2>
+    <iframe src="${innerIframeOrigin}/" width="480" height="180" style="border: 1px solid #999;"></iframe>
+  </body>
+</html>`);
+});
+await new Promise((done) => midIframeServer.listen(0, "127.0.0.1", done));
+const midIframeOrigin = `http://127.0.0.1:${midIframeServer.address().port}`;
+
 const server = createServer((req, res) => {
   const path = new URL(req.url ?? "/", "http://localhost").pathname.replace(/^\/+/, "") || "index.html";
+  if (path === "nested-iframes.html") {
+    res.writeHead(200, { "Content-Type": CONTENT_TYPES[".html"] }).end(`<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Nested iframes self-check</title></head>
+  <body style="font: 15px -apple-system, sans-serif; margin: 20px;">
+    <h1>Console Shell</h1>
+    <iframe src="${midIframeOrigin}/" width="560" height="280" style="border: 1px solid #666;"></iframe>
+  </body>
+</html>`);
+    return;
+  }
   const file = resolve(fixtureDir, path);
   if (!file.startsWith(`${fixtureDir}/`)) {
     res.writeHead(403).end();
@@ -56,6 +103,8 @@ const exitCode = await new Promise((done, fail) => {
   child.on("exit", (code) => done(code));
 });
 server.close();
+midIframeServer.close();
+innerIframeServer.close();
 
 let report;
 try {

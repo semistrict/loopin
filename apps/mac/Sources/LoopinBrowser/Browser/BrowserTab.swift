@@ -36,6 +36,7 @@ final class BrowserTab: NSObject {
     private var reportedURL = "about:blank"
     private var pendingCalls: [UUID: @MainActor (Result<JSONValue, BridgeError>) -> Void] = [:]
     private var subframes: [Int: WKFrameInfo] = [:]
+    private var subframeIDByKey: [String: Int] = [:]
     private var nextFrameID = 1
 
     init(id: TabID, configuration: WKWebViewConfiguration, faviconLoader: FaviconLoader) {
@@ -82,13 +83,29 @@ final class BrowserTab: NSObject {
         webView.loadHTMLString("", baseURL: nil)
     }
 
-    /// Registers a subframe's `WKFrameInfo` so multi-frame scripting can address it by ID.
-    func registerSubframe(_ frameInfo: WKFrameInfo) {
+    /// Registers or refreshes a subframe's `WKFrameInfo` keyed by its per-document token so
+    /// multi-frame scripting can address it by ID without duplicating entries on `pageshow`.
+    func registerSubframe(_ frameInfo: WKFrameInfo, key: String) {
         guard !isClosed, !frameInfo.isMainFrame else { return }
-        if subframes.values.contains(where: { $0.isEqual(frameInfo) }) { return }
+        if let existingID = subframeIDByKey[key] {
+            subframes[existingID] = frameInfo
+            return
+        }
         let frameID = nextFrameID
         nextFrameID += 1
+        subframeIDByKey[key] = frameID
         subframes[frameID] = frameInfo
+    }
+
+    /// Removes a subframe whose document fired `pagehide` (navigated away or removed from DOM).
+    func unregisterSubframe(key: String) {
+        guard let frameID = subframeIDByKey.removeValue(forKey: key) else { return }
+        subframes.removeValue(forKey: frameID)
+    }
+
+    private func clearSubframes() {
+        subframes.removeAll()
+        subframeIDByKey.removeAll()
     }
 
     /// Known frame IDs for this tab: `0` (main frame) followed by registered subframes.
@@ -121,6 +138,9 @@ final class BrowserTab: NSObject {
                    err.message.contains("no longer exists")
                 {
                     self?.subframes.removeValue(forKey: frameId)
+                    if let key = self?.subframeIDByKey.first(where: { $0.value == frameId })?.key {
+                        self?.subframeIDByKey.removeValue(forKey: key)
+                    }
                 }
                 self?.pendingCalls.removeValue(forKey: callID)?(result)
             }
@@ -144,7 +164,7 @@ final class BrowserTab: NSObject {
         guard !isClosed else { return }
         isClosed = true
         observations.removeAll()
-        subframes.removeAll()
+        clearSubframes()
         let calls = pendingCalls
         pendingCalls.removeAll()
         for settle in calls.values {
@@ -266,8 +286,12 @@ extension BrowserTab: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        subframes.removeAll()
+        clearSubframes()
         setStatus(.loading)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        clearSubframes()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
