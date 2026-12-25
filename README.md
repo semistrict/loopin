@@ -1,5 +1,10 @@
 # loopin
 
+> [!IMPORTANT]
+> **Loopin has moved to [semistrict/browsish](https://github.com/semistrict/browsish).** This repository is archived and no longer updated.
+> Get the source, releases and [current documentation](https://github.com/semistrict/browsish/blob/main/docs/LOOPIN.md) there, and report problems in [its issues](https://github.com/semistrict/browsish/issues).
+> The instructions below are out of date.
+
 Loopin lets an agent work in your browser. In Chrome, switch on **This tab** to share an existing tab. Loopin for Mac shares every tab while signed in. Both default to **Encrypted CLI only**. Updates preserve your explicit choice.
 
 ## Connect your agent
